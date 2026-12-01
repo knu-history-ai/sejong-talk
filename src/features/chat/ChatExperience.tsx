@@ -81,8 +81,16 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   const voiceStop = useRef<(() => Promise<void>) | null>(null);
   const fixedSpeech = useRef<SpeechSynthesisUtterance | null>(null);
   const nextOrder = useRef(0);
+  const historyRef = useRef<Conversation[]>([]);
   const voiceLinesRef = useRef<OrderedVoiceLine[]>([]);
   const chatClearToken = useRef<string | null>(null);
+  const clearGeneration = useRef(0);
+
+  function setHistoryState(next: Conversation[] | ((prev: Conversation[]) => Conversation[])) {
+    const updated = typeof next === "function" ? next(historyRef.current) : next;
+    historyRef.current = updated;
+    setHistory(updated);
+  }
 
   function receiveVoiceLines(lines: VoiceLine[]) {
     const saved = voiceLinesRef.current;
@@ -112,13 +120,14 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     try { chatClearToken.current = window.localStorage.getItem(CHAT_CLEAR_EVENT_KEY); } catch { /* Storage may be unavailable. */ }
     const changed = (event: StorageEvent) => {
       if ((event.key === CHAT_HISTORY_KEY && event.newValue === null) || event.key === CHAT_CLEAR_EVENT_KEY) {
+        clearGeneration.current += 1;
         chatClearToken.current = event.key === CHAT_CLEAR_EVENT_KEY ? event.newValue : window.localStorage.getItem(CHAT_CLEAR_EVENT_KEY);
         cancelAudio.current?.();
         stopFixedAnswerSpeech();
         void voiceStop.current?.();
         setSavedChats([]);
         setSelectedChat(null);
-        setHistory([]);
+        setHistoryState([]);
         voiceLinesRef.current = [];
         setVoiceLines([]);
         nextOrder.current = 0;
@@ -148,7 +157,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       activeRequest.current = null;
       controller?.abort();
       setLoading(false);
-      setHistory((items) => items.map((item) => item.status === "loading" ? { ...item, status: "cancelled" } : item));
+      setHistoryState((items) => items.map((item) => item.status === "loading" ? { ...item, status: "cancelled" } : item));
       setSessionExpired(true);
       setSourceOpen(false);
     };
@@ -177,14 +186,14 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     const fixedTurn = makeFixedTurn(text);
     if (fixedTurn) {
       cancelAudio.current?.();
-      setHistory((items) => [...items, { ...fixedTurn, order }]);
+      setHistoryState((items) => [...items, { ...fixedTurn, order }]);
       setQuestion("");
       setSourceOpen(false);
       setNotice("");
       setFailNextAnswer(false);
       return;
     }
-    setHistory((items) => [...items, { question: text, answer: null, status: "loading", order }]);
+    setHistoryState((items) => [...items, { question: text, answer: null, status: "loading", order }]);
     setQuestion("");
     requestAnswer(text, index, failNextAnswer);
     setFailNextAnswer(false);
@@ -200,23 +209,23 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     setLoading(true);
     setSourceOpen(false);
     setNotice("");
-    setHistory((items) => items.map((item, position) => position === index ? { ...item, answer: null, error: undefined, status: "loading" } : item));
+    setHistoryState((items) => items.map((item, position) => position === index ? { ...item, answer: null, error: undefined, status: "loading" } : item));
     try {
       const response = showSamples
         ? await requestSampleTurn({ requestId, text }, { signal: controller.signal, fail })
         : await requestTurn({ requestId, text }, controller.signal);
       if (activeRequest.current !== controller || controller.signal.aborted) return;
       if (response.status === "approved") {
-        setHistory((items) => items.map((item, position) => position === index ? { ...item, answer: response.answer, status: "answered" } : item));
+        setHistoryState((items) => items.map((item, position) => position === index ? { ...item, answer: response.answer, status: "answered" } : item));
       } else if (response.status === "failed") {
-        setHistory((items) => items.map((item, position) => position === index ? { ...item, error: response, status: "failed" } : item));
+        setHistoryState((items) => items.map((item, position) => position === index ? { ...item, error: response, status: "failed" } : item));
         if (response.code === "SESSION_EXPIRED") expireSession();
       } else if (response.status === "cancelled") {
-        setHistory((items) => items.map((item, position) => position === index ? { ...item, status: "cancelled" } : item));
+        setHistoryState((items) => items.map((item, position) => position === index ? { ...item, status: "cancelled" } : item));
       }
     } catch {
       if (activeRequest.current !== controller || controller.signal.aborted) return;
-      setHistory((items) => items.map((item, position) => position === index ? { ...item, status: "failed", error: { requestId, code: "UNAVAILABLE", message: "답변을 가져오지 못했어요. 다시 시도해 주세요.", retryable: true } } : item));
+      setHistoryState((items) => items.map((item, position) => position === index ? { ...item, status: "failed", error: { requestId, code: "UNAVAILABLE", message: "답변을 가져오지 못했어요. 다시 시도해 주세요.", retryable: true } } : item));
     } finally {
       if (activeRequest.current === controller) {
         activeRequest.current = null;
@@ -232,7 +241,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     activeRequest.current = null;
     controller?.abort();
     setLoading(false);
-    setHistory((items) => items.map((item) => item.status === "loading" ? { ...item, status: "cancelled" } : item));
+    setHistoryState((items) => items.map((item) => item.status === "loading" ? { ...item, status: "cancelled" } : item));
   }
 
   function retry(index: number) {
@@ -244,29 +253,31 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   function expireSession() {
     cancelAnswer();
     setLoading(false);
-    setHistory((items) => items.map((item) => item.status === "loading" ? { ...item, status: "cancelled" } : item));
+    setHistoryState((items) => items.map((item) => item.status === "loading" ? { ...item, status: "cancelled" } : item));
     setSessionExpired(true);
     setSourceOpen(false);
     setNotice("");
     setFailNextAnswer(false);
   }
 
-  function archiveCurrentChat() {
-    if (!history.length && !voiceLines.length) return true;
+  function archiveCurrentChat(expectedClearToken = chatClearToken.current) {
+    const currentHistory = historyRef.current;
+    const currentVoiceLines = voiceLinesRef.current;
+    if (!currentHistory.length && !currentVoiceLines.length) return true;
     try {
       const clearToken = window.localStorage.getItem(CHAT_CLEAR_EVENT_KEY);
-      if (clearToken !== chatClearToken.current) {
+      if (clearToken !== expectedClearToken) {
         // A different tab cleared history after this transcript began. Do not resurrect it.
         chatClearToken.current = clearToken;
         archiveId.current = null;
-        setHistory([]);
+        setHistoryState([]);
         voiceLinesRef.current = [];
         setVoiceLines([]);
         nextOrder.current = 0;
         return true;
       }
       const id = archiveId.current ??= crypto.randomUUID();
-      const turns = mergeConversationTurns(history, voiceLines);
+      const turns = mergeConversationTurns(currentHistory, currentVoiceLines);
       setSavedChats(saveChat(window.localStorage, {
         id, title: turns[0]?.question.slice(0, 40) ?? "음성 대화", savedAt: new Date().toISOString(), sample: showSamples, turns,
       }));
@@ -310,7 +321,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       archiveId.current = null;
       setSavedChats([]);
       setSelectedChat(null);
-      setHistory([]);
+      setHistoryState([]);
       voiceLinesRef.current = [];
       nextOrder.current = 0;
       setVoiceLines([]);
@@ -352,9 +363,12 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
 
   async function reset() {
     if (startingRef.current) return;
+    const generation = clearGeneration.current;
+    const expectedClearToken = chatClearToken.current;
     stopFixedAnswerSpeech();
     if (voiceStop.current) await voiceStop.current();
-    if (!archiveCurrentChat()) return;
+    if (clearGeneration.current !== generation) return;
+    if (!archiveCurrentChat(expectedClearToken)) return;
     startingRef.current = true;
     setStarting(true);
     cancelAnswer();
@@ -376,7 +390,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       setStarting(false);
     }
     setQuestion("");
-    setHistory([]); setLoading(false); setSourceOpen(false);
+    setHistoryState([]); setLoading(false); setSourceOpen(false);
     voiceLinesRef.current = []; nextOrder.current = 0;
     setVoiceLines([]); setVoiceRevision((value) => value + 1); setQuestionMode("text");
     archiveId.current = null;
@@ -393,7 +407,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     try {
       if (!sample) { const session = await createChatSession(); setIntro(session.intro); setRecommended(session.suggestedQuestions); }
       if (!sample) notifySessionChange();
-      setHistory([]);
+      setHistoryState([]);
       voiceLinesRef.current = []; nextOrder.current = 0;
       setVoiceLines([]);
       setQuestionMode("text");
@@ -414,9 +428,12 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   }
 
   async function returnHome() {
+    const generation = clearGeneration.current;
+    const expectedClearToken = chatClearToken.current;
     stopFixedAnswerSpeech();
     if (voiceStop.current) await voiceStop.current();
-    if (!archiveCurrentChat()) return;
+    if (clearGeneration.current !== generation) return;
+    if (!archiveCurrentChat(expectedClearToken)) return;
     cancelAnswer();
     setHomeConfirm(false);
     setStarted(false);
@@ -439,7 +456,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
         cancelAudio.current?.();
         const closing = voiceStop.current?.();
         const order = nextOrder.current++;
-        setHistory((items) => [...items, { ...fixedTurn, order }]);
+        setHistoryState((items) => [...items, { ...fixedTurn, order }]);
         setQuestion("");
         setSourceOpen(false);
         setNotice("");
@@ -560,7 +577,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
             <div className="composer-label"><label htmlFor="question">이어서 궁금한 점을 물어보세요</label><small>{question.length} / 500</small></div>
             <div className={`composer-controls ${voiceModeEnabled ? "text-mode-controls" : ""}`}><textarea ref={input} id="question" value={question} onChange={(event) => setQuestion(event.target.value)} onKeyDown={handleQuestionKeyDown} maxLength={500} rows={2} placeholder={sessionExpired ? "새 대화를 시작해 주세요." : "세종대왕에게 궁금한 것을 물어보세요."} disabled={loading || starting || sessionExpired || voiceBusy} />{!voiceModeEnabled && (showSamples ? <button type="button" className="outline-button mic-button" disabled={loading || starting || sessionExpired} onClick={() => setNotice("예시 대화에서는 음성 질문을 사용할 수 없어요. 글로 입력해 주세요.")}><Icon name="mic" /><span>말로 질문</span></button> : <ChatVoiceButton icon={<Icon name="mic" />} draft={question} disabled={loading || starting || sessionExpired} onBeforeRecording={() => cancelAudio.current?.()} onBusyChange={setVoiceBusy} onSessionExpired={expireSession} onTranscript={(text) => { setQuestion(text.slice(0, 500)); focusAfterVoice.current = true; }} />)}<button className="primary-button send-button" disabled={!question.trim() || loading || starting || sessionExpired || voiceBusy}><Icon name="send" /><span>{loading ? "답변 준비 중" : "질문 보내기"}</span></button></div>
           </form>
-          {voiceModeEnabled && started && <VoiceQuestionMode key={voiceRevision} active={questionMode === "voice"} configured={voiceConfigured} stopRef={voiceStop} onLinesChange={receiveVoiceLines} />}
+          {voiceModeEnabled && started && <VoiceQuestionMode key={voiceRevision} active={questionMode === "voice"} configured={voiceConfigured} mockEnabled={showSamples} stopRef={voiceStop} onLinesChange={receiveVoiceLines} />}
           {showSamples && <details className="sample-controls"><summary>예시 상태 확인</summary><p>실제 서비스 연결 전, 오류와 만료 상황을 확인하는 개발용 메뉴예요.</p><label><input type="checkbox" checked={failNextAnswer} disabled={loading || sessionExpired} onChange={(event) => setFailNextAnswer(event.target.checked)} /> 다음 질문에서 답변 오류 보기</label><button className="outline-button" disabled={sessionExpired} onClick={expireSession}>세션 만료 보기</button></details>}
         </section>
         <p className="chat-footer">역사 자료를 바탕으로 재구성한 AI예요. 실제 세종대왕이 남긴 말과는 다를 수 있어요.</p>
@@ -601,21 +618,76 @@ const VOICE_STATUS: Record<VoicePhase, string> = {
   thinking: "답변 준비 중", speaking: "답변 중", ending: "종료 중", ended: "대화 종료", error: "연결 오류",
 };
 
-function VoiceQuestionMode({ active, configured, stopRef, onLinesChange }: { active: boolean; configured: boolean; stopRef: { current: (() => Promise<void>) | null }; onLinesChange: (lines: VoiceLine[]) => void }) {
+function VoiceQuestionMode({ active, configured, mockEnabled = false, stopRef, onLinesChange }: { active: boolean; configured: boolean; mockEnabled?: boolean; stopRef: { current: (() => Promise<void>) | null }; onLinesChange: (lines: VoiceLine[]) => void }) {
   const { state, start, stop } = useSpeechEngineVoice();
-  const error = state.error ? VOICE_ERROR_MESSAGES[state.error] : null;
-  const canStart = canStartVoice(state.phase);
+  const [mockPhase, setMockPhase] = useState<VoicePhase>("idle");
+  const [mockLines, setMockLines] = useState<VoiceLine[]>([]);
+  const [delayStop, setDelayStop] = useState(false);
+  const [mockQuestion, setMockQuestion] = useState("한글은 왜 만드셨나요?");
+  const mockStopPromise = useRef<Promise<void> | null>(null);
+  const mockTimers = useRef<number[]>([]);
+  const phase = mockEnabled ? mockPhase : state.phase;
+  const lines = mockEnabled ? mockLines : state.lines;
+  const effectiveConfigured = mockEnabled || configured;
+  const error = !mockEnabled && state.error ? VOICE_ERROR_MESSAGES[state.error] : null;
+  const canStart = canStartVoice(phase);
+
+  function clearMockTimers() {
+    for (const timer of mockTimers.current) window.clearTimeout(timer);
+    mockTimers.current = [];
+  }
+
+  useEffect(() => clearMockTimers, []);
+
+  async function mockStop() {
+    clearMockTimers();
+    if (mockStopPromise.current) return mockStopPromise.current;
+    if (mockPhase === "idle" || mockPhase === "ended") return;
+    setMockPhase("ending");
+    const closing = (delayStop ? new Promise<void>((resolve) => setTimeout(resolve, 3000)) : Promise.resolve()).then(() => {
+      mockStopPromise.current = null;
+      setMockPhase("ended");
+    });
+    mockStopPromise.current = closing;
+    return closing;
+  }
+
+  function mockStart() {
+    if (!canStartVoice(mockPhase)) return;
+    clearMockTimers();
+    setMockPhase("listening");
+  }
+
+  function sendMockVoiceEvent() {
+    if (mockPhase !== "listening") return;
+    const text = mockQuestion.trim() || "한글은 왜 만드셨나요?";
+    setMockLines((prev) => [...prev, { role: "user", text }]);
+    setMockPhase("thinking");
+    const speakTimer = window.setTimeout(() => {
+      setMockPhase("speaking");
+      setMockLines((prev) => [...prev, { role: "agent", text: "백성이 쉽게 글을 익혀 자기 뜻을 펼 수 있도록 만들었단다." }]);
+      const listenTimer = window.setTimeout(() => {
+        setMockPhase("listening");
+      }, 1200);
+      mockTimers.current.push(listenTimer);
+    }, 1200);
+    mockTimers.current.push(speakTimer);
+  }
+
+  const activeStop = mockEnabled ? mockStop : stop;
+  const activeStart = mockEnabled ? mockStart : start;
   useEffect(() => {
-    stopRef.current = stop;
-    return () => { if (stopRef.current === stop) stopRef.current = null; };
-  }, [stop, stopRef]);
-  useEffect(() => { onLinesChange(state.lines); }, [state.lines, onLinesChange]);
-  useEffect(() => { if (!active && !["idle", "ended"].includes(state.phase)) void stop(); }, [active, state.phase, stop]);
+    stopRef.current = activeStop;
+    return () => { if (stopRef.current === activeStop) stopRef.current = null; };
+  });
+  useEffect(() => { onLinesChange(lines); }, [lines, onLinesChange]);
+  useEffect(() => { if (!active && !["idle", "ended", "ending"].includes(phase)) void activeStop(); }, [active, phase]);
   return <section className="poc-control-card voice-mode-panel" aria-label="음성 대화" hidden={!active}>
-    <div className="poc-status-row"><span className={`poc-status-dot voice-phase-${state.phase}`} aria-hidden="true" /><div><span className="poc-status-label">대화 상태</span><p className="poc-status-value" role="status">{configured ? VOICE_STATUS[state.phase] : "음성 대화를 사용할 수 없어요"}</p></div></div>
-    <p className="poc-status-hint">{configured ? state.phase === "listening" ? "잘 듣고 있어요. 편하게 말씀해 주세요." : state.phase === "speaking" ? "세종대왕이 답변하고 있어요. 중간에 말씀하시면 끼어들 수 있어요." : "대화를 시작하면 세종대왕과 음성으로 이야기할 수 있어요." : "음성 서비스를 사용할 수 있도록 설정을 확인해 주세요."}</p>
+    <div className="poc-status-row"><span className={`poc-status-dot voice-phase-${phase}`} aria-hidden="true" /><div><span className="poc-status-label">대화 상태</span><p className="poc-status-value" role="status">{effectiveConfigured ? VOICE_STATUS[phase] : "음성 대화를 사용할 수 없어요"}</p></div></div>
+    <p className="poc-status-hint">{effectiveConfigured ? phase === "listening" ? "잘 듣고 있어요. 편하게 말씀해 주세요." : phase === "speaking" ? "세종대왕이 답변하고 있어요. 중간에 말씀하시면 끼어들 수 있어요." : "대화를 시작하면 세종대왕과 음성으로 이야기할 수 있어요." : "음성 서비스를 사용할 수 있도록 설정을 확인해 주세요."}</p>
     {error && <div className="answer-bubble error-bubble mt-3" role="alert"><strong>{error.title}</strong><p>{error.message}</p></div>}
-    <div className="poc-actions"><button type="button" className="primary-button poc-start-button" disabled={!configured || !canStart} onClick={() => void start()}><Icon name="mic" />{state.phase === "error" ? "다시 연결" : "대화 시작"}</button><button type="button" className="outline-button poc-stop-button" disabled={canStart || state.phase === "ending"} onClick={() => void stop()}>대화 종료</button></div>
+    <div className="poc-actions"><button type="button" className="primary-button poc-start-button" disabled={!effectiveConfigured || !canStart} onClick={() => void activeStart()}><Icon name="mic" />{phase === "error" ? "다시 연결" : "대화 시작"}</button><button type="button" className="outline-button poc-stop-button" disabled={canStart || phase === "ending"} onClick={() => void activeStop()}>대화 종료</button></div>
+    {mockEnabled && <div className="poc-actions" style={{ marginTop: "12px", flexWrap: "wrap", alignItems: "center", gap: "8px" }}><input type="text" aria-label="모의 음성 질문 내용" value={mockQuestion} onChange={(event) => setMockQuestion(event.target.value)} disabled={mockPhase !== "listening"} style={{ padding: "6px 10px", borderRadius: "8px", border: "1px solid #cbd5e1", fontSize: "14px" }} /><button type="button" className="outline-button" disabled={mockPhase !== "listening"} onClick={sendMockVoiceEvent}>음성 이벤트 보내기</button><label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "13px" }}><input type="checkbox" checked={delayStop} onChange={(event) => setDelayStop(event.target.checked)} /> 종료 3초 지연</label></div>}
   </section>;
 }
 

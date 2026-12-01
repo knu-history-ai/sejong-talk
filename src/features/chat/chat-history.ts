@@ -19,8 +19,10 @@ export function mergeConversationTurns(history: Conversation[], voiceLines: Orde
   const voiceTurns: Conversation[] = [];
   let pendingQuestion: OrderedVoiceLine | null = null;
   for (const line of voiceLines) {
-    if (line.role === "user") pendingQuestion = line;
-    else if (pendingQuestion) {
+    if (line.role === "user") {
+      if (pendingQuestion) voiceTurns.push({ question: pendingQuestion.text, order: pendingQuestion.order, status: "cancelled", answer: null });
+      pendingQuestion = line;
+    } else if (pendingQuestion) {
       voiceTurns.push({ question: pendingQuestion.text, order: pendingQuestion.order, status: "answered", answer: {
         answerId: `voice_${crypto.randomUUID()}`, kind: "conversation", text: line.text, factIds: [], sources: [], personaVersion: "voice", contentVersion: "voice",
       } });

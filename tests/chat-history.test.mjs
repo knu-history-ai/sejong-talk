@@ -61,3 +61,22 @@ test("mixed text and voice turns are archived in their original order", () => {
   ];
   assert.deepEqual(mergeConversationTurns(history, voiceLines).map((turn) => turn.question), ["글 A", "음성 B", "글 C"]);
 });
+
+test("unanswered voice question before switching modes stays cancelled in its original order", () => {
+  const history = [
+    { question: "글 질문", order: 1, status: "answered", answer: { answerId: "a", text: "글 답변", sources: [] } },
+  ];
+  const voiceLines = [
+    { role: "user", text: "첫 음성 질문", order: 0 },
+    { role: "user", text: "새 음성 질문", order: 2 },
+    { role: "agent", text: "새 음성 답변", order: 3 },
+  ];
+  assert.deepEqual(
+    mergeConversationTurns(history, voiceLines).map((turn) => [turn.question, turn.status, turn.answer?.text ?? null]),
+    [
+      ["첫 음성 질문", "cancelled", null],
+      ["글 질문", "answered", "글 답변"],
+      ["새 음성 질문", "answered", "새 음성 답변"],
+    ],
+  );
+});

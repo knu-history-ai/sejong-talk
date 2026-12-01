@@ -156,7 +156,7 @@ function descendants(node, predicate, found = []) {
   return found;
 }
 
-export function mountChat({ sourceRoot = process.env.CHAT_LIFECYCLE_SOURCE_ROOT ?? defaultSourceRoot } = {}) {
+export function mountChat({ sourceRoot = process.env.CHAT_LIFECYCLE_SOURCE_ROOT ?? defaultSourceRoot, voiceModeEnabled = false, voiceConfigured = false } = {}) {
   const hooks = hookRunner();
   const api = network();
   const storage = memoryStorage();
@@ -204,9 +204,10 @@ export function mountChat({ sourceRoot = process.env.CHAT_LIFECYCLE_SOURCE_ROOT 
   const { ChatExperience } = load("src/features/chat/ChatExperience.tsx");
   const archives = load("src/features/chat/chat-history.ts");
   let tree;
+  const voicePanel = () => app.one((node) => typeof node.type === "function" && node.type.name === "VoiceQuestionMode");
   const app = {
     api, storage, historyKey: archives.CHAT_HISTORY_KEY,
-    flush() { tree = hooks.render(ChatExperience) ?? tree; return tree; },
+    flush() { tree = hooks.render(() => ChatExperience({ voiceModeEnabled, voiceConfigured })) ?? tree; return tree; },
     async settle() {
       // Drain the finite fetch/json/API/component promise chain without timers.
       // Deliberately deferred requests remain pending until the test resolves them.
@@ -247,6 +248,11 @@ export function mountChat({ sourceRoot = process.env.CHAT_LIFECYCLE_SOURCE_ROOT 
       else storage.setItem(key, newValue);
       for (const listener of [...(listeners.get("storage") ?? [])]) listener({ key, oldValue, newValue, storageArea: storage, url: "https://example.org/other-tab" });
       app.flush();
+    },
+    voice: {
+      active: () => voicePanel().props.active,
+      setStop(fn) { voicePanel().props.stopRef.current = fn; },
+      emitLines(lines) { voicePanel().props.onLinesChange(lines); app.flush(); },
     },
     dispose: () => hooks.dispose(),
   };

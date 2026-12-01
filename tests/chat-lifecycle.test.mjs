@@ -161,3 +161,78 @@ for (const action of ["ask", "retry"]) {
     assert.equal(app.isChat(), false);
   });
 }
+
+test("unanswered voice question before switching to text stays in original order when archived", async (t) => {
+  const app = mountChat({ voiceModeEnabled: true, voiceConfigured: true });
+  t.after(() => app.dispose());
+  await start(app);
+
+  await app.click("말로 질문");
+  assert.equal(app.voice.active(), true);
+  app.voice.emitLines([{ role: "user", text: "첫 음성 질문" }]);
+
+  await app.click("글로 질문");
+  await app.settle();
+  assert.equal(app.voice.active(), false);
+  const textAnswer = approved("글 답변");
+  await ask(app, "글 질문", textAnswer);
+
+  await app.click("말로 질문");
+  assert.equal(app.voice.active(), true);
+  app.voice.emitLines([
+    { role: "user", text: "첫 음성 질문" },
+    { role: "user", text: "새 음성 질문" },
+    { role: "agent", text: "새 음성 답변" },
+  ]);
+
+  app.click("세종톡 소개 화면");
+  await app.click("보관하고 돌아가기");
+  await app.settle();
+  assert.equal(app.isChat(), false);
+  assert.deepEqual(
+    app.savedChats()[0].turns.map((turn) => [turn.question, turn.status, turn.answer?.text ?? null]),
+    [
+      ["첫 음성 질문", "cancelled", null],
+      ["글 질문", "answered", "글 답변"],
+      ["새 음성 질문", "answered", "새 음성 답변"],
+    ],
+  );
+});
+
+for (const action of ["home", "reset"]) {
+  test(`other-tab clear during pending voice disconnect (${action}) does not resurrect deleted voice turns`, async (t) => {
+    const app = mountChat({ voiceModeEnabled: true, voiceConfigured: true });
+    t.after(() => app.dispose());
+    await start(app);
+
+    await app.click("말로 질문");
+    app.voice.emitLines([
+      { role: "user", text: "음성 질문" },
+      { role: "agent", text: "음성 답변" },
+    ]);
+
+    let releaseStop;
+    const stopPromise = new Promise((resolve) => { releaseStop = resolve; });
+    app.voice.setStop(() => stopPromise);
+
+    let pendingAction;
+    if (action === "home") {
+      app.click("세종톡 소개 화면");
+      pendingAction = app.click("보관하고 돌아가기");
+    } else {
+      app.click("새 대화");
+      pendingAction = app.click("새로 시작하기");
+    }
+    await app.settle();
+
+    app.otherTabStorage(app.historyKey, null);
+    app.otherTabStorage("sejong-chat-clear", "other-tab-clear");
+    releaseStop();
+    await pendingAction;
+    await app.settle();
+
+    assert.deepEqual(app.savedChats(), [], "deleted voice transcript must not be re-archived after voiceStop finishes");
+    await start(app);
+    assert.deepEqual(app.savedChats(), []);
+  });
+}
