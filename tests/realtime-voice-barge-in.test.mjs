@@ -70,12 +70,18 @@ test("local barge-in: steady echo raises the threshold so the agent's own voice 
   assert.equal(d.ducks.length, 1);
 });
 
-test("local barge-in: no engine interruption within holdMs restores the volume as a false alarm", () => {
+const VERIFY_MS = DEFAULT_LOCAL_BARGE_IN.verifySettleMs + DEFAULT_LOCAL_BARGE_IN.verifyWindowMs;
+
+test("local barge-in: if the microphone goes quiet once the answer is muted, it was echo: restore early and learn it", () => {
   const d = detector();
   d.b.setAgentSpeaking(true);
-  d.run(200, 0.9);
-  d.run(DEFAULT_LOCAL_BARGE_IN.holdMs, 0);
-  assert.deepEqual(d.volumes, [0, 1]);
+  d.run(DEFAULT_LOCAL_BARGE_IN.onsetMs, 0.9);
+  assert.equal(d.ducks.length, 1);
+  d.run(VERIFY_MS - STEP, 0);
+  assert.equal(d.b.ducked, true, "still checking");
+  d.run(STEP, 0);
+  assert.ok(VERIFY_MS < DEFAULT_LOCAL_BARGE_IN.holdMs);
+  assert.deepEqual(d.volumes, [0, 1], "restored without waiting for holdMs");
   assert.deepEqual(d.restores, ["falseAlarm"]);
   assert.equal(d.b.ducked, false);
   d.run(200, 0.9);
@@ -120,6 +126,54 @@ test("local barge-in: speaker echo that caused a false alarm does not mute the a
   advance(DEFAULT_LOCAL_BARGE_IN.onsetMs);
   assert.equal(ducks.length, 2);
   assert.equal(volume, 0);
+});
+
+test("local barge-in: a voice that continues while muted is not learned as echo even if the engine is late", () => {
+  const d = detector();
+  d.b.setAgentSpeaking(true);
+  d.run(DEFAULT_LOCAL_BARGE_IN.onsetMs, 0.6);
+  d.run(VERIFY_MS, 0.6); // 답변 소리를 껐는데도 마이크가 크다: 사용자 목소리
+  assert.equal(d.b.ducked, true, "keeps the answer muted while waiting for the engine");
+  d.run(DEFAULT_LOCAL_BARGE_IN.holdMs - VERIFY_MS, 0.6);
+  assert.deepEqual(d.restores, ["noEngineSignal"]);
+  assert.deepEqual(d.volumes, [0, 1]);
+  d.run(DEFAULT_LOCAL_BARGE_IN.onsetMs, 0.6);
+  assert.equal(d.ducks.length, 2, "the same voice is still detected right away");
+});
+
+test("local barge-in: echo that muting cannot silence is learned after two misses in a row", () => {
+  // 출력이 늦은 블루투스, 음량을 바꿀 수 없는 브라우저: 소리를 꺼도 에코 0.30이 계속 들어온다.
+  const d = detector();
+  d.b.setAgentSpeaking(true);
+  d.run(10_000, 0.3);
+  assert.deepEqual(d.restores, ["noEngineSignal", "noEngineSignal"]);
+  assert.equal(d.ducks.length, 2, "stops muting after the second miss");
+  assert.equal(d.volumes.at(-1), 1);
+});
+
+test("local barge-in: an engine signal resets the miss count", () => {
+  const d = detector();
+  d.b.setAgentSpeaking(true);
+  d.run(DEFAULT_LOCAL_BARGE_IN.onsetMs, 0.6);
+  d.run(DEFAULT_LOCAL_BARGE_IN.holdMs, 0.6); // 1번째: 엔진 신호 없음
+  d.run(DEFAULT_LOCAL_BARGE_IN.onsetMs, 0.6);
+  d.b.engineInterrupted(); // 2번째: 엔진 신호 옴
+  d.b.setAgentSpeaking(false);
+  d.b.setAgentSpeaking(true);
+  d.run(DEFAULT_LOCAL_BARGE_IN.onsetMs, 0.6);
+  d.run(DEFAULT_LOCAL_BARGE_IN.holdMs, 0.6); // 3번째: 엔진 신호 없음, 연속 1번뿐
+  d.run(DEFAULT_LOCAL_BARGE_IN.onsetMs, 0.6);
+  assert.equal(d.ducks.length, 4, "the user's voice is still not learned as echo");
+});
+
+test("local barge-in: the engine signal can still arrive after the voice check", () => {
+  const d = detector();
+  d.b.setAgentSpeaking(true);
+  d.run(DEFAULT_LOCAL_BARGE_IN.onsetMs, 0.6);
+  d.run(VERIFY_MS + 200, 0.6);
+  assert.equal(d.b.engineInterrupted(), d.ducks[0]);
+  d.run(DEFAULT_LOCAL_BARGE_IN.holdMs, 0);
+  assert.deepEqual(d.restores, [], "confirmed duck is kept");
 });
 
 test("local barge-in: engineInterrupted returns the paired duck time only once", () => {
@@ -200,7 +254,9 @@ test("local barge-in options come from the test page address", () => {
   assert.deepEqual(readLocalBargeInOptions(undefined), { enabled: true, config: {} });
   assert.equal(readLocalBargeInOptions("?bargein=off").enabled, false);
   assert.deepEqual(readLocalBargeInOptions("?bargeinLevel=0.3").config, { minLevel: 0.3 });
-  for (const bad of ["?bargeinLevel=abc", "?bargeinLevel=0", "?bargeinLevel=1.5"]) {
+  assert.deepEqual(readLocalBargeInOptions("?bargeinSettle=600").config, { verifySettleMs: 600 });
+  assert.deepEqual(readLocalBargeInOptions("?bargeinSettle=0").config, { verifySettleMs: 0 });
+  for (const bad of ["?bargeinLevel=abc", "?bargeinLevel=0", "?bargeinLevel=1.5", "?bargeinSettle=-1", "?bargeinSettle=1.5", "?bargeinSettle=1300", "?bargeinSettle=abc"]) {
     assert.deepEqual(readLocalBargeInOptions(bad).config, {}, bad);
   }
 });
@@ -333,6 +389,22 @@ test("session: a duck in the previous answer does not leak into the next answer'
   h.callbacks.onInterruption({ event_id: 3 }); // 브라우저 감지 없이 엔진 신호만
   assert.equal(h.state().interruptions, 1);
   assert.equal(h.state().timing.lastBargeInDelayMs, null);
+  await c.stop();
+});
+
+test("session: a voice duck without an engine signal is counted as a false local barge-in", async () => {
+  const h = sessionHarness({ enabled: true });
+  const c = startSpeechEngineVoice((e) => h.events.push(e), h.deps);
+  await tick(); await tick();
+  h.callbacks.onConnect({ conversationId: "c" });
+  h.callbacks.onConversationMetadata({});
+  h.callbacks.onMessage({ role: "user", message: "질문" });
+  h.callbacks.onModeChange({ mode: "speaking" });
+  h.advance(DEFAULT_LOCAL_BARGE_IN.onsetMs, 0.9);
+  h.advance(DEFAULT_LOCAL_BARGE_IN.holdMs, 0.9); // 마이크가 계속 크지만 엔진 신호가 없음
+  assert.deepEqual(h.volumes, [0, 1]);
+  assert.equal(h.state().falseLocalBargeIns, 1);
+  assert.equal(h.state().phase, "speaking", "the screen phase is still driven by the engine");
   await c.stop();
 });
 

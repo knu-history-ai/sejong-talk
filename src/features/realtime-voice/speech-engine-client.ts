@@ -164,7 +164,8 @@ export function startSpeechEngineVoice(onEvent: (event: VoiceEvent) => void, dep
       clearIntervalFn: deps.clearIntervalFn ?? ((handle) => clearInterval(handle as ReturnType<typeof setInterval>)),
       onDuck: (at) => dispatch({ type: "localBargeIn", at }),
       onRestore: (at, reason) => {
-        if (reason === "falseAlarm") dispatch({ type: "localBargeInFalse", at });
+        // 엔진 신호 없이 되돌린 경우(에코든, 엔진이 늦었든) 모두 시험 기록의 '잘못 감지'로 센다.
+        if (reason === "falseAlarm" || reason === "noEngineSignal") dispatch({ type: "localBargeInFalse", at });
       },
       config: bargeInOptions.config,
     });
