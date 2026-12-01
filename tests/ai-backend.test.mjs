@@ -144,13 +144,21 @@ test("a short timing follow-up uses the previous topic without overriding a new 
   const selectIds = (question, ...context) => selectReviewedFactsForQuestion(knowledgeBase, question, undefined, context)
     .map((fact) => fact.id);
 
-  for (const question of ["그럼 반포는 언제 했나요?", "그러면, 반포는요?", "언제 반포했나요?", "그럼 몇 년에 반포했나요?"]) {
+  for (const question of [
+    "그럼 반포는 언제 했나요?",
+    "그러면, 반포는요?",
+    "언제 반포했나요?",
+    "그럼 몇 년에 반포했나요?",
+    "그럼 반포한 해는 언제인가요?",
+  ]) {
     assert.deepEqual(selectIds(question, previous), [promulgation], question);
     assert.deepEqual(selectIds(question), [], question);
     assert.deepEqual(selectIds(question, "측우기는 언제 만들었나요?"), [], question);
   }
   assert.deepEqual(selectIds("그럼 반포는요?", previous, "창제는 어느 달인가요?"), [promulgation]);
   assert.deepEqual(selectIds("언제 반포했나요?", previous, "측우기는 언제 만들었나요?"), []);
+  assert.deepEqual(selectIds("그럼 반포는 언제 했나요?", previous, "훈민정음 말고 경국대전은 언제 완성됐나요?"), []);
+  assert.ok(!selectIds("훈민정음이 아니라 경국대전은 언제 반포했나요?", previous).includes(promulgation));
   for (const question of [
     "그럼 측우기는 언제 만들었나요?",
     "반포역은 언제 문을 열었나요?",

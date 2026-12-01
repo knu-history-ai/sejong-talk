@@ -61,7 +61,7 @@ const ELLIPTICAL_EVENT = /^(?:창제|반포|공표|간행)(?:은|는)?요?[?？!
 const EVENT_WORD = "(?:창제|반포|공표|간행)";
 const WHEN_WORD = String.raw`(?:언제|몇\s*(?:년|해|월|달|일)(?:에)?|어느\s*(?:해|달|날)(?:에)?|며칠(?:에)?)`;
 const EVENT_FIRST = new RegExp(
-  String.raw`^${EVENT_WORD}(?:(?:은|는|이|가|을|를)?\s*${WHEN_WORD}|(?:한|된)\s*(?:해|달|날|때))(?:\s*(?:했|하|됐|되|이|인|였|은|는)[가-힣]*)?[?？!.]?$`,
+  String.raw`^${EVENT_WORD}(?:(?:은|는|이|가|을|를)?\s*${WHEN_WORD}|(?:한|된)\s*(?:해|달|날|때)(?:(?:은|는|이|가|을|를)?\s*${WHEN_WORD})?)(?:\s*(?:했|하|됐|되|이|인|였|은|는|알려)[가-힣]*)?[?？!.]?$`,
   "u",
 );
 const TIME_FIRST = new RegExp(String.raw`^${WHEN_WORD}\s+${EVENT_WORD}(?:했|하|됐|되)[가-힣]*[?？!.]?$`, "u");
@@ -73,6 +73,11 @@ function withoutFollowUpLead(question: string): string {
 function isChronologyFollowUp(question: string): boolean {
   const phrase = withoutFollowUpLead(question);
   return ELLIPTICAL_EVENT.test(phrase) || EVENT_FIRST.test(phrase) || TIME_FIRST.test(phrase);
+}
+
+function isHunminjeongeumTopic(question: string): boolean {
+  const excludedTopic = /(?:훈민정음|한글)(?:은|는|이|가|을|를)?\s*(?:말고|빼고|제외하고|대신|아니라)/gu;
+  return tokenize(question.replace(excludedTopic, " ")).includes("훈민정음");
 }
 
 function hunminjeongeumDateFactIds(question: string, followsTiming = false): string[] {
@@ -110,12 +115,12 @@ export function selectReviewedFactsForQuestion(
   );
   // A run of bare events can inherit a topic only from the previous explicit user question.
   let dateFactIds: string[] = [];
-  if (questionTokens.includes("훈민정음")) {
+  if (isHunminjeongeumTopic(question)) {
     dateFactIds = hunminjeongeumDateFactIds(question);
   } else if (recentQuestions.length && isChronologyFollowUp(question)) {
     const topicIndex = recentQuestions.findLastIndex((previous) =>
-      tokenize(previous).includes("훈민정음") || !isChronologyFollowUp(previous));
-    if (topicIndex >= 0 && tokenize(recentQuestions[topicIndex]).includes("훈민정음")) {
+      isHunminjeongeumTopic(previous) || !isChronologyFollowUp(previous));
+    if (topicIndex >= 0 && isHunminjeongeumTopic(recentQuestions[topicIndex])) {
       const followsTiming = recentQuestions.slice(topicIndex).some((previous) => TIME_QUESTION.test(previous));
       dateFactIds = hunminjeongeumDateFactIds(question, followsTiming);
     }
