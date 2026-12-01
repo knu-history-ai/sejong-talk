@@ -99,6 +99,33 @@ test("reviewed facts match common Korean particles and alternate names", async (
   assert.deepEqual(selectReviewedFactsForQuestion(knowledgeBase, "집현전기라는 가전제품 알려줘"), []);
 });
 
+test("Hunminjeongeum timing questions select the matching date card", async () => {
+  const knowledgeBase = await loadSejongKnowledgeBase();
+  const creation = "sejong_hunminjeongeum_creation_year";
+  const promulgation = "sejong_hunminjeongeum_promulgation_year";
+  for (const [question, expectedId, otherId] of [
+    ["훈민정음을 언제 만들었나요?", creation, promulgation],
+    ["한글은 언제 만들었어요?", creation, promulgation],
+    ["한글을 만든 해를 알려 주세요.", creation, promulgation],
+    ["훈민정음을 정확히 12월 30일에 만든 것이 맞나요?", creation, promulgation],
+    ["훈민정음을 언제 반포했나요?", promulgation, creation],
+    ["한글은 몇 년에 반포됐나요?", promulgation, creation],
+  ]) {
+    const selected = selectReviewedFactsForQuestion(knowledgeBase, question);
+    assert.equal(selected[0]?.id, expectedId, question);
+    assert.ok(selected.every((fact) => fact.id !== otherId), question);
+  }
+  for (const question of ["훈민정음은 언제 창제하고 언제 반포했나요?", "한글 만들고 바로 사람들한테 알려줬어요?"]) {
+    const both = selectReviewedFactsForQuestion(knowledgeBase, question);
+    assert.deepEqual(new Set(both.slice(0, 2).map((fact) => fact.id)), new Set([creation, promulgation]), question);
+  }
+  for (const question of ["훈민정음을 왜 만들었나요?", "훈민정음을 1443년에 왜 만들었나요?", "훈민정음을 1443년도에 왜 만들었나요?"]) {
+    const purpose = selectReviewedFactsForQuestion(knowledgeBase, question);
+    assert.equal(purpose[0]?.id, "sejong_hunminjeongeum_purpose", question);
+    assert.ok(purpose.every((fact) => ![creation, promulgation].includes(fact.id)), question);
+  }
+});
+
 test("Sejong prompt input separates character, recent turns, and approved facts", async () => {
   const knowledgeBase = await loadSejongKnowledgeBase();
   const request = {
@@ -189,7 +216,7 @@ test("date source drafts stay out of prompts until they are approved", async () 
   const prompt = buildSejongAnswerPrompt(promptInput);
 
   assert.doesNotMatch(prompt, /sejong_date_hunminjeongeum_creation_month/);
-  assert.doesNotMatch(prompt, /source_sillok_hunminjeongeum_creation_month/);
+  assert.match(prompt, /source_sillok_hunminjeongeum_creation_month/);
 });
 
 test("answer validation only exposes server-approved fact IDs and sources", async () => {
@@ -450,7 +477,6 @@ test("Sejong turn fingerprint is stable for nested recent conversation keys", ()
 test("material merge keeps pending drafts out of prompts and returns updated Jiphyeonjeon source", async () => {
   const knowledgeBase = await loadSejongKnowledgeBase();
   const pendingIds = [
-    "sejong_hunminjeongeum_creation_year", "sejong_hunminjeongeum_promulgation_year",
     "sejong_cheugugi_purpose", "sejong_angbuilgu_principle", "sejong_nongsajikseol_purpose",
     "sejong_date_hunminjeongeum_creation_month", "sejong_date_chipyeongyoram_completion_month",
     "sejong_date_uiju_dispatch_month", "sejong_date_uiju_construction_start", "sejong_date_uiju_construction_end",

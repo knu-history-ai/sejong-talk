@@ -14,6 +14,9 @@ export interface SejongKnowledgeBase {
 }
 
 const DEFAULT_CONTENT_VERSION = "sejong-content-v1";
+const HUNMINJEONGEUM_CREATION = "sejong_hunminjeongeum_creation_year";
+const HUNMINJEONGEUM_PROMULGATION = "sejong_hunminjeongeum_promulgation_year";
+const HUNMINJEONGEUM_DATES = [HUNMINJEONGEUM_CREATION, HUNMINJEONGEUM_PROMULGATION];
 
 export async function loadSejongKnowledgeBase(): Promise<SejongKnowledgeBase> {
   const character = structuredClone(characterData) as Character;
@@ -51,6 +54,21 @@ function scoreFact(questionTokens: string[], fact: Fact): number {
   );
 }
 
+function hunminjeongeumDateFactIds(question: string): string[] {
+  const creation = /창제|만들|만든|만드|지었|지은/u.test(question);
+  const promulgation = /반포|공표|간행|펴[낸냈내]|널리\s*알|알려\s*(?:줬|주었|주셨|졌)/u.test(question);
+  const withoutDates = question.replace(/[0-9]+\s*(?:년도?|월|일)/gu, " ");
+  const asksWhen = /언제|몇\s*(?:년|월|일)|(?:어느|만든|펴낸|창제한|반포한)\s*해|며칠|연도|년도|시기|날짜/u.test(withoutDates);
+  const mentionsDate = withoutDates !== question;
+  const asksWhy = /왜|이유|목적|취지|무엇을\s*위해/u.test(question);
+  const comparesTiming = creation && promulgation && /바로|같은\s*(?:해|달|날)|얼마\s*뒤|차이/u.test(question);
+  const asksForTime = asksWhen || (!asksWhy && (mentionsDate || comparesTiming));
+  if (!asksForTime) return [];
+
+  if (creation === promulgation) return HUNMINJEONGEUM_DATES;
+  return [creation ? HUNMINJEONGEUM_CREATION : HUNMINJEONGEUM_PROMULGATION];
+}
+
 export function selectReviewedFactsForQuestion(
   knowledgeBase: SejongKnowledgeBase,
   question: string,
@@ -61,17 +79,21 @@ export function selectReviewedFactsForQuestion(
     return [];
   }
 
-  return knowledgeBase.facts
-    .filter(
-      (fact) =>
-        fact.characterId === knowledgeBase.character.id &&
-        fact.reviewStatus === "approved",
-    )
+  const approvedFacts = knowledgeBase.facts.filter(
+    (fact) =>
+      fact.characterId === knowledgeBase.character.id &&
+      fact.reviewStatus === "approved",
+  );
+  const dateFactIds = questionTokens.includes("훈민정음") ? hunminjeongeumDateFactIds(question) : [];
+  const dateFacts = approvedFacts.filter((fact) => dateFactIds.includes(fact.id));
+  // Keep chronology cards out of generic matches for purpose and letter-count questions.
+  const topicFacts = approvedFacts
+    .filter((fact) => !HUNMINJEONGEUM_DATES.includes(fact.id))
     .map((fact) => ({ fact, score: scoreFact(questionTokens, fact) }))
     .filter(({ score }) => score > 0)
     .sort((a, b) => b.score - a.score || a.fact.id.localeCompare(b.fact.id))
-    .slice(0, maxFacts)
     .map(({ fact }) => fact);
+  return [...dateFacts, ...topicFacts].slice(0, maxFacts);
 }
 
 export function findSourceViewsForFacts(
