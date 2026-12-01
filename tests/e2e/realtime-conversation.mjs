@@ -1,104 +1,325 @@
 import assert from "node:assert/strict";
-import { pathToFileURL } from "node:url";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { cp, mkdtemp, rm, symlink } from "node:fs/promises";
+import { createServer as createHttpServer } from "node:http";
+import { createServer as createNetServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright";
+import { fixed, typed } from "../fixtures/integrated-conversation.mjs";
 
-const base = new URL(process.env.BASE_URL || "http://127.0.0.1:3000");
-assert.ok(
-  base.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(base.hostname)
-    && !base.username && !base.password,
-  "BASE_URL에는 로컬 개발 서버의 http 주소를 지정하세요.",
-);
-const playwrightModule = process.env.PLAYWRIGHT_MODULE;
-const { chromium } = await import(playwrightModule ? pathToFileURL(playwrightModule).href : "playwright");
+const root = fileURLToPath(new URL("../../", import.meta.url));
+let directory;
+let app;
+let stub;
+let browser;
+let cleanupPromise;
+let appLog = "";
+const stubRequests = [];
+const stubErrors = [];
 
-const textQuestion = "훈민정음은 왜 만들었나요?";
-const voiceQuestion = "글자를 만들어 누구한테 도움이 됐나요?";
-const voiceAnswer = "백성이 쉽게 글을 익혀 자기 뜻을 펼 수 있도록 만들었단다.";
-const sourceTitle = "훈민정음 서문과 창제 취지";
-const sourceUrl = "https://www.hangeul.go.kr/webzine/201705/sub1_2.html";
+async function stopApp() {
+  if (!app || app.exitCode !== null || app.signalCode !== null) return;
+  const exited = once(app, "exit");
+  // Next launches a worker in this test's detached process group.
+  const kill = (signal) => {
+    try {
+      if (process.platform === "win32") app.kill(signal);
+      else process.kill(-app.pid, signal);
+    } catch (error) {
+      if (error.code !== "ESRCH") throw error;
+    }
+  };
+  kill("SIGTERM");
+  const timeout = setTimeout(() => kill("SIGKILL"), 5000);
+  try { await exited; } finally { clearTimeout(timeout); }
+}
 
-const browser = await chromium.launch({ channel: "chrome", headless: true });
-try {
+async function stopStub() {
+  if (!stub?.listening) return;
+  stub.closeAllConnections();
+  await new Promise((resolve, reject) => stub.close((error) => error ? reject(error) : resolve()));
+}
+
+async function cleanup() {
+  if (cleanupPromise) return cleanupPromise;
+  cleanupPromise = (async () => {
+    const results = await Promise.allSettled([browser?.close(), stopApp(), stopStub()]);
+    if (directory) await rm(directory, { recursive: true, force: true });
+    const failures = results.filter((result) => result.status === "rejected").map((result) => result.reason);
+    if (failures.length) throw new AggregateError(failures, "Could not close browser-test resources");
+  })();
+  return cleanupPromise;
+}
+
+for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143]]) {
+  process.once(signal, () => { void cleanup().finally(() => process.exit(code)); });
+}
+
+async function freePort() {
+  const listener = createNetServer();
+  listener.listen(0, "127.0.0.1");
+  await once(listener, "listening");
+  const port = listener.address().port;
+  await new Promise((resolve, reject) => listener.close((error) => error ? reject(error) : resolve()));
+  return port;
+}
+
+async function startStub() {
+  stub = createHttpServer(async (request, response) => {
+    try {
+      assert.equal(request.method, "POST");
+      assert.equal(request.url, "/api/generate");
+      assert.match(request.headers["content-type"] || "", /^application\/json\b/);
+      let body = "";
+      for await (const chunk of request) {
+        body += chunk;
+        assert.ok(body.length <= 100_000, "Stub request exceeded its size limit");
+      }
+      const payload = JSON.parse(body);
+      assert.equal(payload.model, "qwen3.5:4b-q4_K_M");
+      assert.equal(payload.stream, false);
+      assert.equal(payload.think, false);
+      assert.equal(payload.format, "json");
+      const expectedFact = "- " + typed.fact.id + " | topic=" + typed.fact.topic +
+        " | sources=" + typed.fact.sourceId + " | " + typed.fact.text;
+      assert.ok(payload.prompt.includes(expectedFact), "Reviewed base fact missing from Ollama prompt");
+      assert.ok(payload.prompt.includes("[사용자 질문]\n" + typed.question + "\n"), "Question missing from Ollama prompt");
+      stubRequests.push({ method: request.method, path: request.url });
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({
+        response: JSON.stringify({ kind: "grounded", text: typed.answer, factIds: [typed.fact.id] }),
+        prompt_eval_count: 20,
+        eval_count: 5,
+      }));
+    } catch (error) {
+      stubErrors.push(error.message);
+      response.writeHead(500, { "content-type": "application/json" });
+      response.end(JSON.stringify({ error: "Local stub rejected request" }));
+    }
+  });
+  stub.listen(0, "127.0.0.1");
+  await once(stub, "listening");
+  return "http://127.0.0.1:" + stub.address().port;
+}
+
+async function startApp(stubOrigin) {
+  directory = await mkdtemp(join(tmpdir(), "sejong-browser-"));
+  // Copy only runtime inputs: neither ignored .env files nor private data enter
+  // the test app. Dependencies are shared read-only; Next output and DB are not.
+  await Promise.all(["src", "public", "data", "package.json", "tsconfig.json", "next.config.ts", "postcss.config.mjs"]
+    .map((name) => cp(join(root, name), join(directory, name), { recursive: true })));
+  await symlink(join(root, "node_modules"), join(directory, "node_modules"), "dir");
+  const port = await freePort();
+  const origin = "http://127.0.0.1:" + port;
+  app = spawn(process.execPath, [
+    "node_modules/next/dist/bin/next", "dev", "--hostname", "127.0.0.1", "--port", String(port), "--webpack",
+  ], {
+    cwd: directory,
+    detached: process.platform !== "win32",
+    env: {
+      PATH: process.env.PATH,
+      NODE_ENV: "development",
+      NEXT_TELEMETRY_DISABLED: "1",
+      REALTIME_POC_ENABLED: "1",
+      APP_ORIGIN: origin,
+      OLLAMA_BASE_URL: stubOrigin,
+      OLLAMA_MODEL: "qwen3.5:4b-q4_K_M",
+      OLLAMA_MAX_ATTEMPTS: "1",
+      USAGE_DB_PATH: join(directory, "usage.sqlite"),
+      USAGE_PROVIDER_PLANS: JSON.stringify({ "ollama:llm_generation": { mode: "free", maxCostMicros: 0 } }),
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const capture = (chunk) => { appLog = (appLog + chunk.toString()).slice(-30_000); };
+  app.stdout.on("data", capture);
+  app.stderr.on("data", capture);
+  for (let attempt = 0; attempt < 120; attempt++) {
+    if (app.exitCode !== null || app.signalCode !== null) throw new Error("Isolated Next server exited during startup");
+    try {
+      const response = await fetch(origin + "/realtime-poc", { signal: AbortSignal.timeout(2000) });
+      if (response.ok) return origin;
+    } catch { /* Server is still starting. */ }
+    await delay(500);
+  }
+  throw new Error("Isolated Next server did not become ready");
+}
+
+async function setupContext(origin, { allowApi, allowSource }) {
   const context = await browser.newContext();
-  const unexpectedRequests = [];
+  const unexpected = [];
   let sourceNavigations = 0;
   await context.route("**/*", (route) => {
-    const url = new URL(route.request().url());
-    if (url.href === sourceUrl && route.request().isNavigationRequest()) {
-      sourceNavigations += 1;
-      // Check the popup destination without contacting the remote source.
+    const request = route.request();
+    const url = new URL(request.url());
+    if (allowSource && url.href === fixed.source.url && request.isNavigationRequest()) {
+      sourceNavigations++;
       return route.fulfill({ contentType: "text/html; charset=utf-8", body: "<h1>모의 사료 원문</h1>" });
     }
-    if (url.origin === base.origin && !url.pathname.startsWith("/api/")) {
+    if (url.origin === origin && (!url.pathname.startsWith("/api/") ||
+      (allowApi && request.method() === "POST" && ["/api/sessions", "/api/turns"].includes(url.pathname)))) {
       return route.continue();
     }
-    unexpectedRequests.push(url.pathname);
+    unexpected.push(request.method() + " " + url.origin + url.pathname);
     return route.abort();
   });
+  return { context, unexpected, getSourceNavigations: () => sourceNavigations };
+}
 
-  const page = await context.newPage();
-  page.setDefaultTimeout(10_000);
-  const errors = [];
+function watchPage(page, errors) {
+  page.setDefaultTimeout(15_000);
   page.on("pageerror", (error) => errors.push(error.message));
-  const response = await page.goto(new URL("/realtime-poc?sample=1", base.origin).href);
-  assert.ok(response?.ok(), "REALTIME_POC_ENABLED=1로 #114 통합 화면의 개발 서버를 실행하세요.");
-  const button = (name, scope = page) => scope.getByRole("button", { name, exact: true });
-  const enterConversation = async () => {
-    await button("세종대왕 만나기").click();
+}
+
+function button(page, name) {
+  return page.getByRole("button", { name, exact: true });
+}
+
+async function enter(page) {
+  const start = button(page, "세종대왕 만나기");
+  try {
+    await start.waitFor({ state: "visible", timeout: 8000 });
+  } catch {
+    throw new Error("#114 통합 대화 화면을 찾지 못했습니다. #114가 포함된 체크아웃인지 확인하세요.");
+  }
+  await start.click();
+}
+
+async function testSample(origin) {
+  const { context, unexpected, getSourceNavigations } = await setupContext(origin, { allowApi: false, allowSource: true });
+  const errors = [];
+  try {
+    const page = await context.newPage();
+    watchPage(page, errors);
+    const response = await page.goto(origin + "/realtime-poc?sample=1");
+    assert.equal(response.status(), 200);
+    await enter(page);
     await page.getByText("예시 대화", { exact: true }).waitFor();
-  };
+    const conversation = page.getByRole("region", { name: "세종대왕과 이야기하기" });
+    const textTurn = conversation.locator(".conversation-turn").filter({ hasText: fixed.question });
+    await page.getByRole("textbox", { name: "이어서 궁금한 점을 물어보세요" }).fill(fixed.question);
+    await button(page, "질문 보내기").click();
+    const sourceButton = button(textTurn, "이 이야기의 출처 보기");
+    await sourceButton.waitFor();
+    const textAnswer = (await textTurn.locator(".answer-bubble p").innerText()).trim();
+    for (const expected of fixed.answerCore) {
+      assert.ok(textAnswer.includes(expected), "고정 글 답변의 핵심 내용이 다릅니다: " + expected);
+    }
 
-  await enterConversation();
-  const conversation = page.getByRole("region", { name: "세종대왕과 이야기하기" });
-  const textTurn = conversation.locator(".conversation-turn").filter({ hasText: textQuestion });
-  await page.getByRole("textbox", { name: "이어서 궁금한 점을 물어보세요" }).fill(textQuestion);
-  await button("질문 보내기").click();
-  await textTurn.getByText(textQuestion, { exact: true }).waitFor();
-  const sourceButton = button("이 이야기의 출처 보기", textTurn);
-  await sourceButton.waitFor();
-  const textAnswer = await textTurn.locator(".answer-bubble p").innerText();
-  assert.ok(textAnswer.trim());
+    await button(page, "말로 질문").click();
+    const voicePanel = page.getByRole("region", { name: "음성 대화" });
+    await button(voicePanel, "대화 시작").click();
+    await voicePanel.getByRole("status").getByText("듣는 중", { exact: true }).waitFor();
+    await voicePanel.getByRole("textbox", { name: "모의 음성 질문 내용" }).fill(fixed.voiceQuestion);
+    await button(voicePanel, "음성 이벤트 보내기").click();
+    await conversation.getByText(fixed.voiceQuestion, { exact: true }).waitFor();
+    await conversation.getByText(fixed.voiceAnswer, { exact: true }).waitFor();
 
-  await button("말로 질문").click();
-  const voicePanel = page.getByRole("region", { name: "음성 대화" });
-  await button("대화 시작", voicePanel).click();
-  await voicePanel.getByRole("status").getByText("듣는 중", { exact: true }).waitFor();
-  await voicePanel.getByRole("textbox", { name: "모의 음성 질문 내용" }).fill(voiceQuestion);
-  await button("음성 이벤트 보내기", voicePanel).click();
-  await conversation.getByText(voiceQuestion, { exact: true }).waitFor();
-  await conversation.getByText(voiceAnswer, { exact: true }).waitFor();
+    await sourceButton.click();
+    assert.equal(await sourceButton.getAttribute("aria-expanded"), "true");
+    await textTurn.getByText(fixed.source.title, { exact: true }).waitFor();
+    const sourceLink = textTurn.getByRole("link", { name: "원문 보기", exact: true });
+    assert.equal(await sourceLink.getAttribute("href"), fixed.source.url);
+    const [popup] = await Promise.all([page.waitForEvent("popup"), sourceLink.click()]);
+    await popup.waitForURL(fixed.source.url);
+    await popup.getByRole("heading", { name: "모의 사료 원문", exact: true }).waitFor();
+    await popup.close();
 
-  await sourceButton.click();
-  assert.equal(await sourceButton.getAttribute("aria-expanded"), "true");
-  await textTurn.getByText(sourceTitle, { exact: true }).waitFor();
-  const sourceLink = textTurn.getByRole("link", { name: "원문 보기", exact: true });
-  assert.equal(await sourceLink.getAttribute("href"), sourceUrl);
-  const [popup] = await Promise.all([page.waitForEvent("popup"), sourceLink.click()]);
-  await popup.waitForURL(sourceUrl);
-  await popup.getByRole("heading", { name: "모의 사료 원문", exact: true }).waitFor();
-  await popup.close();
+    await button(page, "세종톡 소개 화면").click();
+    await button(page.getByRole("dialog", { name: "첫 화면으로 돌아갈까요?" }), "보관하고 돌아가기").click();
+    await button(page, "세종대왕 만나기").waitFor();
+    await page.reload();
+    await enter(page);
+    await page.getByText("예시 대화", { exact: true }).waitFor();
+    await button(page, "이전 대화").click();
+    const history = page.getByRole("dialog", { name: "이전 대화" });
+    await history.getByRole("button").filter({ hasText: fixed.question }).click();
+    const turns = history.getByRole("article");
+    await turns.first().waitFor();
+    assert.equal(await turns.count(), 2);
+    await turns.nth(0).getByText(fixed.question, { exact: true }).waitFor();
+    await turns.nth(0).getByText(textAnswer, { exact: true }).waitFor();
+    assert.equal(await turns.nth(0).getByRole("link", { name: "원문 보기", exact: true }).getAttribute("href"), fixed.source.url);
+    await turns.nth(1).getByText(fixed.voiceQuestion, { exact: true }).waitFor();
+    await turns.nth(1).getByText(fixed.voiceAnswer, { exact: true }).waitFor();
+    assert.equal(getSourceNavigations(), 1);
+    assert.deepEqual(unexpected, [], "Unexpected sample API or external requests");
+    assert.deepEqual(errors, [], "Uncaught sample page errors");
+    console.log("PASS: 고정 글 답변 핵심 → 모의 음성 → 출처 → 홈 → 이전 대화");
+  } finally {
+    await context.close();
+  }
+}
 
-  await button("세종톡 소개 화면").click();
-  const homeConfirmation = page.getByRole("dialog", { name: "첫 화면으로 돌아갈까요?" });
-  await button("보관하고 돌아가기", homeConfirmation).click();
-  await button("세종대왕 만나기").waitFor();
-  await page.reload();
-  await enterConversation();
-  await button("이전 대화").click();
-  const history = page.getByRole("dialog", { name: "이전 대화" });
-  await history.getByRole("button").filter({ hasText: textQuestion }).click();
-  const turns = history.getByRole("article");
-  await turns.first().waitFor();
-  assert.equal(await turns.count(), 2);
-  await turns.nth(0).getByText(textQuestion, { exact: true }).waitFor();
-  await turns.nth(0).getByText(textAnswer, { exact: true }).waitFor();
-  assert.equal(await turns.nth(0).getByRole("link", { name: "원문 보기", exact: true }).getAttribute("href"), sourceUrl);
-  await turns.nth(1).getByText(voiceQuestion, { exact: true }).waitFor();
-  await turns.nth(1).getByText(voiceAnswer, { exact: true }).waitFor();
+async function testTypedApi(origin) {
+  const { context, unexpected } = await setupContext(origin, { allowApi: true, allowSource: false });
+  const errors = [];
+  try {
+    const page = await context.newPage();
+    watchPage(page, errors);
+    const response = await page.goto(origin + "/realtime-poc");
+    assert.equal(response.status(), 200);
+    const sessionPromise = page.waitForResponse((item) => item.url() === origin + "/api/sessions" && item.request().method() === "POST");
+    await enter(page);
+    const session = await sessionPromise;
+    assert.equal(session.status(), 201, "Session HTTP status");
+    assert.deepEqual(session.request().postDataJSON(), { characterId: "sejong" });
+    assert.equal((await session.json()).status, "created");
+    assert.equal(await page.getByText("예시 대화", { exact: true }).count(), 0);
 
-  assert.equal(sourceNavigations, 1);
-  assert.deepEqual(unexpectedRequests, [], "Unexpected API or external requests");
-  assert.deepEqual(errors, [], "Uncaught browser errors");
-  console.log("PASS: 글 질문 → 모의 음성 → 출처 탭 → 홈 복귀 → 새로고침 후 이전 대화");
+    const conversation = page.getByRole("region", { name: "세종대왕과 이야기하기" });
+    const turn = conversation.locator(".conversation-turn").filter({ hasText: typed.question });
+    await page.getByRole("textbox", { name: "이어서 궁금한 점을 물어보세요" }).fill(typed.question);
+    const [turnResponse] = await Promise.all([
+      page.waitForResponse((item) => item.url() === origin + "/api/turns" && item.request().method() === "POST"),
+      button(page, "질문 보내기").click(),
+    ]);
+    assert.equal(turnResponse.status(), 200, "Turn HTTP status");
+    const sent = turnResponse.request().postDataJSON();
+    assert.deepEqual(Object.keys(sent).sort(), ["requestId", "text"]);
+    assert.equal(sent.text, typed.question);
+    assert.match(sent.requestId, /^[A-Za-z0-9_-]{1,128}$/);
+    const result = await turnResponse.json();
+    assert.equal(result.requestId, sent.requestId);
+    assert.equal(result.operation, "turn");
+    assert.equal(result.status, "approved");
+    assert.equal(result.answer.kind, "grounded");
+    assert.equal(result.answer.text, typed.answer);
+    assert.deepEqual(result.answer.factIds, [typed.fact.id]);
+    assert.deepEqual(result.answer.sources, [typed.source]);
+    await turn.getByText(typed.answer, { exact: true }).waitFor({ state: "visible" });
+    const sourceButton = button(turn, "이 이야기의 출처 보기");
+    await sourceButton.click();
+    assert.equal(await sourceButton.getAttribute("aria-expanded"), "true");
+    await turn.getByText(typed.source.title, { exact: true }).waitFor({ state: "visible" });
+    await turn.getByText(typed.source.institution, { exact: true }).waitFor({ state: "visible" });
+    assert.equal(await turn.getByRole("link", { name: "원문 보기", exact: true }).getAttribute("href"), typed.source.url);
+    assert.deepEqual(stubRequests, [{ method: "POST", path: "/api/generate" }]);
+    assert.deepEqual(stubErrors, []);
+    assert.deepEqual(unexpected, [], "Unexpected typed API or external requests");
+    assert.deepEqual(errors, [], "Uncaught typed page errors");
+    console.log("PASS: 실제 세션 201 → 실제 글 질문 200/approved → 로컬 스텁과 사료 출처 표시");
+  } finally {
+    await context.close();
+  }
+}
+
+try {
+  const stubOrigin = await startStub();
+  const origin = await startApp(stubOrigin);
+  browser = await chromium.launch({
+    headless: true,
+    ...(process.env.SEJONG_BROWSER_EXECUTABLE_PATH ? { executablePath: process.env.SEJONG_BROWSER_EXECUTABLE_PATH } : {}),
+  });
+  await testSample(origin);
+  await testTypedApi(origin);
+} catch (error) {
+  if (stubErrors.length) console.error("Local stub errors:", stubErrors);
+  if (appLog) console.error("Isolated Next log:\n" + appLog);
+  throw error;
 } finally {
-  await browser.close();
+  await cleanup();
 }

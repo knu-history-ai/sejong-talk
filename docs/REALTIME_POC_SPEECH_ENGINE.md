@@ -73,19 +73,20 @@ npm run test:http         # WS 서버 통합 테스트 포함. ElevenLabs 역할
 
 #### 글·모의 음성 대화 브라우저 테스트
 
-[#114의 통합 화면](https://github.com/knu-history-ai/sejong-talk/pull/114)이 있는 체크아웃에서 `REALTIME_POC_ENABLED=1`로 개발 서버를 실행합니다. 두 PR을 함께 확인할 때는 #114 체크아웃에서 서버를 띄우고, 브라우저 테스트를 추가한 이 브랜치의 체크아웃에서 아래 테스트 명령을 실행합니다. macOS·Linux 예시입니다.
+[#114의 통합 화면](https://github.com/knu-history-ai/sejong-talk/pull/114)이 테스트와 함께 있는 체크아웃이 필요합니다. #114가 아직 열려 있어 기본 브랜치에 통합 화면이 없다면 이 검사는 통과할 수 없습니다. 브라우저 CI는 이 의존성을 숨기지 않고 별도 `browser-check` 실패로 표시합니다. #114가 통합되고 이 검사가 실제로 통과하기 전까지 이 작업의 PR은 Draft로 유지합니다. 별도의 자동 생략 게이트는 없습니다.
 
 ```bash
-REALTIME_POC_ENABLED=1 npm run dev -- --hostname 127.0.0.1
-```
-
-Google Chrome과 Playwright가 필요합니다. 이 저장소에서 Playwright를 설치하지 않았다면 `npm install --no-save --package-lock=false playwright`로 로컬에만 설치하거나, 설치된 Playwright의 절대 `index.mjs` 경로를 `PLAYWRIGHT_MODULE`에 지정하세요. 다른 터미널에서 실행합니다.
-
-```bash
+node --version             # Node 24
+npm ci
+npx --no-install playwright install --only-shell chromium
 npm run test:browser:integrated
 ```
 
-기본 주소는 `http://127.0.0.1:3000`이며, 포트가 다르면 `BASE_URL`에 로컬 주소를 지정합니다. 글 질문, 모의 음성 문답, 출처 열기, 첫 화면으로 돌아가 보관, 새로고침 후 이전 대화 재열기를 확인합니다. 외부 원문 탭은 주소와 열림을 검증하고 페이지 본문은 모의 응답으로 띄웁니다. API 키, 실제 마이크 또는 외부 음성·모델 연결은 필요 없습니다.
+`playwright`는 lockfile에 고정되어 있으며 설치 명령은 해당 버전에 맞는 Chromium 헤드리스 셸을 받습니다. CI는 Linux 시스템 의존성도 함께 설치합니다. 테스트 명령 하나가 임시 디렉터리와 임의의 로컬 포트에 Next 개발 서버와 Ollama 스텁을 띄우고 종료 시 정리합니다. `.env`·개인 파일과 기존 서버·DB는 사용하지 않습니다.
+
+예시 화면에서는 고정 글 답변의 핵심 내용, 모의 음성 문답, 출처 탭, 홈 복귀와 새로고침 후 이전 대화를 확인합니다. 별도의 일반 화면에서는 고정 답변에 해당하지 않는 창제 목적 질문으로 실제 `/api/sessions`와 `/api/turns`의 요청·응답, 검토 완료 사실 카드가 포함된 스텁 요청, 화면의 답변·출처와 URL을 확인합니다. 출처 원문은 외부에 접속하지 않고 탭 동작만 모의합니다. API 키, 실제 마이크 또는 외부 음성·모델 연결은 필요 없습니다. 이는 실제 모델의 답변 품질이나 실제 음성 연결을 검증하는 시험이 아닙니다.
+
+오프라인 로컬 확인에서 이미 설치한 브라우저를 사용해야 할 때만 `SEJONG_BROWSER_EXECUTABLE_PATH`에 실행 파일의 절대 경로를 지정할 수 있습니다. 이 경우 고정된 Chromium 설치 자체를 검증한 결과는 아니며, CI는 이 옵션을 사용하지 않습니다.
 
 ### B. 실제 엔진으로 하는 시험 (유료 계정, 실행 전 담당과 확인)
 
