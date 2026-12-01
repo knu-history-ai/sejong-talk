@@ -110,6 +110,7 @@ test("Hunminjeongeum timing questions select the matching date card", async () =
     ["한글은 어느 달에 만들었나요?", creation, promulgation],
     ["훈민정음을 지으신 해가 몇 년인가요?", creation, promulgation],
     ["한글은 언제 만들어졌다고 알려졌나요?", creation, promulgation],
+    ["한글은 언제 만들었는지 알려주셨으면 좋겠어요.", creation, promulgation],
     ["훈민정음을 정확히 12월 30일에 만든 것이 맞나요?", creation, promulgation],
     ["훈민정음 창제 기록이 실린 기사의 표제 날짜는 언제인가요?", creation, promulgation],
     ["훈민정음을 언제 반포했나요?", promulgation, creation],
@@ -143,7 +144,7 @@ test("a short timing follow-up uses the previous topic without overriding a new 
   const selectIds = (question, ...context) => selectReviewedFactsForQuestion(knowledgeBase, question, undefined, context)
     .map((fact) => fact.id);
 
-  for (const question of ["그럼 반포는 언제 했나요?", "그러면, 반포는요?", "언제 반포했나요?"]) {
+  for (const question of ["그럼 반포는 언제 했나요?", "그러면, 반포는요?", "언제 반포했나요?", "그럼 몇 년에 반포했나요?"]) {
     assert.deepEqual(selectIds(question, previous), [promulgation], question);
     assert.deepEqual(selectIds(question), [], question);
     assert.deepEqual(selectIds(question, "측우기는 언제 만들었나요?"), [], question);
@@ -154,6 +155,7 @@ test("a short timing follow-up uses the previous topic without overriding a new 
     "그럼 측우기는 언제 만들었나요?",
     "반포역은 언제 문을 열었나요?",
     "반포한 법령은 언제 폐지됐나요?",
+    "그럼 반포는 경국대전의 경우 언제였나요?",
     "반포는 왜 했나요?",
   ]) {
     assert.ok(!selectIds(question, previous).includes(promulgation), question);
