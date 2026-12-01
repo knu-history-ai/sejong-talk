@@ -1,10 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { loadTs } from "./helpers/load-ts.mjs";
-const { readSavedChats, saveChat, clearSavedChats, mergeConversationTurns, runExclusive, CHAT_HISTORY_KEY, CHAT_CLEAR_EVENT_KEY } = loadTs("src/features/chat/chat-history.ts");
+const { readSavedChats, saveChat, clearSavedChats, mergeConversationTurns, CHAT_HISTORY_KEY, CHAT_ITEM_PREFIX, CHAT_CLEAR_EVENT_KEY } = loadTs("src/features/chat/chat-history.ts");
 function storage() {
   const values = new Map();
-  return { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), removeItem: (key) => values.delete(key) };
+  return {
+    get length() { return values.size; },
+    key: (index) => [...values.keys()][index] ?? null,
+    getItem: (key) => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, String(value)),
+    removeItem: (key) => values.delete(key),
+  };
 }
 function chat(id) {
   return { id, title: "세종의 업적", savedAt: "2026-10-07T00:00:00Z", sample: false, turns: [
@@ -84,12 +90,14 @@ test("unanswered voice question before switching modes stays cancelled in its or
 test("saveChat aborts and rolls back if another tab clears history right before setItem", () => {
   const disk = storage();
   const racingStorage = {
+    get length() { return disk.length; },
+    key: (index) => disk.key(index),
     getItem: (key) => disk.getItem(key),
     removeItem: (key) => disk.removeItem(key),
     setItem(key, value) {
-      if (key === CHAT_HISTORY_KEY) {
+      if (key.startsWith(CHAT_ITEM_PREFIX)) {
         // Simulate another tab completing deleteAllChats while paused right before setItem.
-        disk.removeItem(CHAT_HISTORY_KEY);
+        clearSavedChats(disk);
         disk.setItem(CHAT_CLEAR_EVENT_KEY, "other-tab-clear");
       }
       disk.setItem(key, value);
@@ -100,31 +108,25 @@ test("saveChat aborts and rolls back if another tab clears history right before 
   assert.deepEqual(readSavedChats(disk), []);
 });
 
-test('fallback rollback removes only the stale chat and keeps records saved after a clear', () => {
+test("paused saveChat does not erase newer chat saved after clear or resurrect deleted old chat", () => {
   const disk = storage();
+  saveChat(disk, chat("old"));
   const racingStorage = {
+    get length() { return disk.length; },
+    key: (index) => disk.key(index),
     getItem: (key) => disk.getItem(key),
     removeItem: (key) => disk.removeItem(key),
     setItem(key, value) {
-      disk.setItem(key, value);
-      if (key === CHAT_HISTORY_KEY && !disk.getItem(CHAT_CLEAR_EVENT_KEY)) {
-        disk.setItem(CHAT_CLEAR_EVENT_KEY, 'other-tab-clear');
-        const next = JSON.parse(value);
-        disk.setItem(CHAT_HISTORY_KEY, JSON.stringify([{ ...chat('newer'), turns: chat('newer').turns.slice(0, 1) }, ...next]));
+      if (key === `${CHAT_ITEM_PREFIX}stale`) {
+        // Simulate Tab B clearing "old" and saving "newer" while Tab A is paused right before setItem.
+        clearSavedChats(disk);
+        disk.setItem(CHAT_CLEAR_EVENT_KEY, "other-tab-clear");
+        saveChat(disk, chat("newer"), { expectedClearToken: "other-tab-clear" });
       }
+      disk.setItem(key, value);
     },
   };
-  saveChat(racingStorage, chat('stale'), { expectedClearToken: null });
-  assert.deepEqual(readSavedChats(disk).map((item) => item.id), ['newer']);
-});
-
-test('runExclusive serializes tasks through the lock manager', async () => {
-  let tail = Promise.resolve();
-  const locks = { request: (name, callback) => { const run = tail.then(callback); tail = run.catch(() => {}); return run; } };
-  const order = [];
-  const first = runExclusive(async () => { order.push('a-start'); await new Promise((r) => setTimeout(r, 20)); order.push('a-end'); }, locks);
-  const second = runExclusive(() => { order.push('b'); }, locks);
-  await Promise.all([first, second]);
-  assert.deepEqual(order, ['a-start', 'a-end', 'b']);
-  assert.equal(await runExclusive(() => 'direct', undefined), 'direct');
+  const saved = saveChat(racingStorage, chat("stale"), { expectedClearToken: null });
+  assert.deepEqual(saved.map((item) => item.id), ["newer"]);
+  assert.deepEqual(readSavedChats(disk).map((item) => item.id), ["newer"]);
 });

@@ -77,6 +77,8 @@ function memoryStorage() {
   const writes = [];
   return {
     failedWrites, writes,
+    get length() { return values.size; },
+    key: (index) => [...values.keys()][index] ?? null,
     getItem: (key) => values.get(key) ?? null,
     setItem(key, value) {
       writes.push({ key, value, failed: failedWrites.has(key) });
@@ -242,6 +244,7 @@ export function mountChat({ sourceRoot = process.env.CHAT_LIFECYCLE_SOURCE_ROOT 
         .map((node) => textContent(descendants(node, (child) => child.type === "p")[0]));
     },
     savedChats() { return structuredClone(archives.readSavedChats(storage)); },
+    clearHistoryStorage() { archives.clearSavedChats(storage); },
     otherTabStorage(key, newValue = null) {
       const oldValue = storage.getItem(key);
       if (newValue === null) storage.removeItem(key);

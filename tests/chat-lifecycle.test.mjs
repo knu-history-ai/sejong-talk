@@ -46,7 +46,7 @@ for (const key of ["sejong-chat-history-v1", "sejong-chat-clear"]) {
     await app.click("보관하고 돌아가기");
     assert.equal(app.isChat(), false);
 
-    app.storage.removeItem(app.historyKey);
+    app.clearHistoryStorage();
     app.otherTabStorage(key, key === app.historyKey ? null : "other-tab-clear");
     await start(app);
     assert.deepEqual(app.savedChats(), [], "restart must not archive turns that another tab deleted");
@@ -77,7 +77,7 @@ test("a delayed cross-tab clear cannot be undone by archiving the active convers
   const app = setup(t);
   await start(app);
   await ask(app, "삭제된 대화에 남아 있던 질문");
-  app.storage.removeItem(app.historyKey);
+  app.clearHistoryStorage();
   app.storage.setItem("sejong-chat-clear", "clear-from-other-tab");
 
   app.click("세종톡 소개 화면");

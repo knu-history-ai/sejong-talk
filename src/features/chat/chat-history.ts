@@ -12,9 +12,10 @@ export interface SavedChat {
   turns: Conversation[];
 }
 export const CHAT_HISTORY_KEY = "sejong-chat-history-v1";
+export const CHAT_ITEM_PREFIX = "sejong-chat-item-";
 export const CHAT_CLEAR_EVENT_KEY = "sejong-chat-clear";
 export const MAX_SAVED_CHATS = 30;
-type StorageLike = Pick<Storage, "getItem" | "setItem"> & Partial<Pick<Storage, "removeItem">>;
+type StorageLike = Pick<Storage, "getItem" | "setItem"> & Partial<Pick<Storage, "removeItem" | "key" | "length">>;
 
 export function mergeConversationTurns(history: Conversation[], voiceLines: OrderedVoiceLine[]): Conversation[] {
   const voiceTurns: Conversation[] = [];
@@ -34,49 +35,79 @@ export function mergeConversationTurns(history: Conversation[], voiceLines: Orde
   return [...history, ...voiceTurns].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
 }
 
-export function clearSavedChats(storage: Pick<Storage, "removeItem">): void {
+function itemKey(id: string): string {
+  return `${CHAT_ITEM_PREFIX}${id}`;
+}
+
+function listItemKeys(storage: Partial<Pick<Storage, "length" | "key">>): string[] {
+  if (typeof storage.length !== "number" || typeof storage.key !== "function") return [];
+  const keys: string[] = [];
+  for (let i = 0; i < storage.length; i++) {
+    const key = storage.key(i);
+    if (key?.startsWith(CHAT_ITEM_PREFIX)) keys.push(key);
+  }
+  return keys;
+}
+
+function isValidSavedChat(chat: unknown): chat is SavedChat {
+  if (!chat || typeof chat !== "object") return false;
+  const candidate = chat as SavedChat;
+  return typeof candidate.id === "string" && typeof candidate.title === "string" &&
+    typeof candidate.savedAt === "string" && Number.isFinite(Date.parse(candidate.savedAt)) &&
+    typeof candidate.sample === "boolean" && Array.isArray(candidate.turns) &&
+    candidate.turns.every((turn: Conversation) =>
+      turn && typeof turn.question === "string" && ["failed", "answered", "cancelled"].includes(turn.status) &&
+      (turn.answer === null || (typeof turn.answer?.text === "string" && Array.isArray(turn.answer.sources) &&
+        turn.answer.sources.every((source) =>
+          source && typeof source.id === "string" && typeof source.title === "string" &&
+          typeof source.institution === "string" && typeof source.url === "string"))));
+}
+
+export function clearSavedChats(storage: Pick<Storage, "removeItem"> & Partial<Pick<Storage, "length" | "key">>): void {
+  for (const key of listItemKeys(storage)) storage.removeItem(key);
   storage.removeItem(CHAT_HISTORY_KEY);
 }
 
 export function readSavedChats(storage: StorageLike): SavedChat[] {
-  const raw = storage.getItem(CHAT_HISTORY_KEY);
-  if (raw === null) return [];
-  const data: unknown = JSON.parse(raw);
-  if (!Array.isArray(data) || !data.every((chat) => chat && typeof chat.id === "string" &&
-    typeof chat.title === "string" && typeof chat.savedAt === "string" && Number.isFinite(Date.parse(chat.savedAt)) &&
-    typeof chat.sample === "boolean" && Array.isArray(chat.turns) && chat.turns.every((turn: Conversation) =>
-      turn && typeof turn.question === "string" && ["failed", "answered", "cancelled"].includes(turn.status) &&
-      (turn.answer === null || (typeof turn.answer?.text === "string" && Array.isArray(turn.answer.sources) && turn.answer.sources.every((source) =>
-        source && typeof source.id === "string" && typeof source.title === "string" && typeof source.institution === "string" && typeof source.url === "string")))))) {
-    throw new Error("Invalid saved chats");
+  const byId = new Map<string, { chat: SavedChat; order: number }>();
+  let order = 0;
+  const legacyRaw = storage.getItem(CHAT_HISTORY_KEY);
+  if (legacyRaw !== null) {
+    const data: unknown = JSON.parse(legacyRaw);
+    if (!Array.isArray(data) || !data.every(isValidSavedChat)) throw new Error("Invalid saved chats");
+    for (let i = data.length - 1; i >= 0; i--) byId.set(data[i].id, { chat: data[i], order: order++ });
   }
-  return data.slice(0, MAX_SAVED_CHATS);
+  for (const key of listItemKeys(storage)) {
+    const raw = storage.getItem(key);
+    if (raw === null) continue;
+    const parsed: unknown = JSON.parse(raw);
+    if (!isValidSavedChat(parsed)) throw new Error("Invalid saved chats");
+    byId.set(parsed.id, { chat: parsed, order: order++ });
+  }
+  return [...byId.values()]
+    .sort((a, b) => Date.parse(b.chat.savedAt) - Date.parse(a.chat.savedAt) || b.order - a.order)
+    .map((entry) => entry.chat)
+    .slice(0, MAX_SAVED_CHATS);
 }
 
 export function saveChat(storage: StorageLike, chat: SavedChat, options?: { expectedClearToken?: string | null }): SavedChat[] {
   const hasClearGuard = options !== undefined && "expectedClearToken" in options;
-  if (hasClearGuard && storage.getItem(CHAT_CLEAR_EVENT_KEY) !== options.expectedClearToken) return [];
+  if (hasClearGuard && storage.getItem(CHAT_CLEAR_EVENT_KEY) !== options.expectedClearToken) return readSavedChats(storage);
   const previous = readSavedChats(storage);
   if (!chat.turns.length) return previous;
-  const next = [{ ...chat, turns: chat.turns.map((turn) => ({ ...turn, status: turn.status === "loading" ? "cancelled" as const : turn.status })) },
-    ...previous.filter((item) => item.id !== chat.id)].slice(0, MAX_SAVED_CHATS);
-  storage.setItem(CHAT_HISTORY_KEY, JSON.stringify(next));
-  // Fallback for browsers without Web Locks: if a clear slipped in, drop only this chat, never other tabs' newer records.
+  const normalized: SavedChat = {
+    ...chat,
+    turns: chat.turns.map((turn) => ({ ...turn, status: turn.status === "loading" ? "cancelled" as const : turn.status })),
+  };
+  const key = itemKey(normalized.id);
+  storage.setItem(key, JSON.stringify(normalized));
+  // If another tab cleared history before or during setItem, remove only this stale item without touching newer chats.
   if (hasClearGuard && storage.getItem(CHAT_CLEAR_EVENT_KEY) !== options.expectedClearToken) {
-    const rest = readSavedChats(storage).filter((item) => item.id !== chat.id);
-    if (rest.length) storage.setItem(CHAT_HISTORY_KEY, JSON.stringify(rest));
-    else storage.removeItem?.(CHAT_HISTORY_KEY);
-    return rest;
+    storage.removeItem?.(key);
+    return readSavedChats(storage);
   }
-  return next;
-}
-
-export const CHAT_LOCK_NAME = "sejong-chat-history-lock";
-type LockManagerLike = { request<T>(name: string, callback: () => Promise<T>): Promise<T> };
-
-/** Serializes archive writes and delete-all across tabs. Without Web Locks the task runs synchronously. */
-export function runExclusive<T>(task: () => T,
-  locks: LockManagerLike | undefined = typeof navigator !== "undefined" ? (navigator.locks as unknown as LockManagerLike | undefined) : undefined): T | Promise<T> {
-  if (!locks) return task();
-  return locks.request(CHAT_LOCK_NAME, async () => task());
+  const all = [normalized, ...previous.filter((item) => item.id !== normalized.id)]
+    .sort((a, b) => Date.parse(b.savedAt) - Date.parse(a.savedAt));
+  for (const evicted of all.slice(MAX_SAVED_CHATS)) storage.removeItem?.(itemKey(evicted.id));
+  return all.slice(0, MAX_SAVED_CHATS);
 }

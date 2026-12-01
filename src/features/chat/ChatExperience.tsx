@@ -2,7 +2,7 @@
 
 import Image from "next/image";
 import { requestSampleTurn } from "./sample-turn";
-import { CHAT_CLEAR_EVENT_KEY, CHAT_HISTORY_KEY, clearSavedChats, mergeConversationTurns, readSavedChats, runExclusive, saveChat, type Conversation, type OrderedVoiceLine, type SavedChat } from "./chat-history";
+import { CHAT_CLEAR_EVENT_KEY, CHAT_HISTORY_KEY, clearSavedChats, mergeConversationTurns, readSavedChats, saveChat, type Conversation, type OrderedVoiceLine, type SavedChat } from "./chat-history";
 import { ChatVoiceButton } from "../voice-input/chat-voice-button";
 import { ChatAnswerAudio } from "../voice-output/chat-answer-audio";
 import { createChatSession, deleteChatSession, requestTurn, cancelTurn } from "./api";
@@ -259,52 +259,44 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     setFailNextAnswer(false);
   }
 
-  // Returns synchronously when Web Locks are unavailable; otherwise a promise. Callers use awaitArchive().
-  function archiveCurrentChat(expectedClearToken = chatClearToken.current): boolean | Promise<boolean> {
+  function archiveCurrentChat(expectedClearToken = chatClearToken.current): boolean {
     const currentHistory = historyRef.current;
     const currentVoiceLines = voiceLinesRef.current;
     if (!currentHistory.length && !currentVoiceLines.length) return true;
-    const failed = () => {
+    try {
+      const clearToken = window.localStorage.getItem(CHAT_CLEAR_EVENT_KEY);
+      if (clearToken !== expectedClearToken) {
+        // A different tab cleared history after this transcript began. Do not resurrect it.
+        chatClearToken.current = clearToken;
+        archiveId.current = null;
+        setHistoryState([]);
+        voiceLinesRef.current = [];
+        setVoiceLines([]);
+        nextOrder.current = 0;
+        return true;
+      }
+      const id = archiveId.current ??= crypto.randomUUID();
+      const turns = mergeConversationTurns(currentHistory, currentVoiceLines);
+      const saved = saveChat(window.localStorage, {
+        id, title: turns[0]?.question.slice(0, 40) ?? "음성 대화", savedAt: new Date().toISOString(), sample: showSamples, turns,
+      }, { expectedClearToken });
+      const latestClearToken = window.localStorage.getItem(CHAT_CLEAR_EVENT_KEY);
+      if (latestClearToken !== expectedClearToken) {
+        chatClearToken.current = latestClearToken;
+        archiveId.current = null;
+        setHistoryState([]);
+        voiceLinesRef.current = [];
+        setVoiceLines([]);
+        nextOrder.current = 0;
+      }
+      setSavedChats(saved);
+      setArchiveError("");
+      return true;
+    } catch {
       const message = "대화를 보관하지 못했어요. 브라우저 저장 공간과 설정을 확인해 주세요. 현재 대화는 유지됩니다.";
       setArchiveError(message);
       setNotice(message);
       return false;
-    };
-    try {
-      // Read-check-write runs under a cross-tab lock so a delete-all cannot interleave with it.
-      const result = runExclusive(() => {
-        const clearToken = window.localStorage.getItem(CHAT_CLEAR_EVENT_KEY);
-        if (clearToken !== expectedClearToken) {
-          // A different tab cleared history after this transcript began. Do not resurrect it.
-          chatClearToken.current = clearToken;
-          archiveId.current = null;
-          setHistoryState([]);
-          voiceLinesRef.current = [];
-          setVoiceLines([]);
-          nextOrder.current = 0;
-          return true;
-        }
-        const id = archiveId.current ??= crypto.randomUUID();
-        const turns = mergeConversationTurns(currentHistory, currentVoiceLines);
-        const saved = saveChat(window.localStorage, {
-          id, title: turns[0]?.question.slice(0, 40) ?? "음성 대화", savedAt: new Date().toISOString(), sample: showSamples, turns,
-        }, { expectedClearToken });
-        const latestClearToken = window.localStorage.getItem(CHAT_CLEAR_EVENT_KEY);
-        if (latestClearToken !== expectedClearToken) {
-          chatClearToken.current = latestClearToken;
-          archiveId.current = null;
-          setHistoryState([]);
-          voiceLinesRef.current = [];
-          setVoiceLines([]);
-          nextOrder.current = 0;
-        }
-        setSavedChats(saved);
-        setArchiveError("");
-        return true;
-      });
-      return result instanceof Promise ? result.catch(failed) : result;
-    } catch {
-      return failed();
     }
   }
 
@@ -326,16 +318,11 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     try {
       stopFixedAnswerSpeech();
       await voiceStop.current?.();
-      // Write the clear marker first, then delete records, under the same lock archive writes use.
+      // Write the clear marker first so concurrent per-item saves roll back, then remove all saved items.
       const clearToken = crypto.randomUUID();
-      let tokenWritten = false;
-      const exclusive = runExclusive(() => {
-        try { window.localStorage.setItem(CHAT_CLEAR_EVENT_KEY, clearToken); tokenWritten = true; } catch { /* Records are still removed below. */ }
-        // Clear only chat storage; unrelated browser preferences remain intact.
-        clearSavedChats(window.localStorage);
-      });
-      if (exclusive instanceof Promise) await exclusive;
-      if (tokenWritten) chatClearToken.current = clearToken;
+      try { window.localStorage.setItem(CHAT_CLEAR_EVENT_KEY, clearToken); chatClearToken.current = clearToken; } catch { /* Records are still removed below. */ }
+      // Clear only chat storage; unrelated browser preferences remain intact.
+      clearSavedChats(window.localStorage);
       cancelAudio.current?.();
       const controller = activeRequest.current;
       activeRequest.current = null;
@@ -391,9 +378,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     stopFixedAnswerSpeech();
     if (voiceStop.current) await voiceStop.current();
     if (clearGeneration.current !== generation) return;
-    let archived = archiveCurrentChat(expectedClearToken);
-    if (archived instanceof Promise) archived = await archived;
-    if (!archived) return;
+    if (!archiveCurrentChat(expectedClearToken)) return;
     startingRef.current = true;
     setStarting(true);
     cancelAnswer();
@@ -426,9 +411,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
 
   async function startChat() {
     if (startingRef.current) return;
-    let archived = archiveCurrentChat();
-    if (archived instanceof Promise) archived = await archived;
-    if (!archived) return;
+    if (!archiveCurrentChat()) return;
     startingRef.current = true; setStarting(true); setNotice("");
     const sample = process.env.NODE_ENV === "development" && new URLSearchParams(window.location.search).get("sample") === "1";
     try {
@@ -460,9 +443,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     stopFixedAnswerSpeech();
     if (voiceStop.current) await voiceStop.current();
     if (clearGeneration.current !== generation) return;
-    let archived = archiveCurrentChat(expectedClearToken);
-    if (archived instanceof Promise) archived = await archived;
-    if (!archived) return;
+    if (!archiveCurrentChat(expectedClearToken)) return;
     cancelAnswer();
     setHomeConfirm(false);
     setStarted(false);
