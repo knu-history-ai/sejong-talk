@@ -12,8 +12,9 @@ export interface SavedChat {
   turns: Conversation[];
 }
 export const CHAT_HISTORY_KEY = "sejong-chat-history-v1";
+export const CHAT_CLEAR_EVENT_KEY = "sejong-chat-clear";
 export const MAX_SAVED_CHATS = 30;
-type StorageLike = Pick<Storage, "getItem" | "setItem">;
+type StorageLike = Pick<Storage, "getItem" | "setItem"> & Partial<Pick<Storage, "removeItem">>;
 
 export function mergeConversationTurns(history: Conversation[], voiceLines: OrderedVoiceLine[]): Conversation[] {
   const voiceTurns: Conversation[] = [];
@@ -52,11 +53,19 @@ export function readSavedChats(storage: StorageLike): SavedChat[] {
   return data.slice(0, MAX_SAVED_CHATS);
 }
 
-export function saveChat(storage: StorageLike, chat: SavedChat): SavedChat[] {
+export function saveChat(storage: StorageLike, chat: SavedChat, options?: { expectedClearToken?: string | null }): SavedChat[] {
+  const hasClearGuard = options !== undefined && "expectedClearToken" in options;
+  if (hasClearGuard && storage.getItem(CHAT_CLEAR_EVENT_KEY) !== options.expectedClearToken) return [];
   const previous = readSavedChats(storage);
   if (!chat.turns.length) return previous;
   const next = [{ ...chat, turns: chat.turns.map((turn) => ({ ...turn, status: turn.status === "loading" ? "cancelled" as const : turn.status })) },
     ...previous.filter((item) => item.id !== chat.id)].slice(0, MAX_SAVED_CHATS);
+  if (hasClearGuard && storage.getItem(CHAT_CLEAR_EVENT_KEY) !== options.expectedClearToken) return [];
   storage.setItem(CHAT_HISTORY_KEY, JSON.stringify(next));
+  // If another tab cleared history while paused right before setItem, roll back the stale write.
+  if (hasClearGuard && storage.getItem(CHAT_CLEAR_EVENT_KEY) !== options.expectedClearToken) {
+    storage.removeItem?.(CHAT_HISTORY_KEY);
+    return [];
+  }
   return next;
 }

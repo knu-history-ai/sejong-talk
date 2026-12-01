@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { loadTs } from "./helpers/load-ts.mjs";
-const { readSavedChats, saveChat, clearSavedChats, mergeConversationTurns, CHAT_HISTORY_KEY } = loadTs("src/features/chat/chat-history.ts");
+const { readSavedChats, saveChat, clearSavedChats, mergeConversationTurns, CHAT_HISTORY_KEY, CHAT_CLEAR_EVENT_KEY } = loadTs("src/features/chat/chat-history.ts");
 function storage() {
   const values = new Map();
   return { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), removeItem: (key) => values.delete(key) };
@@ -79,4 +79,23 @@ test("unanswered voice question before switching modes stays cancelled in its or
       ["새 음성 질문", "answered", "새 음성 답변"],
     ],
   );
+});
+
+test("saveChat aborts and rolls back if another tab clears history right before setItem", () => {
+  const disk = storage();
+  const racingStorage = {
+    getItem: (key) => disk.getItem(key),
+    removeItem: (key) => disk.removeItem(key),
+    setItem(key, value) {
+      if (key === CHAT_HISTORY_KEY) {
+        // Simulate another tab completing deleteAllChats while paused right before setItem.
+        disk.removeItem(CHAT_HISTORY_KEY);
+        disk.setItem(CHAT_CLEAR_EVENT_KEY, "other-tab-clear");
+      }
+      disk.setItem(key, value);
+    },
+  };
+  const saved = saveChat(racingStorage, chat("one"), { expectedClearToken: null });
+  assert.deepEqual(saved, []);
+  assert.deepEqual(readSavedChats(disk), []);
 });

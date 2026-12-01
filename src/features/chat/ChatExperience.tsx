@@ -2,7 +2,7 @@
 
 import Image from "next/image";
 import { requestSampleTurn } from "./sample-turn";
-import { CHAT_HISTORY_KEY, clearSavedChats, mergeConversationTurns, readSavedChats, saveChat, type Conversation, type OrderedVoiceLine, type SavedChat } from "./chat-history";
+import { CHAT_CLEAR_EVENT_KEY, CHAT_HISTORY_KEY, clearSavedChats, mergeConversationTurns, readSavedChats, saveChat, type Conversation, type OrderedVoiceLine, type SavedChat } from "./chat-history";
 import { ChatVoiceButton } from "../voice-input/chat-voice-button";
 import { ChatAnswerAudio } from "../voice-output/chat-answer-audio";
 import { createChatSession, deleteChatSession, requestTurn, cancelTurn } from "./api";
@@ -14,7 +14,6 @@ type IconName = "arrow" | "clock" | "plus" | "close" | "mic" | "send" | "speaker
 
 const suggestions = ["한글은 왜 만들었나요?", "백성을 위해 어떤 일을 했나요?", "장영실은 어떤 사람인가요?"];
 const welcome = "만나서 반갑구나. 내게 궁금한 것이 있느냐? 한글부터 조선의 일상까지, 함께 이야기해 보자꾸나.";
-const CHAT_CLEAR_EVENT_KEY = "sejong-chat-clear";
 const FIXED_ANSWERS: Record<string, { text: string; sources: { id: string; title: string; institution: string; url: string }[] }> = {
   "한글은왜만들었나요?": {
     text: "우리말이 중국말과 달라 한자로는 백성들이 자기 생각을 글로 나타내기 어려웠단다. 그래서 누구나 쉽게 익혀 날마다 쓸 수 있는 글자를 만들고자 했지. 《훈민정음》 서문에도 백성이 뜻을 펼 수 있도록 새 글자를 만들었다고 밝혔단다.",
@@ -278,9 +277,19 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       }
       const id = archiveId.current ??= crypto.randomUUID();
       const turns = mergeConversationTurns(currentHistory, currentVoiceLines);
-      setSavedChats(saveChat(window.localStorage, {
+      const saved = saveChat(window.localStorage, {
         id, title: turns[0]?.question.slice(0, 40) ?? "음성 대화", savedAt: new Date().toISOString(), sample: showSamples, turns,
-      }));
+      }, { expectedClearToken });
+      const latestClearToken = window.localStorage.getItem(CHAT_CLEAR_EVENT_KEY);
+      if (latestClearToken !== expectedClearToken) {
+        chatClearToken.current = latestClearToken;
+        archiveId.current = null;
+        setHistoryState([]);
+        voiceLinesRef.current = [];
+        setVoiceLines([]);
+        nextOrder.current = 0;
+      }
+      setSavedChats(saved);
       setArchiveError("");
       return true;
     } catch {
@@ -644,7 +653,7 @@ function VoiceQuestionMode({ active, configured, mockEnabled = false, stopRef, o
     if (mockStopPromise.current) return mockStopPromise.current;
     if (mockPhase === "idle" || mockPhase === "ended") return;
     setMockPhase("ending");
-    const closing = (delayStop ? new Promise<void>((resolve) => setTimeout(resolve, 3000)) : Promise.resolve()).then(() => {
+    const closing = (delayStop ? new Promise<void>((resolve) => setTimeout(resolve, 5000)) : Promise.resolve()).then(() => {
       mockStopPromise.current = null;
       setMockPhase("ended");
     });
@@ -687,7 +696,7 @@ function VoiceQuestionMode({ active, configured, mockEnabled = false, stopRef, o
     <p className="poc-status-hint">{effectiveConfigured ? phase === "listening" ? "잘 듣고 있어요. 편하게 말씀해 주세요." : phase === "speaking" ? "세종대왕이 답변하고 있어요. 중간에 말씀하시면 끼어들 수 있어요." : "대화를 시작하면 세종대왕과 음성으로 이야기할 수 있어요." : "음성 서비스를 사용할 수 있도록 설정을 확인해 주세요."}</p>
     {error && <div className="answer-bubble error-bubble mt-3" role="alert"><strong>{error.title}</strong><p>{error.message}</p></div>}
     <div className="poc-actions"><button type="button" className="primary-button poc-start-button" disabled={!effectiveConfigured || !canStart} onClick={() => void activeStart()}><Icon name="mic" />{phase === "error" ? "다시 연결" : "대화 시작"}</button><button type="button" className="outline-button poc-stop-button" disabled={canStart || phase === "ending"} onClick={() => void activeStop()}>대화 종료</button></div>
-    {mockEnabled && <div className="poc-actions" style={{ marginTop: "12px", flexWrap: "wrap", alignItems: "center", gap: "8px" }}><input type="text" aria-label="모의 음성 질문 내용" value={mockQuestion} onChange={(event) => setMockQuestion(event.target.value)} disabled={mockPhase !== "listening"} style={{ padding: "6px 10px", borderRadius: "8px", border: "1px solid #cbd5e1", fontSize: "14px" }} /><button type="button" className="outline-button" disabled={mockPhase !== "listening"} onClick={sendMockVoiceEvent}>음성 이벤트 보내기</button><label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "13px" }}><input type="checkbox" checked={delayStop} onChange={(event) => setDelayStop(event.target.checked)} /> 종료 3초 지연</label></div>}
+    {mockEnabled && <div className="poc-actions" style={{ marginTop: "12px", flexWrap: "wrap", alignItems: "center", gap: "8px" }}><input type="text" aria-label="모의 음성 질문 내용" value={mockQuestion} onChange={(event) => setMockQuestion(event.target.value)} disabled={mockPhase !== "listening"} style={{ padding: "6px 10px", borderRadius: "8px", border: "1px solid #cbd5e1", fontSize: "14px" }} /><button type="button" className="outline-button" disabled={mockPhase !== "listening"} onClick={sendMockVoiceEvent}>음성 이벤트 보내기</button><label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "13px" }}><input type="checkbox" checked={delayStop} onChange={(event) => setDelayStop(event.target.checked)} /> 종료 5초 지연</label></div>}
   </section>;
 }
 
