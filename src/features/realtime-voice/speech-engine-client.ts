@@ -1,3 +1,4 @@
+import { createLocalBargeIn, readLocalBargeInOptions, type LocalBargeIn, type LocalBargeInConfig } from "./local-barge-in";
 import type { VoiceErrorCode, VoiceEvent } from "./voice-state";
 
 /**
@@ -14,7 +15,13 @@ import type { VoiceErrorCode, VoiceEvent } from "./voice-state";
 export const TOKEN_ENDPOINT = "/api/realtime-poc/token";
 
 /** SDK에서 실제로 쓰는 부분만. 테스트에서 가짜로 바꿀 수 있게 최소로 둔다. */
-export type VoiceSessionHandle = { endSession(): Promise<void> };
+export type VoiceSessionHandle = {
+  endSession(): Promise<void>;
+  /** 마이크 크기(0~1). 로컬 끼어들기 감지에 쓴다. */
+  getInputVolume?(): number;
+  /** 답변 음량(0~1). 로컬 끼어들기 때 줄인다. */
+  setVolume?(options: { volume: number }): void;
+};
 
 export type SdkCallbacks = {
   onConnect?: (props: { conversationId: string }) => void;
@@ -42,6 +49,10 @@ export type SpeechEngineDeps = {
   readyFallbackMs?: number;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
+  setIntervalFn?: (fn: () => void, ms: number) => unknown;
+  clearIntervalFn?: (handle: unknown) => void;
+  /** 로컬 끼어들기 감지. 비우면 주소(?bargein=off, ?bargeinLevel=)에서 읽고 기본은 켬 */
+  localBargeIn?: { enabled: boolean; config?: Partial<LocalBargeInConfig> };
 };
 
 /** 엔진 설정에서 준비 신호가 빠졌거나 늦을 때 연결 중 화면에 머물지 않도록 하는 대기 시간 */
@@ -136,6 +147,30 @@ export function startSpeechEngineVoice(onEvent: (event: VoiceEvent) => void, dep
   /** 사용자 발화·답변 이벤트가 왔다면 엔진은 이미 준비된 것이다. */
   const ensureReady = () => markReady(!metadataSeen);
 
+  const bargeInOptions =
+    deps.localBargeIn ?? readLocalBargeInOptions(typeof location === "undefined" ? undefined : location.search);
+  let bargeIn: LocalBargeIn | null = null;
+  let agentSpeaking = false;
+  /** 세션이 마이크 크기·음량 조절을 지원할 때만 로컬 끼어들기 감지를 만든다. */
+  const attachBargeIn = (handle: VoiceSessionHandle) => {
+    if (!bargeInOptions.enabled || bargeIn || !handle.getInputVolume || !handle.setVolume) return;
+    const getInputVolume = handle.getInputVolume.bind(handle);
+    const setVolume = handle.setVolume.bind(handle);
+    bargeIn = createLocalBargeIn({
+      getInputVolume,
+      setVolume: (volume) => setVolume({ volume }),
+      now,
+      setIntervalFn: deps.setIntervalFn ?? ((fn, ms) => setInterval(fn, ms)),
+      clearIntervalFn: deps.clearIntervalFn ?? ((handle) => clearInterval(handle as ReturnType<typeof setInterval>)),
+      onDuck: (at) => dispatch({ type: "localBargeIn", at }),
+      onRestore: (at, reason) => {
+        if (reason === "falseAlarm") dispatch({ type: "localBargeInFalse", at });
+      },
+      config: bargeInOptions.config,
+    });
+    if (agentSpeaking) bargeIn.setAgentSpeaking(true);
+  };
+
   const dispatch = (event: VoiceEvent) => {
     if (!silent) onEvent(event);
   };
@@ -178,10 +213,13 @@ export function startSpeechEngineVoice(onEvent: (event: VoiceEvent) => void, dep
           },
           onModeChange: ({ mode }) => {
             ensureReady();
+            agentSpeaking = mode === "speaking";
+            bargeIn?.setAgentSpeaking(agentSpeaking);
             dispatch({ type: "mode", mode, at: now() });
           },
           onInterruption: () => {
             ensureReady();
+            bargeIn?.engineInterrupted();
             dispatch({ type: "interruption", at: now() });
           },
         });
@@ -190,7 +228,10 @@ export function startSpeechEngineVoice(onEvent: (event: VoiceEvent) => void, dep
       }
       // 연결 중에 종료를 눌렀다면 여기서 한 번만 닫는다(close()가 다시 닫지 않도록 session에 넣지 않음).
       if (stopped) await started.endSession().catch(() => undefined);
-      else session = started;
+      else {
+        session = started;
+        attachBargeIn(started);
+      }
     } catch (error) {
       if (stopped) return;
       dispatch({ type: "fail", code: error instanceof VoiceStartError ? error.code : "connectFailed" });
@@ -199,6 +240,8 @@ export function startSpeechEngineVoice(onEvent: (event: VoiceEvent) => void, dep
 
   async function close() {
     cancelReadyTimer();
+    bargeIn?.dispose();
+    bargeIn = null;
     abort.abort();
     await ready;
     const current = session;

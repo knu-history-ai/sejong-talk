@@ -1,0 +1,262 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { loadTs } from "./helpers/load-ts.mjs";
+
+const { createLocalBargeIn, readLocalBargeInOptions, DEFAULT_LOCAL_BARGE_IN } = loadTs("src/features/realtime-voice/local-barge-in.ts");
+const { voiceReducer, initialVoiceState, isTruncatedTranscript } = loadTs("src/features/realtime-voice/voice-state.ts");
+const { startSpeechEngineVoice } = loadTs("src/features/realtime-voice/speech-engine-client.ts");
+
+const STEP = DEFAULT_LOCAL_BARGE_IN.intervalMs;
+
+/** 가짜 시계와 interval로 로컬 끼어들기 감지를 한 칸씩 돌린다. */
+function detector(config) {
+  let clock = 0;
+  let level = 0;
+  let loop = null;
+  const volumes = [];
+  const ducks = [];
+  const restores = [];
+  const b = createLocalBargeIn({
+    getInputVolume: () => level,
+    setVolume: (v) => volumes.push(v),
+    now: () => clock,
+    setIntervalFn: (fn) => { loop = fn; return fn; },
+    clearIntervalFn: () => { loop = null; },
+    onDuck: (at) => ducks.push(at),
+    onRestore: (at, reason) => restores.push(reason),
+    config,
+  });
+  const run = (ms, nextLevel = level) => {
+    level = nextLevel;
+    for (let t = 0; t < ms; t += STEP) {
+      clock += STEP;
+      loop?.();
+    }
+  };
+  return { b, run, volumes, ducks, restores, get looping() { return loop !== null; } };
+}
+
+test("local barge-in: only listens while the agent speaks and ducks after sustained speech", () => {
+  const d = detector();
+  d.run(500, 0.9);
+  assert.equal(d.looping, false, "no microphone polling while listening");
+  assert.equal(d.ducks.length, 0);
+
+  d.b.setAgentSpeaking(true);
+  d.run(100, 0.9);
+  assert.equal(d.ducks.length, 0, "shorter than onsetMs is ignored (cough, knock)");
+  d.run(100, 0.9);
+  assert.equal(d.ducks.length, 1);
+  assert.deepEqual(d.volumes, [0], "agent audio is muted immediately");
+  assert.equal(d.b.ducked, true);
+});
+
+test("local barge-in: a short burst resets the onset counter", () => {
+  const d = detector();
+  d.b.setAgentSpeaking(true);
+  d.run(100, 0.9);
+  d.run(50, 0);
+  d.run(100, 0.9);
+  assert.equal(d.ducks.length, 0);
+});
+
+test("local barge-in: steady echo raises the threshold so the agent's own voice does not trigger it", () => {
+  const d = detector();
+  d.b.setAgentSpeaking(true);
+  d.run(3000, 0.2); // 스피커 에코가 계속 들어오는 상태
+  d.run(1000, 0.3); // 에코보다 조금 큰 소리
+  assert.equal(d.ducks.length, 0);
+  d.run(200, 0.5); // 사용자가 말함
+  assert.equal(d.ducks.length, 1);
+});
+
+test("local barge-in: no engine interruption within holdMs restores the volume as a false alarm", () => {
+  const d = detector();
+  d.b.setAgentSpeaking(true);
+  d.run(200, 0.9);
+  d.run(DEFAULT_LOCAL_BARGE_IN.holdMs, 0);
+  assert.deepEqual(d.volumes, [0, 1]);
+  assert.deepEqual(d.restores, ["falseAlarm"]);
+  assert.equal(d.b.ducked, false);
+  d.run(200, 0.9);
+  assert.equal(d.ducks.length, 2, "it can detect again after a false alarm");
+});
+
+test("local barge-in: engine interruption confirms the duck until the agent stops speaking", () => {
+  const d = detector();
+  d.b.setAgentSpeaking(true);
+  d.run(200, 0.9);
+  d.b.engineInterrupted();
+  d.run(DEFAULT_LOCAL_BARGE_IN.holdMs + 500, 0);
+  assert.deepEqual(d.restores, [], "confirmed duck is not a false alarm");
+  d.b.setAgentSpeaking(false);
+  assert.deepEqual(d.restores, ["agentStopped"]);
+  assert.deepEqual(d.volumes, [0, 1]);
+  assert.equal(d.looping, false, "polling stops when listening");
+});
+
+test("local barge-in: confirmed duck is restored if the engine never switches back to listening", () => {
+  const d = detector();
+  d.b.setAgentSpeaking(true);
+  d.run(200, 0.9);
+  d.b.engineInterrupted();
+  d.run(DEFAULT_LOCAL_BARGE_IN.confirmedMaxMs, 0);
+  assert.deepEqual(d.restores, ["confirmedTimeout"]);
+  assert.deepEqual(d.volumes, [0, 1]);
+});
+
+test("local barge-in: engine interruption without a local duck changes nothing", () => {
+  const d = detector();
+  d.b.setAgentSpeaking(true);
+  d.b.engineInterrupted();
+  d.run(DEFAULT_LOCAL_BARGE_IN.holdMs, 0);
+  assert.deepEqual(d.volumes, []);
+  assert.deepEqual(d.restores, []);
+});
+
+test("local barge-in: a new answer restores a leftover duck; dispose restores and stops", () => {
+  const d = detector();
+  d.b.setAgentSpeaking(true);
+  d.run(200, 0.9);
+  d.b.engineInterrupted();
+  d.b.setAgentSpeaking(true); // 같은 상태면 무시
+  assert.equal(d.b.ducked, true);
+  d.b.dispose();
+  assert.deepEqual(d.restores, ["disposed"]);
+  assert.deepEqual(d.volumes, [0, 1]);
+  assert.equal(d.looping, false);
+});
+
+test("local barge-in: SDK errors while reading or setting volume never break the conversation", () => {
+  const b = createLocalBargeIn({
+    getInputVolume: () => { throw new Error("analyser gone"); },
+    setVolume: () => { throw new Error("no output"); },
+    now: () => 0,
+    setIntervalFn: (fn) => fn,
+    clearIntervalFn: () => {},
+    onDuck: () => {},
+    onRestore: () => {},
+  });
+  b.setAgentSpeaking(true);
+  assert.doesNotThrow(() => b.dispose());
+  const nan = detector();
+  nan.b.setAgentSpeaking(true);
+  nan.run(500, Number.NaN);
+  assert.equal(nan.ducks.length, 0, "NaN level is treated as silence");
+});
+
+test("local barge-in options come from the test page address", () => {
+  assert.deepEqual(readLocalBargeInOptions(""), { enabled: true, config: {} });
+  assert.deepEqual(readLocalBargeInOptions(undefined), { enabled: true, config: {} });
+  assert.equal(readLocalBargeInOptions("?bargein=off").enabled, false);
+  assert.deepEqual(readLocalBargeInOptions("?bargeinLevel=0.3").config, { minLevel: 0.3 });
+  for (const bad of ["?bargeinLevel=abc", "?bargeinLevel=0", "?bargeinLevel=1.5"]) {
+    assert.deepEqual(readLocalBargeInOptions(bad).config, {}, bad);
+  }
+});
+
+const run = (events, from = initialVoiceState) => events.reduce(voiceReducer, from);
+const speaking = run([
+  { type: "start", at: 0 },
+  { type: "micGranted" },
+  { type: "connected", conversationId: "c", at: 10 },
+  { type: "ready", at: 20, fallback: false },
+  { type: "userFinal", text: "질문", at: 100 },
+  { type: "mode", mode: "speaking", at: 300 },
+]);
+
+test("reducer: local duck is counted only while speaking and measures the delay to the engine signal", () => {
+  assert.equal(run([{ type: "localBargeIn", at: 1 }]).localBargeIns, 0, "ignored when idle");
+  const s = run([{ type: "localBargeIn", at: 1000 }, { type: "interruption", at: 1350 }], speaking);
+  assert.equal(s.localBargeIns, 1);
+  assert.equal(s.interruptions, 1);
+  assert.equal(s.phase, "listening");
+  assert.equal(s.timing.lastBargeInDelayMs, 350);
+  assert.equal(s.timing.lastLocalBargeInAt, null);
+  const engineOnly = run([{ type: "interruption", at: 1350 }], speaking);
+  assert.equal(engineOnly.timing.lastBargeInDelayMs, null, "no local duck, no delay");
+});
+
+test("reducer: false alarms are counted and clear the pending local duck", () => {
+  const s = run([{ type: "localBargeIn", at: 1000 }, { type: "localBargeInFalse", at: 2500 }], speaking);
+  assert.equal(s.falseLocalBargeIns, 1);
+  assert.equal(s.timing.lastLocalBargeInAt, null);
+  assert.equal(s.phase, "speaking");
+});
+
+test("reducer: transcripts the engine started mid-sentence are counted", () => {
+  assert.equal(isTruncatedTranscript("...음을 언제 만드셨나요?"), true);
+  assert.equal(isTruncatedTranscript(" …창조하신 이유가 궁금해요."), true);
+  assert.equal(isTruncatedTranscript("훈민정음은 왜 만드셨나요?"), false);
+  const s = run([
+    { type: "mode", mode: "listening", at: 400 },
+    { type: "userFinal", text: "...음을 언제 만드셨나요?", at: 500 },
+  ], speaking);
+  assert.equal(s.truncatedUserTurns, 1);
+});
+
+function sessionHarness(localBargeIn) {
+  const events = [];
+  const volumes = [];
+  let callbacks = null;
+  let loop = null;
+  let level = 0;
+  let clock = 0;
+  const deps = {
+    isSecureContext: true,
+    getUserMedia: async () => ({ getTracks: () => [] }),
+    fetchImpl: async () => Response.json({ token: "tok" }),
+    now: () => clock,
+    setIntervalFn: (fn) => { loop = fn; return fn; },
+    clearIntervalFn: () => { loop = null; },
+    localBargeIn,
+    startSession: async (options) => {
+      callbacks = options;
+      return {
+        endSession: async () => options.onDisconnect?.({ reason: "user" }),
+        getInputVolume: () => level,
+        setVolume: ({ volume }) => volumes.push(volume),
+      };
+    },
+  };
+  const advance = (ms, nextLevel) => {
+    level = nextLevel;
+    for (let t = 0; t < ms; t += STEP) { clock += STEP; loop?.(); }
+  };
+  const state = () => events.reduce(voiceReducer, initialVoiceState);
+  return { events, volumes, deps, advance, state, get callbacks() { return callbacks; }, get looping() { return loop !== null; } };
+}
+
+const tick = () => new Promise((r) => setTimeout(r, 0));
+
+test("session: local barge-in mutes the answer before the engine signal and the state records it", async () => {
+  const h = sessionHarness({ enabled: true });
+  const c = startSpeechEngineVoice((e) => h.events.push(e), h.deps);
+  await tick(); await tick();
+  h.callbacks.onConnect({ conversationId: "c" });
+  h.callbacks.onConversationMetadata({});
+  h.callbacks.onMessage({ role: "user", message: "훈민정음은 왜 만드셨나요?" });
+  h.callbacks.onModeChange({ mode: "speaking" });
+  h.advance(DEFAULT_LOCAL_BARGE_IN.onsetMs, 0.9); // 말이 onsetMs만큼 이어진 순간 줄인다
+  assert.deepEqual(h.volumes, [0]);
+  assert.equal(h.state().localBargeIns, 1);
+  h.advance(300, 0.9);
+  h.callbacks.onInterruption({ event_id: 2 });
+  assert.equal(h.state().phase, "listening");
+  assert.equal(h.state().timing.lastBargeInDelayMs, 300);
+  h.callbacks.onModeChange({ mode: "listening" });
+  assert.deepEqual(h.volumes, [0, 1], "volume restored once the engine listens");
+  await c.stop();
+  assert.equal(h.looping, false, "polling stopped after the conversation ends");
+});
+
+test("session: ?bargein=off keeps the previous behaviour (no volume changes)", async () => {
+  const h = sessionHarness({ enabled: false });
+  startSpeechEngineVoice((e) => h.events.push(e), h.deps);
+  await tick(); await tick();
+  h.callbacks.onConnect({ conversationId: "c" });
+  h.callbacks.onModeChange({ mode: "speaking" });
+  h.advance(500, 0.9);
+  assert.deepEqual(h.volumes, []);
+  assert.equal(h.looping, false);
+});
