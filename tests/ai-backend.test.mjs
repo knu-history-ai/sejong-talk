@@ -107,15 +107,25 @@ test("Hunminjeongeum timing questions select the matching date card", async () =
     ["훈민정음을 언제 만들었나요?", creation, promulgation],
     ["한글은 언제 만들었어요?", creation, promulgation],
     ["한글을 만든 해를 알려 주세요.", creation, promulgation],
+    ["한글은 어느 달에 만들었나요?", creation, promulgation],
+    ["훈민정음을 지으신 해가 몇 년인가요?", creation, promulgation],
+    ["한글은 언제 만들어졌다고 알려졌나요?", creation, promulgation],
     ["훈민정음을 정확히 12월 30일에 만든 것이 맞나요?", creation, promulgation],
+    ["훈민정음 창제 기록이 실린 기사의 표제 날짜는 언제인가요?", creation, promulgation],
     ["훈민정음을 언제 반포했나요?", promulgation, creation],
     ["한글은 몇 년에 반포됐나요?", promulgation, creation],
+    ["훈민정음은 몇 해에 반포했나요?", promulgation, creation],
+    ["한글은 언제 세상에 공개됐나요?", promulgation, creation],
   ]) {
     const selected = selectReviewedFactsForQuestion(knowledgeBase, question);
     assert.equal(selected[0]?.id, expectedId, question);
     assert.ok(selected.every((fact) => fact.id !== otherId), question);
   }
-  for (const question of ["훈민정음은 언제 창제하고 언제 반포했나요?", "한글 만들고 바로 사람들한테 알려줬어요?"]) {
+  for (const question of [
+    "훈민정음은 언제 창제하고 언제 반포했나요?",
+    "한글 만들고 바로 사람들한테 알려줬어요?",
+    "훈민정음은 반포까지 얼마나 걸렸나요?",
+  ]) {
     const both = selectReviewedFactsForQuestion(knowledgeBase, question);
     assert.deepEqual(new Set(both.slice(0, 2).map((fact) => fact.id)), new Set([creation, promulgation]), question);
   }
@@ -123,6 +133,30 @@ test("Hunminjeongeum timing questions select the matching date card", async () =
     const purpose = selectReviewedFactsForQuestion(knowledgeBase, question);
     assert.equal(purpose[0]?.id, "sejong_hunminjeongeum_purpose", question);
     assert.ok(purpose.every((fact) => ![creation, promulgation].includes(fact.id)), question);
+  }
+});
+
+test("a short timing follow-up uses the previous topic without overriding a new one", async () => {
+  const knowledgeBase = await loadSejongKnowledgeBase();
+  const previous = "훈민정음은 언제 창제했나요?";
+  const promulgation = "sejong_hunminjeongeum_promulgation_year";
+  const selectIds = (question, ...context) => selectReviewedFactsForQuestion(knowledgeBase, question, undefined, context)
+    .map((fact) => fact.id);
+
+  for (const question of ["그럼 반포는 언제 했나요?", "그러면, 반포는요?", "언제 반포했나요?"]) {
+    assert.deepEqual(selectIds(question, previous), [promulgation], question);
+    assert.deepEqual(selectIds(question), [], question);
+    assert.deepEqual(selectIds(question, "측우기는 언제 만들었나요?"), [], question);
+  }
+  assert.deepEqual(selectIds("그럼 반포는요?", previous, "창제는 어느 달인가요?"), [promulgation]);
+  assert.deepEqual(selectIds("언제 반포했나요?", previous, "측우기는 언제 만들었나요?"), []);
+  for (const question of [
+    "그럼 측우기는 언제 만들었나요?",
+    "반포역은 언제 문을 열었나요?",
+    "반포한 법령은 언제 폐지됐나요?",
+    "반포는 왜 했나요?",
+  ]) {
+    assert.ok(!selectIds(question, previous).includes(promulgation), question);
   }
 });
 
@@ -168,7 +202,7 @@ test("Sejong prompt input separates character, recent turns, and approved facts"
   assert.match(prompt, /\[사용자 질문\]/);
 });
 
-test("date source drafts stay out of prompts until they are approved", async () => {
+test("the creation card replaces its draft while other date drafts remain pending", async () => {
   const knowledgeBase = await loadSejongKnowledgeBase();
 
   const hunminFacts = selectReviewedFactsForQuestion(
@@ -216,7 +250,12 @@ test("date source drafts stay out of prompts until they are approved", async () 
   const prompt = buildSejongAnswerPrompt(promptInput);
 
   assert.doesNotMatch(prompt, /sejong_date_hunminjeongeum_creation_month/);
+  assert.match(prompt, /sejong_hunminjeongeum_creation_year/);
   assert.match(prompt, /source_sillok_hunminjeongeum_creation_month/);
+  assert.match(prompt, /표제 날짜는 음력 12월 30일.*정확한 창제일은 알 수 없다/);
+  assert.deepEqual(knowledgeBase.facts.filter((fact) =>
+    fact.sourceIds.includes("source_sillok_hunminjeongeum_creation_month")).map((fact) => fact.id),
+  ["sejong_hunminjeongeum_creation_year"]);
 });
 
 test("answer validation only exposes server-approved fact IDs and sources", async () => {
@@ -478,7 +517,7 @@ test("material merge keeps pending drafts out of prompts and returns updated Jip
   const knowledgeBase = await loadSejongKnowledgeBase();
   const pendingIds = [
     "sejong_cheugugi_purpose", "sejong_angbuilgu_principle", "sejong_nongsajikseol_purpose",
-    "sejong_date_hunminjeongeum_creation_month", "sejong_date_chipyeongyoram_completion_month",
+    "sejong_date_chipyeongyoram_completion_month",
     "sejong_date_uiju_dispatch_month", "sejong_date_uiju_construction_start", "sejong_date_uiju_construction_end",
   ];
   assert.equal(new Set(knowledgeBase.facts.map(f => f.id)).size, knowledgeBase.facts.length);

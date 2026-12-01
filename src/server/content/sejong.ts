@@ -54,18 +54,25 @@ function scoreFact(questionTokens: string[], fact: Fact): number {
   );
 }
 
-function hunminjeongeumDateFactIds(question: string): string[] {
-  const creation = /창제|만들|만든|만드|지었|지은/u.test(question);
-  const promulgation = /반포|공표|간행|펴[낸냈내]|널리\s*알|알려\s*(?:줬|주었|주셨|졌)/u.test(question);
-  const withoutDates = question.replace(/[0-9]+\s*(?:년도?|월|일)/gu, " ");
-  const asksWhen = /언제|몇\s*(?:년|월|일)|(?:어느|만든|펴낸|창제한|반포한)\s*해|며칠|연도|년도|시기|날짜/u.test(withoutDates);
-  const mentionsDate = withoutDates !== question;
-  const asksWhy = /왜|이유|목적|취지|무엇을\s*위해/u.test(question);
-  const comparesTiming = creation && promulgation && /바로|같은\s*(?:해|달|날)|얼마\s*뒤|차이/u.test(question);
-  const asksForTime = asksWhen || (!asksWhy && (mentionsDate || comparesTiming));
-  if (!asksForTime) return [];
+const TIME_QUESTION = /언제|몇\s*(?:년|해|월|달|일)|어느\s*(?:해|달|날)|(?:만든|지은|지으신|펴낸|창제한|반포한)\s*(?:해|달|때)|며칠|연도|년도|시기|날짜/u;
+const DATE_MENTION = /[0-9]+\s*(?:년도?|월|일)/gu;
+const FOLLOW_UP_EVENT = /^(?:(?:그럼|그러면|그렇다면|그리고)\s*[,，]?\s*)?(?:(?:언제|몇\s*(?:해|년|달|월|일))\s+)?(?:창제|반포|공표|간행)(?:[은는이가을를](?=요|[?？!.,\s]|$)|한\s*(?:해|달|날|때)|[?？!.,\s]|$|(?:하|했|되|됐)\S*(?=\s*$))/u;
+const ELLIPTICAL_EVENT = /^(?:(?:그럼|그러면|그렇다면|그리고)\s*[,，]?\s*)?(?:창제|반포|공표|간행)(?:은|는)?요?[?？!.]?$/u;
 
-  if (creation === promulgation) return HUNMINJEONGEUM_DATES;
+function hunminjeongeumDateFactIds(question: string, followsTiming = false): string[] {
+  const creation = /창제|만들|만든|만드|지[었은어으]/u.test(question);
+  const promulgation = /반포|공표|간행|공개|펴[낸냈내]|(?:널리|세상에)\s*알|알려\s*(?:줬|주었|주셨)/u.test(question);
+  const comparesEvents = creation && promulgation && /바로|같은\s*(?:해|달|날)|얼마\s*뒤|차이/u.test(question);
+  const asksElapsedTime = promulgation && /(?:까지|사이).{0,12}(?:얼마|몇\s*(?:해|년)).{0,10}걸/u.test(question);
+  const withoutDates = question.replace(DATE_MENTION, " ");
+  const asksWhy = /왜|이유|목적|취지|무엇을\s*위해/u.test(question);
+  const inheritsTiming = followsTiming && ELLIPTICAL_EVENT.test(question.trim());
+
+  if (!TIME_QUESTION.test(withoutDates)
+    && !inheritsTiming
+    && (asksWhy || (withoutDates === question && !comparesEvents && !asksElapsedTime))) return [];
+
+  if (creation === promulgation || asksElapsedTime) return HUNMINJEONGEUM_DATES;
   return [creation ? HUNMINJEONGEUM_CREATION : HUNMINJEONGEUM_PROMULGATION];
 }
 
@@ -73,6 +80,7 @@ export function selectReviewedFactsForQuestion(
   knowledgeBase: SejongKnowledgeBase,
   question: string,
   maxFacts = 6,
+  recentQuestions: readonly string[] = [],
 ): Fact[] {
   const questionTokens = tokenize(question);
   if (questionTokens.length === 0) {
@@ -84,7 +92,18 @@ export function selectReviewedFactsForQuestion(
       fact.characterId === knowledgeBase.character.id &&
       fact.reviewStatus === "approved",
   );
-  const dateFactIds = questionTokens.includes("훈민정음") ? hunminjeongeumDateFactIds(question) : [];
+  // A run of bare events can inherit a topic only from the previous explicit user question.
+  let dateFactIds: string[] = [];
+  if (questionTokens.includes("훈민정음")) {
+    dateFactIds = hunminjeongeumDateFactIds(question);
+  } else if (recentQuestions.length && FOLLOW_UP_EVENT.test(question.trim())) {
+    const topicIndex = recentQuestions.findLastIndex((previous) =>
+      tokenize(previous).includes("훈민정음") || !FOLLOW_UP_EVENT.test(previous.trim()));
+    if (topicIndex >= 0 && tokenize(recentQuestions[topicIndex]).includes("훈민정음")) {
+      const followsTiming = recentQuestions.slice(topicIndex).some((previous) => TIME_QUESTION.test(previous));
+      dateFactIds = hunminjeongeumDateFactIds(question, followsTiming);
+    }
+  }
   const dateFacts = approvedFacts.filter((fact) => dateFactIds.includes(fact.id));
   // Keep chronology cards out of generic matches for purpose and letter-count questions.
   const topicFacts = approvedFacts

@@ -77,7 +77,7 @@ test("approved answer retains sources and is published once after validation", a
 test("Hunminjeongeum answers carry the source for the question asked", async () => {
   const cases = [
     {
-      question: "훈민정음을 언제 만들었나요?",
+      question: "한글은 언제 만들어졌다고 알려졌나요?",
       fact: "sejong_hunminjeongeum_creation_year",
       excluded: "sejong_hunminjeongeum_promulgation_year",
       evidence: /1443년.*음력 12월/,
@@ -135,6 +135,30 @@ test("Hunminjeongeum answers carry the source for the question asked", async () 
     ...cases[0].urls,
     ...cases[1].urls,
   ]));
+});
+
+test("a voice follow-up can cite promulgation after a creation question", async () => {
+  const question = "그럼 반포는 언제 했나요?";
+  const fact = "sejong_hunminjeongeum_promulgation_year";
+  const transcript = [
+    { role: "user", content: "훈민정음을 언제 만들었나요?" },
+    { role: "agent", content: "1443년 음력 12월에 만들었단다." },
+    { role: "user", content: question },
+  ];
+  const draft = { kind: "grounded", text: "보통 1446년에 반포되었다고 한단다.", factIds: [fact] };
+  const options = { candidate: candidate(draft) };
+  const answer = await generateBedrockVoiceAnswer({ ...input(question), transcript }, options);
+  assert.equal(answer.serverStatus, "approved");
+  assert.deepEqual(answer.answer.factIds, [fact]);
+  assert.deepEqual(answer.answer.sources.map((source) => source.url), [
+    "https://sillok.history.go.kr/id/kda_12809029_004",
+    "https://contents.history.go.kr/front/hm/print.do?levelId=hm_091_0020&treeId=020405",
+  ]);
+  for (const earlier of [[], [{ role: "agent", content: "훈민정음을 만들었단다." }]]) {
+    const followUpOnly = [{ role: "user", content: question }];
+    const result = await generateBedrockVoiceAnswer({ ...input(question), transcript: [...earlier, ...followUpOnly] }, options);
+    assert.equal(result.blockReason, "VALIDATION_FAILED");
+  }
 });
 
 for (const draft of ["broken SECRET", { ...grounded, factIds: ["unknown"] }, { ...grounded, factIds: [...grounded.factIds, "unknown"] }, { ...grounded, text: "x".repeat(401) }, { kind: "fallback", text: "SECRET", factIds: [] }]) {

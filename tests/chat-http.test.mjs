@@ -56,6 +56,36 @@ test("real generation pipeline returns grounded sources, carries history and met
   } finally { getSessionStore().revoke(token); }
 });
 
+test("the text API uses the previous question to supply a follow-up source", async (t) => {
+  process.env.USAGE_PROVIDER_PLANS = JSON.stringify({ "ollama:llm_generation": { mode: "free", maxCostMicros: 0 } });
+  const creation = "sejong_hunminjeongeum_creation_year";
+  const promulgation = "sejong_hunminjeongeum_promulgation_year";
+  const answers = [
+    { text: "1443년 음력 12월에 만들었단다.", factIds: [creation] },
+    { text: "보통 1446년에 반포되었다고 한단다.", factIds: [promulgation] },
+  ];
+  const prompts = [];
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    prompts.push(JSON.parse(init.body).prompt);
+    return Response.json({ response: JSON.stringify({ kind: "grounded", ...answers[prompts.length - 1] }) });
+  });
+  const { token } = getSessionStore().create();
+  try {
+    const direct = await handleTurn(request(token, { requestId: "creation-first", text: "훈민정음은 어느 달에 만들었나요?" }));
+    assert.equal(direct.status, 200);
+    assert.deepEqual((await direct.json()).answer.factIds, [creation]);
+    const followUp = await handleTurn(request(token, { requestId: "promulgation-next", text: "그럼 반포는 언제 했나요?" }));
+    assert.equal(followUp.status, 200);
+    const result = await followUp.json();
+    assert.deepEqual(result.answer.factIds, [promulgation]);
+    assert.deepEqual(result.answer.sources.map((source) => source.id), [
+      "source_sillok_hunminjeongeum_haerye_completion",
+      "source_urihistory_hunminjeongeum_promulgation",
+    ]);
+    assert.ok(prompts[1].includes(answers[0].text));
+  } finally { getSessionStore().revoke(token); }
+});
+
 test("per-session usage limit rejects the next turn without running generation", async () => {
   process.env.USAGE_SESSION_PER_MINUTE = "1";
   const { token } = getSessionStore().create();
