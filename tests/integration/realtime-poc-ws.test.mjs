@@ -35,8 +35,20 @@ async function startServer(t, answerModule = "") {
     await exited;
   });
   // SDK 불러오기가 느린 PC(Windows)에서는 시작에 25초가량 걸려, 넉넉히 60초까지 기다린다.
-  for (let i = 0; i < 1200 && !logs.some((l) => l.includes("준비")); i += 1) await new Promise((r) => setTimeout(r, 50));
-  assert.ok(logs.some((l) => l.includes("준비")), logs.join("\n"));
+  // 서버가 먼저 끝나면 기다리지 않고 바로 실패시키고, 실패 메시지에 원인을 찾을 정보를 남긴다.
+  const startedAt = Date.now();
+  const ready = () => logs.some((l) => l.includes("준비"));
+  const exited = () => child.exitCode !== null || child.signalCode !== null;
+  while (!ready() && !exited() && Date.now() - startedAt < 60_000) await new Promise((r) => setTimeout(r, 50));
+  if (!ready()) {
+    const reason = exited() ? `서버가 시작 전에 끝남 (exitCode=${child.exitCode}, signal=${child.signalCode})` : "60초 안에 시작 메시지가 없음";
+    assert.fail([
+      `speech-engine-server 시작 실패: ${reason}`,
+      `경과 ${Date.now() - startedAt}ms, Node ${process.version}, ${process.platform}, cwd ${process.cwd()}`,
+      `출력(${logs.length}줄):`,
+      ...(logs.length ? logs : ["(없음)"]),
+    ].join("\n"));
+  }
   return logs;
 }
 
