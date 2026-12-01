@@ -219,8 +219,8 @@ export function startSpeechEngineVoice(onEvent: (event: VoiceEvent) => void, dep
           },
           onInterruption: () => {
             ensureReady();
-            bargeIn?.engineInterrupted();
-            dispatch({ type: "interruption", at: now() });
+            const localBargeInAt = bargeIn?.engineInterrupted() ?? null;
+            dispatch({ type: "interruption", at: now(), localBargeInAt });
           },
         });
       } catch (error) {

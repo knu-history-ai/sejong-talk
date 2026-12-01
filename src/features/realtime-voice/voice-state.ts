@@ -97,7 +97,8 @@ export type VoiceEvent =
   | { type: "userFinal"; text: string; at: number }
   | { type: "agentText"; text: string }
   | { type: "mode"; mode: "speaking" | "listening"; at: number }
-  | { type: "interruption"; at: number }
+  /** localBargeInAt: 이 끼어들기 신호와 같은 답변에서 짝이 된 브라우저 감지 시각. 없으면 지연을 재지 않는다. */
+  | { type: "interruption"; at: number; localBargeInAt?: number | null }
   | { type: "localBargeIn"; at: number }
   | { type: "localBargeInFalse"; at: number }
   | { type: "endRequested" }
@@ -188,7 +189,10 @@ export function voiceReducer(state: VoiceState, event: VoiceEvent): VoiceState {
       if (!isVoiceLive(state.phase)) return state;
       if (event.mode === "listening") {
         // 답변 대기 중(thinking)에 SDK가 listening을 다시 알려도 대기 표시를 유지한다.
-        return state.phase === "speaking" ? { ...state, phase: "listening" } : state;
+        // 답변이 엔진 끼어들기 신호 없이 끝났으면, 짝을 찾지 못한 브라우저 감지 시각은 지운다.
+        return state.phase === "speaking"
+          ? { ...state, phase: "listening", timing: { ...state.timing, lastLocalBargeInAt: null } }
+          : state;
       }
       const firstAudio = state.phase !== "speaking";
       const latency =
@@ -208,7 +212,8 @@ export function voiceReducer(state: VoiceState, event: VoiceEvent): VoiceState {
     case "interruption": {
       if (!isVoiceLive(state.phase)) return state;
       // SDK가 재생을 멈추고 듣기로 돌아간다. 화면도 즉시 '듣는 중'으로 바꾼다.
-      const local = state.timing.lastLocalBargeInAt;
+      // 지연은 감지기가 이 신호와 짝지은 감지 시각으로만 잰다. 화면 상태에 남은 이전 답변의 감지 시각은 쓰지 않는다.
+      const local = event.localBargeInAt ?? null;
       return {
         ...state,
         phase: "listening",

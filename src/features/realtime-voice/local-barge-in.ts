@@ -58,8 +58,11 @@ export type LocalBargeInDeps = {
 export type LocalBargeIn = {
   /** SDK 모드 변화(speaking/listening)를 알린다. 답변 중일 때만 마이크를 본다. */
   setAgentSpeaking(speaking: boolean): void;
-  /** 엔진의 끼어들기 신호가 왔다. 줄인 상태를 확정한다. */
-  engineInterrupted(): void;
+  /**
+   * 엔진의 끼어들기 신호가 왔다. 줄인 상태를 확정한다.
+   * 이 신호와 짝이 되는(아직 확정 전인) 로컬 감지가 있으면 그 시각을, 없으면 null을 돌려준다.
+   */
+  engineInterrupted(): number | null;
   dispose(): void;
   readonly ducked: boolean;
 };
@@ -73,6 +76,9 @@ export function createLocalBargeIn(deps: LocalBargeInDeps): LocalBargeIn {
   let duckedAt = 0;
   let confirmedAt = 0;
   let aboveMs = 0;
+  /** 문턱값을 넘은 동안의 가장 큰 마이크 크기. 잘못 감지였으면 이 크기를 에코로 배운다. */
+  let onsetPeak = 0;
+  let duckLevel = 0;
   let echoFloor = 0;
 
   const readVolume = () => {
@@ -102,6 +108,10 @@ export function createLocalBargeIn(deps: LocalBargeInDeps): LocalBargeIn {
     ducked = false;
     confirmed = false;
     aboveMs = 0;
+    onsetPeak = 0;
+    // 엔진 신호가 없었다면 감지를 일으킨 소리는 사용자 말이 아니라 스피커 에코였다고 본다.
+    // 문턱값이 minLevel에 묶여 있어 에코 크기를 배우지 못하면, 같은 에코로 계속 다시 줄이게 된다.
+    if (reason === "falseAlarm") echoFloor = Math.max(echoFloor, duckLevel);
     applyVolume(1);
     deps.onRestore(deps.now(), reason);
   };
@@ -118,17 +128,20 @@ export function createLocalBargeIn(deps: LocalBargeInDeps): LocalBargeIn {
     const threshold = Math.max(config.minLevel, echoFloor + config.marginOverEcho);
     if (level >= threshold) {
       aboveMs += config.intervalMs;
+      onsetPeak = Math.max(onsetPeak, level);
       if (aboveMs >= config.onsetMs) {
         ducked = true;
         confirmed = false;
         duckedAt = at;
+        duckLevel = onsetPeak;
         applyVolume(config.duckVolume);
         deps.onDuck(at);
       }
       return;
     }
     aboveMs = 0;
-    // 사용자 말이 아닌 동안의 크기로 '답변 중 평소 크기'를 천천히 따라간다.
+    onsetPeak = 0;
+    // 사용자 말이 아닌 동안의 크기로 '답변 중 평소 크기'를 천천히 따라간다(에코가 줄면 다시 내려간다).
     echoFloor = echoFloor * 0.9 + level * 0.1;
   };
 
@@ -142,7 +155,9 @@ export function createLocalBargeIn(deps: LocalBargeInDeps): LocalBargeIn {
       speaking = next;
       if (next) {
         aboveMs = 0;
-        echoFloor = 0;
+        onsetPeak = 0;
+        // echoFloor는 지우지 않는다. 같은 대화에서는 스피커·마이크가 같고, WebRTC에서는 한 답변 안에서도
+        // speaking/listening이 오갈 수 있어 매번 0으로 되돌리면 배운 에코를 잃고 다시 잘못 감지한다.
         // 이전 끼어들기 뒤 줄인 상태가 남아 있으면 새 답변 전에 되돌린다.
         restore("agentStopped");
         ensureLoop();
@@ -153,10 +168,11 @@ export function createLocalBargeIn(deps: LocalBargeInDeps): LocalBargeIn {
       stopLoop();
     },
     engineInterrupted() {
-      if (!ducked || confirmed) return;
+      if (!ducked || confirmed) return null;
       confirmed = true;
       confirmedAt = deps.now();
       ensureLoop();
+      return duckedAt;
     },
     dispose() {
       restore("disposed");
