@@ -627,6 +627,18 @@ const VOICE_STATUS: Record<VoicePhase, string> = {
   thinking: "답변 준비 중", speaking: "답변 중", ending: "종료 중", ended: "대화 종료", error: "연결 오류",
 };
 
+const VOICE_HINT: Record<VoicePhase, string> = {
+  idle: "대화를 시작하면 세종대왕과 음성으로 이야기할 수 있어요.",
+  requestingMic: "잠시만 기다려 주세요. '듣는 중'이 되면 말씀해 주세요.",
+  connecting: "잠시만 기다려 주세요. '듣는 중'이 되면 말씀해 주세요.",
+  listening: "잘 듣고 있어요. 편하게 말씀해 주세요.",
+  thinking: "세종대왕이 답을 생각하고 있어요.",
+  speaking: "세종대왕이 답변하고 있어요. 중간에 말씀하시면 끼어들 수 있어요.",
+  ending: "대화를 마치는 중이에요.",
+  ended: "대화를 시작하면 세종대왕과 음성으로 이야기할 수 있어요.",
+  error: "대화를 시작하면 세종대왕과 음성으로 이야기할 수 있어요.",
+};
+
 function VoiceQuestionMode({ active, configured, mockEnabled = false, stopRef, onLinesChange }: { active: boolean; configured: boolean; mockEnabled?: boolean; stopRef: { current: (() => Promise<void>) | null }; onLinesChange: (lines: VoiceLine[]) => void }) {
   const { state, start, stop } = useSpeechEngineVoice();
   const [mockPhase, setMockPhase] = useState<VoicePhase>("idle");
@@ -693,7 +705,7 @@ function VoiceQuestionMode({ active, configured, mockEnabled = false, stopRef, o
   useEffect(() => { if (!active && !["idle", "ended", "ending"].includes(phase)) void activeStop(); }, [active, phase]);
   return <section className="poc-control-card voice-mode-panel" aria-label="음성 대화" hidden={!active}>
     <div className="poc-status-row"><span className={`poc-status-dot voice-phase-${phase}`} aria-hidden="true" /><div><span className="poc-status-label">대화 상태</span><p className="poc-status-value" role="status">{effectiveConfigured ? VOICE_STATUS[phase] : "음성 대화를 사용할 수 없어요"}</p></div></div>
-    <p className="poc-status-hint">{effectiveConfigured ? phase === "listening" ? "잘 듣고 있어요. 편하게 말씀해 주세요." : phase === "speaking" ? "세종대왕이 답변하고 있어요. 중간에 말씀하시면 끼어들 수 있어요." : "대화를 시작하면 세종대왕과 음성으로 이야기할 수 있어요." : "음성 서비스를 사용할 수 있도록 설정을 확인해 주세요."}</p>
+    <p className="poc-status-hint">{effectiveConfigured ? VOICE_HINT[phase] : "음성 서비스를 사용할 수 있도록 설정을 확인해 주세요."}</p>
     {error && <div className="answer-bubble error-bubble mt-3" role="alert"><strong>{error.title}</strong><p>{error.message}</p></div>}
     <div className="poc-actions"><button type="button" className="primary-button poc-start-button" disabled={!effectiveConfigured || !canStart} onClick={() => void activeStart()}><Icon name="mic" />{phase === "error" ? "다시 연결" : "대화 시작"}</button><button type="button" className="outline-button poc-stop-button" disabled={canStart || phase === "ending"} onClick={() => void activeStop()}>대화 종료</button></div>
     {mockEnabled && <div className="poc-actions" style={{ marginTop: "12px", flexWrap: "wrap", alignItems: "center", gap: "8px" }}><input type="text" aria-label="모의 음성 질문 내용" value={mockQuestion} onChange={(event) => setMockQuestion(event.target.value)} disabled={mockPhase !== "listening"} style={{ padding: "6px 10px", borderRadius: "8px", border: "1px solid #cbd5e1", fontSize: "14px" }} /><button type="button" className="outline-button" disabled={mockPhase !== "listening"} onClick={sendMockVoiceEvent}>음성 이벤트 보내기</button><label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "13px" }}><input type="checkbox" checked={delayStop} onChange={(event) => setDelayStop(event.target.checked)} /> 종료 5초 지연</label></div>}
