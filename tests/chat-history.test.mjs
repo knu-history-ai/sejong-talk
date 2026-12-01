@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { loadTs } from "./helpers/load-ts.mjs";
-const { readSavedChats, saveChat, clearSavedChats, mergeConversationTurns, CHAT_HISTORY_KEY, CHAT_CLEAR_EVENT_KEY } = loadTs("src/features/chat/chat-history.ts");
+const { readSavedChats, saveChat, clearSavedChats, mergeConversationTurns, runExclusive, CHAT_HISTORY_KEY, CHAT_CLEAR_EVENT_KEY } = loadTs("src/features/chat/chat-history.ts");
 function storage() {
   const values = new Map();
   return { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), removeItem: (key) => values.delete(key) };
@@ -98,4 +98,33 @@ test("saveChat aborts and rolls back if another tab clears history right before 
   const saved = saveChat(racingStorage, chat("one"), { expectedClearToken: null });
   assert.deepEqual(saved, []);
   assert.deepEqual(readSavedChats(disk), []);
+});
+
+test('fallback rollback removes only the stale chat and keeps records saved after a clear', () => {
+  const disk = storage();
+  const racingStorage = {
+    getItem: (key) => disk.getItem(key),
+    removeItem: (key) => disk.removeItem(key),
+    setItem(key, value) {
+      disk.setItem(key, value);
+      if (key === CHAT_HISTORY_KEY && !disk.getItem(CHAT_CLEAR_EVENT_KEY)) {
+        disk.setItem(CHAT_CLEAR_EVENT_KEY, 'other-tab-clear');
+        const next = JSON.parse(value);
+        disk.setItem(CHAT_HISTORY_KEY, JSON.stringify([{ ...chat('newer'), turns: chat('newer').turns.slice(0, 1) }, ...next]));
+      }
+    },
+  };
+  saveChat(racingStorage, chat('stale'), { expectedClearToken: null });
+  assert.deepEqual(readSavedChats(disk).map((item) => item.id), ['newer']);
+});
+
+test('runExclusive serializes tasks through the lock manager', async () => {
+  let tail = Promise.resolve();
+  const locks = { request: (name, callback) => { const run = tail.then(callback); tail = run.catch(() => {}); return run; } };
+  const order = [];
+  const first = runExclusive(async () => { order.push('a-start'); await new Promise((r) => setTimeout(r, 20)); order.push('a-end'); }, locks);
+  const second = runExclusive(() => { order.push('b'); }, locks);
+  await Promise.all([first, second]);
+  assert.deepEqual(order, ['a-start', 'a-end', 'b']);
+  assert.equal(await runExclusive(() => 'direct', undefined), 'direct');
 });

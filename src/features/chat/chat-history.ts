@@ -60,12 +60,23 @@ export function saveChat(storage: StorageLike, chat: SavedChat, options?: { expe
   if (!chat.turns.length) return previous;
   const next = [{ ...chat, turns: chat.turns.map((turn) => ({ ...turn, status: turn.status === "loading" ? "cancelled" as const : turn.status })) },
     ...previous.filter((item) => item.id !== chat.id)].slice(0, MAX_SAVED_CHATS);
-  if (hasClearGuard && storage.getItem(CHAT_CLEAR_EVENT_KEY) !== options.expectedClearToken) return [];
   storage.setItem(CHAT_HISTORY_KEY, JSON.stringify(next));
-  // If another tab cleared history while paused right before setItem, roll back the stale write.
+  // Fallback for browsers without Web Locks: if a clear slipped in, drop only this chat, never other tabs' newer records.
   if (hasClearGuard && storage.getItem(CHAT_CLEAR_EVENT_KEY) !== options.expectedClearToken) {
-    storage.removeItem?.(CHAT_HISTORY_KEY);
-    return [];
+    const rest = readSavedChats(storage).filter((item) => item.id !== chat.id);
+    if (rest.length) storage.setItem(CHAT_HISTORY_KEY, JSON.stringify(rest));
+    else storage.removeItem?.(CHAT_HISTORY_KEY);
+    return rest;
   }
   return next;
+}
+
+export const CHAT_LOCK_NAME = "sejong-chat-history-lock";
+type LockManagerLike = { request<T>(name: string, callback: () => Promise<T>): Promise<T> };
+
+/** Serializes archive writes and delete-all across tabs. Without Web Locks the task runs synchronously. */
+export function runExclusive<T>(task: () => T,
+  locks: LockManagerLike | undefined = typeof navigator !== "undefined" ? (navigator.locks as unknown as LockManagerLike | undefined) : undefined): T | Promise<T> {
+  if (!locks) return task();
+  return locks.request(CHAT_LOCK_NAME, async () => task());
 }
