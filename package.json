@@ -12,6 +12,7 @@
     "tts:evaluate": "node --env-file-if-exists=.env.local scripts/tts-w01-05.mjs",
     "test": "node --conditions=react-server --test tests/*.test.mjs",
     "test:http": "node --test tests/integration/*.test.mjs",
+    "test:browser:integrated": "node tests/e2e/realtime-conversation.mjs",
     "realtime-poc:server": "node --env-file-if-exists=.env.local scripts/realtime-poc/speech-engine-server.mjs",
     "realtime-poc:engine": "node --env-file-if-exists=.env.local scripts/realtime-poc/create-engine.mjs"
   },

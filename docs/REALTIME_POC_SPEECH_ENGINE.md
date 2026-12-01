@@ -71,6 +71,22 @@ npm run build
 npm run test:http         # WS 서버 통합 테스트 포함. ElevenLabs 역할을 흉내 냄
 ```
 
+#### 글·모의 음성 대화 브라우저 테스트
+
+[#114의 통합 화면](https://github.com/knu-history-ai/sejong-talk/pull/114)이 있는 체크아웃에서 `REALTIME_POC_ENABLED=1`로 개발 서버를 실행합니다. 두 PR을 함께 확인할 때는 #114 체크아웃에서 서버를 띄우고, 브라우저 테스트를 추가한 이 브랜치의 체크아웃에서 아래 테스트 명령을 실행합니다. macOS·Linux 예시입니다.
+
+```bash
+REALTIME_POC_ENABLED=1 npm run dev -- --hostname 127.0.0.1
+```
+
+Google Chrome과 Playwright가 필요합니다. 이 저장소에서 Playwright를 설치하지 않았다면 `npm install --no-save --package-lock=false playwright`로 로컬에만 설치하거나, 설치된 Playwright의 절대 `index.mjs` 경로를 `PLAYWRIGHT_MODULE`에 지정하세요. 다른 터미널에서 실행합니다.
+
+```bash
+npm run test:browser:integrated
+```
+
+기본 주소는 `http://127.0.0.1:3000`이며, 포트가 다르면 `BASE_URL`에 로컬 주소를 지정합니다. 글 질문, 모의 음성 문답, 출처 열기, 첫 화면으로 돌아가 보관, 새로고침 후 이전 대화 재열기를 확인합니다. 외부 원문 탭은 주소와 열림을 검증하고 페이지 본문은 모의 응답으로 띄웁니다. API 키, 실제 마이크 또는 외부 음성·모델 연결은 필요 없습니다.
+
 ### B. 실제 엔진으로 하는 시험 (유료 계정, 실행 전 담당과 확인)
 
 1. `.env.local`에 `REALTIME_POC_ENABLED=1`, `ELEVENLABS_API_KEY`를 넣습니다.
