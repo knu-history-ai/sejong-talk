@@ -1,4 +1,5 @@
 import "server-only";
+import { setTimeout as delay } from "node:timers/promises";
 import { BedrockRuntimeClient, ConverseCommand, type ConverseCommandOutput } from "@aws-sdk/client-bedrock-runtime";
 
 export const BEDROCK_MODEL = "jp.anthropic.claude-haiku-5-5";
@@ -10,13 +11,21 @@ export class BedrockError extends Error {
 }
 export type BedrockSend = (command: ConverseCommand, options: { abortSignal: AbortSignal }) => Promise<ConverseCommandOutput>;
 export interface BedrockUsage { inputTokens: number | null; outputTokens: number | null; totalTokens: number | null }
-export interface BedrockMetric { event: "bedrock_call"; status: "completed" | "failed" | "cancelled"; code?: BedrockFailure; model: string; durationMs: number; usage: BedrockUsage }
+export interface BedrockMetric { event: "bedrock_call"; status: "completed" | "failed" | "cancelled"; code?: BedrockFailure; model: string; durationMs: number; attempts: number; usage: BedrockUsage }
 let client: BedrockRuntimeClient | undefined;
 const send: BedrockSend = (command, options) => {
   client ??= new BedrockRuntimeClient({ region: BEDROCK_REGION, maxAttempts: 1 });
   return client.send(command, options);
 };
 const token = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+
+function isTransientTransportError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const name = "name" in error ? String(error.name) : "";
+  const code = "code" in error ? String(error.code) : "";
+  return ["ServiceUnavailableException", "InternalServerException", "ModelNotReadyException"].includes(name)
+    || ["ECONNRESET", "ECONNREFUSED", "EAI_AGAIN"].includes(code);
+}
 
 // Transport success is distinct from publication approval. Never log SDK errors or candidate text.
 export async function requestBedrockCandidate(prompt: string, options: {
@@ -33,6 +42,7 @@ export async function requestBedrockCandidate(prompt: string, options: {
   const started = performance.now();
   let status: BedrockMetric["status"] = "failed";
   let code: BedrockFailure | undefined;
+  let attempts = 0;
   let usage: BedrockUsage = { inputTokens: null, outputTokens: null, totalTokens: null };
   let rejectAbort: () => void = () => {};
   try {
@@ -41,13 +51,26 @@ export async function requestBedrockCandidate(prompt: string, options: {
       rejectAbort = () => reject(new BedrockError(timedOut ? "UPSTREAM_TIMEOUT" : "CANCELLED"));
       controller.signal.addEventListener("abort", rejectAbort, { once: true });
     });
-    const response = await Promise.race([
-      (options.send ?? send)(new ConverseCommand({
+    const request = new ConverseCommand({
         modelId: BEDROCK_MODEL,
         messages: [{ role: "user", content: [{ text: prompt }] }],
         inferenceConfig: { maxTokens: 1000 },
-      }), { abortSignal: controller.signal }), aborted,
-    ]);
+      });
+    let response: ConverseCommandOutput;
+    // Both attempts and the backoff share the original deadline and cancellation.
+    for (;;) {
+      if (controller.signal.aborted) throw new BedrockError(timedOut ? "UPSTREAM_TIMEOUT" : "CANCELLED");
+      attempts += 1;
+      try {
+        response = await Promise.race([
+          (options.send ?? send)(request, { abortSignal: controller.signal }), aborted,
+        ]);
+        break;
+      } catch (error) {
+        if (controller.signal.aborted || attempts >= 2 || !isTransientTransportError(error)) throw error;
+        await Promise.race([delay(250, undefined, { signal: controller.signal }), aborted]);
+      }
+    }
     if (controller.signal.aborted) throw new BedrockError(timedOut ? "UPSTREAM_TIMEOUT" : "CANCELLED");
     usage = { inputTokens: token(response.usage?.inputTokens), outputTokens: token(response.usage?.outputTokens), totalTokens: token(response.usage?.totalTokens) };
     const text = response.output?.message?.content?.map((part) => part.text ?? "").join("").trim();
@@ -67,6 +90,6 @@ export async function requestBedrockCandidate(prompt: string, options: {
     clearTimeout(timer);
     options.signal?.removeEventListener("abort", abort);
     controller.signal.removeEventListener("abort", rejectAbort);
-    try { options.log?.({ event: "bedrock_call", status, ...(code ? { code } : {}), model: BEDROCK_MODEL, durationMs: Math.round(performance.now() - started), usage }); } catch { /* telemetry cannot change publication */ }
+    try { options.log?.({ event: "bedrock_call", status, ...(code ? { code } : {}), model: BEDROCK_MODEL, durationMs: Math.round(performance.now() - started), attempts, usage }); } catch { /* telemetry cannot change publication */ }
   }
 }
