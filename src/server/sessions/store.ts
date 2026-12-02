@@ -1,6 +1,6 @@
 import "server-only";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
-import type { Answer, ErrorCode } from "../../contracts/index.ts";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
+import type { Answer, ErrorCode, SessionStartAttempt } from "../../contracts/index.ts";
 
 export const IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 export const ABSOLUTE_TIMEOUT_MS = 4 * 60 * 60 * 1000;
@@ -8,6 +8,7 @@ export const ABSOLUTE_TIMEOUT_MS = 4 * 60 * 60 * 1000;
 export const MAX_ACTIVE_SESSIONS = 5;
 export const MAX_COMPLETED_TURNS = 30;
 const MAX_RETIRED_TOKENS = 1000;
+const MAX_START_ATTEMPTS = 1000;
 const SESSION_ERROR = Symbol.for("sejong.session.error");
 const ERROR_STATUS = { INVALID_INPUT: 400, SESSION_EXPIRED: 401, FORBIDDEN: 403,
   REQUEST_CONFLICT: 409, LIMIT_EXCEEDED: 429, UNAVAILABLE: 503 } as const;
@@ -72,7 +73,11 @@ interface Options {
 export class SessionStore {
   private readonly sessions = new Map<string, Entry>();
   // Keep token hashes only. Scoped deletion leaves an inert cookie that can start once.
-  private readonly retired = new Map<string, { expiresAt: number; canStartAgain: boolean; recoveryUsed?: boolean }>();
+  private readonly retired = new Map<string, { expiresAt: number; canStartAgain: boolean }>();
+  private readonly startSecret = randomBytes(32);
+  private readonly starts = new Map<string, {
+    originalKey: string | undefined; issuedKey: string; proofHash: string; expiresAt: number;
+  }>();
   private readonly now: () => number;
   private readonly idleTimeoutMs: number;
   private readonly absoluteTimeoutMs: number;
@@ -142,22 +147,54 @@ export class SessionStore {
     }
   }
 
+  private startToken(startId: string, sessionId: string): string {
+    return createHmac("sha256", this.startSecret).update(startId).update(sessionId).digest("base64url");
+  }
+
+  start(previousToken: string | undefined, attempt: SessionStartAttempt, previousSession?: SessionHandle) {
+    const now = this.now();
+    for (const [id, record] of this.starts) {
+      if (now >= record.expiresAt) this.starts.delete(id);
+    }
+    const originalKey = this.key(previousToken);
+    const proofHash = createHash("sha256").update(attempt.proof).digest("hex");
+    const existing = this.starts.get(attempt.id);
+    if (existing) {
+      // A changed browser cookie must not join or replace that tab's session.
+      if (proofHash !== existing.proofHash ||
+          (originalKey !== existing.originalKey && originalKey !== existing.issuedKey)) {
+        throw new SessionError("REQUEST_CONFLICT", 409, "대화 시작 요청이 현재 브라우저 세션과 일치하지 않습니다. 다시 시작해 주세요.");
+      }
+      const issued = this.live(existing.issuedKey);
+      if (!issued) throw this.expired();
+      return { token: this.startToken(attempt.id, issued.sessionId), session: this.snapshot(issued) };
+    }
+    // Only a known replay can bypass the older streamed-request guard.
+    previousSession?.assertActive();
+    if (this.starts.size >= MAX_START_ATTEMPTS) {
+      throw new SessionError("UNAVAILABLE", 503, "현재 대화 인원이 많습니다. 잠시 후 다시 시작해 주세요.");
+    }
+    const sessionId = randomUUID();
+    const token = this.startToken(attempt.id, sessionId);
+    const created = this.issueSession(previousToken, { token, sessionId });
+    this.starts.set(attempt.id, {
+      originalKey, issuedKey: this.key(token)!, proofHash, expiresAt: now + this.absoluteTimeoutMs,
+    });
+    return created;
+  }
+
   create(previousToken?: string): { token: string; session: SessionSnapshot } {
     return this.issueSession(previousToken);
   }
 
-  recover(token: string | undefined): { token?: string; session: SessionSnapshot } {
-    const active = this.live(this.key(token));
-    if (active) return { session: this.snapshot(active) };
-    return this.issueSession(token, true);
-  }
-
-  private issueSession(previousToken: string | undefined, recovery = false): { token: string; session: SessionSnapshot } {
+  private issueSession(
+    previousToken: string | undefined, credentials?: { token: string; sessionId: string },
+  ): { token: string; session: SessionSnapshot } {
     this.pruneRetired();
     for (const key of this.sessions.keys()) this.live(key);
     const previousKey = this.key(previousToken);
     const retired = previousKey === undefined ? undefined : this.retired.get(previousKey);
-    if (retired && (retired.recoveryUsed || (!recovery && !retired.canStartAgain))) throw this.expired();
+    if (retired && !retired.canStartAgain) throw this.expired();
     const previous = this.live(previousKey);
     // Fail closed instead of evicting replay protection under excessive churn.
     // Revoking existing sessions can add at most maxSessions extra hashes.
@@ -166,20 +203,15 @@ export class SessionStore {
       throw new SessionError("UNAVAILABLE", 503, "현재 대화 인원이 많습니다. 잠시 후 다시 시작해 주세요.");
     }
     // No await between replacing the old session and inserting the new one.
-    const token = randomBytes(32).toString("base64url");
+    const token = credentials?.token ?? randomBytes(32).toString("base64url");
     const key = this.key(token)!;
     const now = this.now();
     const entry: Entry = {
-      sessionId: randomUUID(), characterId: "sejong", createdAt: now,
+      sessionId: credentials?.sessionId ?? randomUUID(), characterId: "sejong", createdAt: now,
       lastActivityAt: now, controller: new AbortController(), turns: [],
     };
     if (previous && previousKey) this.remove(previousKey, previous);
-    // A stale credential can recover one fresh session, never a previous replacement.
-    if (previousKey) this.retired.set(previousKey, {
-      expiresAt: now + this.absoluteTimeoutMs,
-      canStartAgain: false,
-      recoveryUsed: recovery,
-    });
+    if (previousKey) this.retired.set(previousKey, { expiresAt: now + this.absoluteTimeoutMs, canStartAgain: false });
     this.sessions.set(key, entry);
     this.scheduleExpiry(key, entry);
     return { token, session: this.snapshot(entry) };

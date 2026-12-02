@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
 import { once } from "node:events";
@@ -42,9 +43,9 @@ test("production HTTP: cookie rotation, cross-route reset, capacity and restart"
     }
     throw new Error("Server did not start: " + log);
   }
-  async function create(cookie, suppliedOrigin = origin) {
+  async function create(cookie, suppliedOrigin = origin, startHeaders = {}) {
     const response = await fetch(origin + "/api/sessions", {
-      method: "POST", headers: { origin: suppliedOrigin, "content-type": "application/json", ...(cookie ? { cookie } : {}) },
+      method: "POST", headers: { origin: suppliedOrigin, "content-type": "application/json", ...(cookie ? { cookie } : {}), ...startHeaders },
       body: JSON.stringify({ characterId: "sejong" }),
     });
     const setCookie = response.headers.get("set-cookie");
@@ -87,5 +88,25 @@ test("production HTTP: cookie rotation, cross-route reset, capacity and restart"
   await start();
   for (let i = 0; i < 5; i++) assert.equal((await create()).response.status, 201);
   assert.equal((await create(replacement.cookie)).response.status, 503); // Pre-restart token is no longer an owner.
-  t.diagnostic("Verified isolated production server twice; no paid API calls.");
+  await stop();
+  await start();
+  const original = await create();
+  const operation = { "x-sejong-start-id": randomUUID(), "x-sejong-start-proof": randomUUID() };
+  const delayed = await create(original.cookie, origin, operation);
+  // The browser has not received the successful response, so retry sends the old cookie.
+  const retried = await create(original.cookie, origin, operation);
+  assert.equal(retried.response.status, 201);
+  assert.deepEqual(retried.body, delayed.body);
+  assert.equal(retried.response.headers.get("set-cookie"), delayed.response.headers.get("set-cookie"));
+  // Delivering the original after the retry applies exactly the same cookie.
+  const late = await create(delayed.cookie, origin, operation);
+  assert.equal(late.response.status, 201);
+  assert.equal(late.cookie, retried.cookie);
+
+  const other = await create();
+  const conflict = await create(other.cookie, origin, operation);
+  assert.equal(conflict.response.status, 409);
+  assert.equal(conflict.response.headers.get("set-cookie"), null);
+  assert.equal((await create(other.cookie)).response.status, 201, "the other tab's session was still active");
+  t.diagnostic("Verified isolated production server across restarts; no paid API calls.");
 });

@@ -45,7 +45,7 @@ if (response.status === "approved") {
 
 | 요청 | 입력 | 성공 출력·HTTP |
 |---|---|---|
-| POST /api/sessions | JSON CreateSessionRequest (`characterId: "sejong"`), 선택 헤더 `X-Sejong-Session-Recovery: 1` | 201 CreateSessionResponse + 세션 쿠키. 복구 요청이 활성 세션을 재사용하면 200 ReusedSessionResponse |
+| POST /api/sessions | JSON CreateSessionRequest (`characterId: "sejong"`), 선택 헤더 쌍 `X-Sejong-Start-Id`, `X-Sejong-Start-Proof` | 201 CreateSessionResponse + 세션 쿠키 |
 | DELETE /api/sessions/current | 본문 없음, 세션 쿠키, 선택 헤더 `X-Sejong-Session-Id` | 200 `{status:"deleted"}`. 헤더가 없으면 쿠키 해제 |
 | POST /api/transcriptions | multipart/form-data: requestId + audio 파일 | 200 CompletedTranscription 또는 202 PendingResponse |
 | POST /api/turns | JSON TurnRequest | 200 ApprovedTurn 또는 202 PendingResponse |
@@ -85,7 +85,7 @@ if (!response.ok) {
 - 시작 요청은 세종만 허용한다. 인물 외의 필드(토큰·대화 기록·system 등)는 400이다.
 - 같은 쿠키로 다시 시작하면 기존 세션을 없애고 새 ID와 쿠키를 발급한다. 시작 버튼의 연속 클릭은 처리 중 비활성화한다.
 - 교체되었거나 헤더 없는 DELETE로 폐기된 쿠키를 담아 뒤늦게 도착한 일반 시작 요청은 401 SESSION_EXPIRED로 끝나며 쿠키를 발급하거나 지우지 않는다. 자연 만료된 쿠키로 일반 시작을 한 번 할 수 있다. 쿠키가 없는 최초 시작의 중복 클릭은 화면에서 직렬화한다.
-- 시작 요청에서 SESSION_EXPIRED를 받으면 같은 출처로 `X-Sejong-Session-Recovery: 1` 헤더를 넣어 한 번 다시 보낸다. 브라우저가 이미 활성 세션의 쿠키를 갖고 있으면 200 `status:"reused"`로 그 세션을 사용하고 `Set-Cookie`는 보내지 않는다. 폐기된 쿠키만 있으면 그 쿠키당 한 번 빈 세션을 발급한다. 활성 세션 및 폐기 토큰 상한은 복구에도 적용한다.
+- 채팅 화면은 대화 시작마다 서로 다른 UUID 두 개를 사용하고, 네트워크에서 응답을 받지 못했을 때만 같은 쌍으로 다시 요청한다. 서버는 최초 쿠키 또는 그 요청이 실제 발급한 쿠키와 별도 증명이 일치하면 같은 쿠키를 반환한다. 최초 요청에 쿠키가 없었다면 독립 증명으로 확인한다. 다른 탭의 쿠키를 받은 재시도는 409로 종료하고 쿠키를 변경하지 않는다. 시작 기록은 서버 메모리에 최대 1,000개를 세션 절대 만료 시간 동안 보관한다.
 - 새 대화는 로컬 진행 요청·녹음·재생을 중단한 후 일반 시작 POST로 요청한다. 기존 쿠키가 가리키는 활성 세션은 서버에서 교체한다.
 - 기록 전체 삭제 화면은 작업을 시작할 때 그 탭의 세션 ID를 기억하고 `X-Sejong-Session-Id`에 넣어 삭제를 요청한다. 서버는 요청 쿠키가 해당 활성 세션을 인증할 때만 폐기한다. 쿠키가 없거나 만료되었거나 ID가 다르면 같은 200 응답으로 끝난다. 범위를 지정한 DELETE는 `Set-Cookie`를 보내지 않는다. 폐기된 쿠키는 인증에 사용할 수 없고, 이후 POST로 새 세션을 한 번 시작할 수 있다.
 - 헤더 없는 DELETE는 기존대로 쿠키를 해제한다. 이미 만료되었거나 쿠키가 없어도 200이다.

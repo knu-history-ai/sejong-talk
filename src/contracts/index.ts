@@ -87,9 +87,7 @@ export interface CreateSessionResponse {
   intro: string;
   suggestedQuestions: string[];
 }
-export interface ReusedSessionResponse extends Omit<CreateSessionResponse, "status"> {
-  status: "reused";
-}
+export interface SessionStartAttempt { id: string; proof: string }
 export interface DeleteSessionResponse { status: "deleted" }
 export interface TurnRequest { requestId: RequestId; text: string }
 /** Multipart/form-data fields, not a JSON body. */

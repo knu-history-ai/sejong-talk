@@ -1,6 +1,6 @@
 import "server-only";
 import { NextRequest, NextResponse } from "next/server.js";
-import type { CreateSessionResponse, DeleteSessionResponse, ErrorResponse, ReusedSessionResponse } from "../../contracts/index.ts";
+import type { CreateSessionResponse, DeleteSessionResponse, ErrorResponse } from "../../contracts/index.ts";
 import { SessionError, isSessionError, type SessionStore, type SessionHandle } from "./store.ts";
 
 export interface SessionHttpConfig {
@@ -134,12 +134,15 @@ async function readCreationBody(request: Request): Promise<void> {
 
 export async function createSessionResponse(
   request: NextRequest, store: SessionStore, config: SessionHttpConfig,
-): Promise<NextResponse<CreateSessionResponse | ReusedSessionResponse | ErrorResponse>> {
+): Promise<NextResponse<CreateSessionResponse | ErrorResponse>> {
   try {
     checkSessionOrigin(request, config);
-    const recovery = request.headers.get("x-sejong-session-recovery");
-    if (recovery !== null && recovery !== "1") {
-      throw new SessionError("INVALID_INPUT", 400, "대화 복구 요청 내용을 확인해 주세요.");
+    const id = request.headers.get("x-sejong-start-id");
+    const proof = request.headers.get("x-sejong-start-proof");
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+    if (request.headers.has("x-sejong-session-recovery") ||
+        ((id !== null || proof !== null) && (!id || !proof || !uuid.test(id) || !uuid.test(proof) || id === proof))) {
+      throw new SessionError("INVALID_INPUT", 400, "대화 시작 요청 내용을 확인해 주세요.");
     }
     const previousToken = readToken(request, config);
     let previousSession: SessionHandle | undefined;
@@ -154,15 +157,18 @@ export async function createSessionResponse(
     await readCreationBody(request);
     // Reading a streamed body yields. A concurrent reset/replacement must win
     // over this older request; do not resurrect it with a late Set-Cookie.
-    previousSession?.assertActive();
-    const { token, session } = recovery === "1" ? store.recover(previousToken) : store.create(previousToken);
-    const response = NextResponse.json<CreateSessionResponse | ReusedSessionResponse>({
-      status: token ? "created" : "reused", sessionId: session.sessionId, characterId: session.characterId,
+    const attempt = id && proof ? { id, proof } : null;
+    if (!attempt) previousSession?.assertActive();
+    const { token, session } = attempt
+      ? store.start(previousToken, attempt, previousSession)
+      : store.create(previousToken);
+    const response = NextResponse.json<CreateSessionResponse>({
+      status: "created", sessionId: session.sessionId, characterId: session.characterId,
       expiresAt: new Date(session.expiresAt).toISOString(),
       intro: "반갑구나. 나 세종에게 궁금한 것을 물어보거라.",
       suggestedQuestions: ["훈민정음은 왜 만들었나요?", "백성을 위해 어떤 일을 했나요?"],
-    }, { status: token ? 201 : 200, headers: { "Cache-Control": "no-store" } });
-    if (token) setCookie(response, config, token);
+    }, { status: 201, headers: { "Cache-Control": "no-store" } });
+    setCookie(response, config, token);
     return response;
   } catch (error) {
     return sessionErrorResponse(error);
