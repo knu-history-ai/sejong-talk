@@ -8,13 +8,13 @@ import { CHAT_CLEAR_EVENT_KEY, CHAT_HISTORY_KEY, clearAllSavedChats, mergeConver
 import { markTurnActivity, persistPreviewTranscript, useArchiveTurnVisibility, type PreviewTranscript } from "./use-preview-history";
 import { ChatVoiceButton } from "../voice-input/chat-voice-button";
 import {
-  abandonArchiveDeletion, archiveAccepts, archiveSessionBoundary, beginArchiveDeletion, finishArchiveLegacyDeletion, finishArchiveServerDeletion, LegacyArchiveMarkerUnverifiedError, prepareArchiveForStart, readArchive, readReservedArchiveDeletion, reserveArchiveDeletion,
-  type ArchiveDeletion, type ArchivePosition, type ArchiveSnapshot,
+  abandonArchiveDeletion, archiveAccepts, archiveSessionBoundary, beginArchiveDeletion, finishArchiveLegacyDeletion, finishArchiveServerDeletion, LegacyArchiveMarkerUnverifiedError, prepareArchiveForStart, readArchive, readArchiveDeletionState, readReservedArchiveDeletion, reserveArchiveDeletion,
+  type ArchiveDeletion, type ArchiveDeletionState, type ArchivePosition, type ArchiveSnapshot,
 } from "./chat-history-v2";
 import { archiveChangeKey, createPreviewStarter, deletePreviewSession, isPreviewSessionExpired, isPreviewUpdateRequired, notifyPreview, previewChannel, previewSessions, readDeletionPointer, storeDeletionPointer, type SessionBinding } from "./session-v2";
 import { ChatAnswerAudio } from "../voice-output/chat-answer-audio";
 import { ChatTransportError, createChatSession, deleteChatSession, newChatStartAttempt, restorePendingChatStart, storePendingChatStart, requestTurn, cancelTurn } from "./api";
-import { FormEvent, KeyboardEvent, ReactNode, useEffect, useEffectEvent, useRef, useState } from "react";
+import { FormEvent, KeyboardEvent, ReactNode, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { useSpeechEngineVoice } from "@/features/realtime-voice/use-speech-engine-voice";
 import { canStartVoice, createVoiceCloseScope, VOICE_ERROR_MESSAGES, type VoiceCloseScope, type VoiceLine, type VoicePhase } from "@/features/realtime-voice/voice-state";
 
@@ -65,6 +65,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   const previewTranscript = useRef<PreviewTranscript | null>(null);
   const previewVoiceFrozen = useRef(false);
   const deleteIntent = useRef<DeleteIntent | null>(null);
+  const deletionState = useRef<ArchiveDeletionState | null>(null);
   const [deletionsPending, setDeletionsPending] = useState(false);
   const [unfinishedClick, setUnfinishedClick] = useState<string | null>(null);
   const finishingDeletionRef = useRef(false);
@@ -85,10 +86,12 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   const [sourceOpen, setSourceOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const archiveListRead = useRef<symbol | null>(null);
+  const archiveFocus = useRef<{ dialog: HTMLDialogElement; key: string } | null>(null);
   const [archiveListStatus, setArchiveListStatus] = useState<"loading" | "ready" | "unavailable">(previewSessions ? "loading" : "ready");
   const [savedChats, setSavedChats] = useState<SavedChat[]>([]);
   const [selectedChat, setSelectedChat] = useState<SavedChat | null>(null);
   const [archiveError, setArchiveError] = useState("");
+  const [skippedArchiveRecords, setSkippedArchiveRecords] = useState(false);
   const [deleteConfirm, setDeleteConfirm] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const archiveId = useRef<string | null>(null);
@@ -495,6 +498,16 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     setHomeConfirm(false);
   }
 
+  function applyDeletionState(state: ArchiveDeletionState) {
+    const previous = deletionState.current;
+    if (previous && ((state.instanceId && retiredArchiveInstances.current.has(state.instanceId)) ||
+        (previous.instanceId === state.instanceId && previous.revision > state.revision))) return previous;
+    const { pendingDeletions, instanceId, revision } = state;
+    deletionState.current = { pendingDeletions, instanceId, revision };
+    setDeletionsPending(pendingDeletions.length > 0);
+    return deletionState.current;
+  }
+
   function applyArchiveSnapshot(candidate: ArchiveSnapshot): ArchiveSnapshot {
     const previous = archiveSnapshot.current;
     if (previous) {
@@ -507,7 +520,8 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     }
     archiveSnapshot.current = candidate;
     setSavedChats(candidate.chats);
-    setDeletionsPending(candidate.pendingDeletions.length > 0);
+    applyDeletionState(candidate);
+    setSkippedArchiveRecords(candidate.skipped > 0);
     setSelectedChat(selected => selected && candidate.chats.find(chat => chat.id === selected.id) || null);
     const intent = deleteIntent.current;
     if (intent && intent.archiveGeneration !== candidate.generation) {
@@ -576,21 +590,42 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     setHistoryOpen(false);
   }
 
+  // A refresh temporarily removes unverified rows. Restore the same control only
+  // if its record survived and the user has not moved focus elsewhere.
+  useLayoutEffect(() => {
+    if (archiveListStatus === "loading") return;
+    const saved = archiveFocus.current;
+    archiveFocus.current = null;
+    if (!saved?.dialog.open || !historyOpen ||
+        (document.activeElement !== document.body && document.activeElement !== saved.dialog)) return;
+    const matches = saved.dialog.querySelectorAll<HTMLElement>(`[data-archive-focus="${CSS.escape(saved.key)}"]`);
+    const control = matches.length === 1 ? matches[0] : saved.dialog.querySelector<HTMLElement>("[data-archive-fallback]");
+    control?.focus({ preventScroll: true });
+  }, [historyOpen, archiveListStatus]);
+
   async function refreshArchiveList() {
     const read = Symbol();
     archiveListRead.current = read;
+    const active = document.activeElement;
+    const dialog = active?.closest<HTMLDialogElement>("dialog.history-drawer");
+    if (dialog && active instanceof HTMLElement && active.dataset.archiveFocus) {
+      archiveFocus.current = { dialog, key: active.dataset.archiveFocus };
+    }
     setArchiveListStatus("loading");
     try {
       const state = await readArchive();
       if (!archiveListRead.current) return;
-      const latest = applyArchiveSnapshot(state);
+      applyArchiveSnapshot(state);
       if (read !== archiveListRead.current) return;
       setArchiveListStatus("ready");
-      if (latest.skipped) setArchiveError("읽을 수 없는 기록을 제외하고 표시했어요.");
     } catch {
       if (read !== archiveListRead.current) return;
       setSelectedChat(null);
       setArchiveListStatus("unavailable");
+      try {
+        const state = await readArchiveDeletionState();
+        if (read === archiveListRead.current) applyDeletionState(state);
+      } catch { /* Keep the last known receipt until storage can confirm completion. */ }
     }
   }
 
@@ -620,6 +655,22 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     setDeleteConfirm(true);
   }
 
+  async function readCurrentDeletionState() {
+    let state: ArchiveDeletionState;
+    try {
+      const snapshot = await readArchive();
+      applyArchiveSnapshot(snapshot); // Also reconcile any cutoff this tab missed.
+      state = snapshot;
+    } catch {
+      state = await readArchiveDeletionState();
+    }
+    const latest = applyDeletionState(state);
+    if (latest.instanceId !== state.instanceId || latest.revision !== state.revision) {
+      throw new Error("Browser archive changed while checking cleanup");
+    }
+    return latest;
+  }
+
   async function finishDeletion(receipts: ArchiveDeletion[]) {
     const uncertainMirrors = new Set<string>();
     for (const receipt of receipts) {
@@ -637,7 +688,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
         }
       }
     }
-    const latest = applyArchiveSnapshot(await readArchive());
+    const latest = await readCurrentDeletionState();
     notifyPreview("archive");
     const stillPending = latest.pendingDeletions.filter(({ id }) => receipts.some(receipt => receipt.id === id));
     if (stillPending.some(({ id, legacyPending }) => legacyPending && uncertainMirrors.has(id))) return "unverified";
@@ -646,7 +697,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
 
   async function retryPreviewDeletion() {
     if (startingRef.current || finishingDeletionRef.current) return;
-    const requestedIds = new Set(archiveSnapshot.current?.pendingDeletions.map(({ id }) => id));
+    const requestedIds = new Set(deletionState.current?.pendingDeletions.map(({ id }) => id));
     const originalClick = unfinishedClick;
     if (!requestedIds.size && !originalClick) return;
     finishingDeletionRef.current = true;
@@ -662,7 +713,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
         requestedIds.add(originalClick);
         forgetDeleteClick(originalClick);
       }
-      const current = applyArchiveSnapshot(await readArchive());
+      const current = await readCurrentDeletionState();
       const result = await finishDeletion(current.pendingDeletions.filter(({ id }) => requestedIds.has(id)));
       if (result === "unverified") setNotice("이전 버전의 기록 사본이 언제 저장됐는지 확인할 수 없어 보존했어요.");
       else setNotice(result === "done" ? "대화 기록 삭제를 마쳤어요." : "삭제 정리가 아직 남아 있어요. 잠시 뒤 다시 시도해 주세요.");
@@ -1232,30 +1283,31 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       </div>
     </section>
     {historyOpen && <Overlay titleId="history-title" className="history-drawer" onClose={closeSavedChats}>
-      <header><h2 id="history-title">이전 대화</h2><button className="outline-button" onClick={closeSavedChats}><Icon name="close" />닫기</button></header>
+      <header><h2 id="history-title">이전 대화</h2><button className="outline-button" data-archive-fallback onClick={closeSavedChats}><Icon name="close" />닫기</button></header>
       <p className="drawer-description">{previewSessions ? "질문과 답변이 자동으로 보관돼요." : "새 대화 전에 보관한 기록이에요."} 이 브라우저에 최근 30개까지 저장되며, 읽기만 할 수 있어요.</p>
       <div className="history-delete">
         {deleteConfirm ? <div role="group" aria-label="모든 대화 기록 삭제 확인">
           <strong>모든 대화 기록을 삭제할까요?</strong>
           <p>보관된 기록과 현재 대화를 지우고 진행 중인 답변을 멈춰요. 삭제한 기록은 되돌릴 수 없어요.</p>
           <div className="recovery-actions"><button className="outline-button" disabled={deleting} onClick={dismissDeleteIntent}>취소</button><button className="primary-button" disabled={deleting || starting} onClick={deleteAllChats}>{deleting ? "삭제 중…" : "모두 삭제하기"}</button></div>
-        </div> : <button className="outline-button" disabled={starting || archiveListStatus !== "ready"} onClick={confirmDeleteAll}>모든 대화 기록 삭제</button>}
+        </div> : <button className="outline-button" data-archive-focus="delete-all" disabled={starting || archiveListStatus !== "ready"} onClick={confirmDeleteAll}>모든 대화 기록 삭제</button>}
       </div>
-      {archiveError && archiveListStatus !== "unavailable" && <p role="alert">{archiveError}</p>}
+      {archiveError && <p role="alert">{archiveError}</p>}
+      {!archiveError && skippedArchiveRecords && archiveListStatus === "ready" && <p role="status">읽을 수 없는 기록을 제외하고 표시했어요.</p>}
       {archiveListStatus === "loading" ? <p role="status">이전 대화를 불러오는 중이에요.</p> :
-        archiveListStatus === "unavailable" ? <div><p role="alert">이전 대화 목록을 불러오지 못했어요.</p><button className="outline-button" onClick={() => void refreshArchiveList()}>목록 다시 불러오기</button></div> :
+        archiveListStatus === "unavailable" ? <div><p role="alert">이전 대화 목록을 불러오지 못했어요.</p><button className="outline-button" data-archive-focus="reload" onClick={() => void refreshArchiveList()}>목록 다시 불러오기</button></div> :
         selectedChat ? <>
-        <button className="outline-button" onClick={() => setSelectedChat(null)}>목록으로</button>
+        <button className="outline-button" data-archive-focus={`back:${selectedChat.id}`} onClick={() => setSelectedChat(null)}>목록으로</button>
         <h3>{selectedChat.title}</h3>
         <p className="drawer-description">{new Date(selectedChat.savedAt).toLocaleString("ko-KR")}{selectedChat.sample ? " · 예시 대화" : ""}</p>
         <div className="history-list">{selectedChat.turns.map((item, index) => <article key={index}>
           <div className="history-message"><Avatar student /><div><strong>나</strong><p>{item.question}</p></div></div>
           <div className="history-message"><Avatar /><div><strong>세종대왕</strong><p>{getHistoryAnswer(item)}</p>
-            {!!item.answer?.sources.length && <ul>{item.answer.sources.map((source) => <li key={source.id}><strong>{source.title}</strong><span> · {source.institution} </span>{/^https?:\/\//i.test(source.url) && <a href={source.url} target="_blank" rel="noopener noreferrer">원문 보기</a>}</li>)}</ul>}
+            {!!item.answer?.sources.length && <ul>{item.answer.sources.map((source) => <li key={source.id}><strong>{source.title}</strong><span> · {source.institution} </span>{/^https?:\/\//i.test(source.url) && <a data-archive-focus={JSON.stringify([selectedChat.id, item.turnId ?? item.answer?.answerId ?? item.question, source.id])} href={source.url} target="_blank" rel="noopener noreferrer">원문 보기</a>}</li>)}</ul>}
           </div></div>
         </article>)}</div>
       </> : savedChats.length === 0 ? <div className="empty-history"><ChatIcon /><strong>보관된 대화가 없어요</strong><p>{previewSessions ? "질문을 나누면 이곳에 대화가 보관돼요." : "질문을 나눈 뒤 새 대화를 시작하면 여기에 보관돼요."}</p></div> :
-        <div className="saved-chat-list">{savedChats.map((chat) => <button key={chat.id} onClick={() => setSelectedChat(chat)}><strong>{chat.title}</strong><span>{new Date(chat.savedAt).toLocaleString("ko-KR")}</span><small>{chat.turns.length}개 질문{chat.sample ? " · 예시 대화" : ""}</small></button>)}</div>}
+        <div className="saved-chat-list">{savedChats.map((chat) => <button key={chat.id} data-archive-focus={`row:${chat.id}`} onClick={() => setSelectedChat(chat)}><strong>{chat.title}</strong><span>{new Date(chat.savedAt).toLocaleString("ko-KR")}</span><small>{chat.turns.length}개 질문{chat.sample ? " · 예시 대화" : ""}</small></button>)}</div>}
     </Overlay>}
     {resetOpen && <Overlay titleId="reset-title" className="reset-modal" onClose={() => setResetOpen(false)}><h2 id="reset-title">지금 대화를 보관하고<br />새 대화를 시작할까요?</h2><p>지금 대화는 이전 대화에 보관돼요.<br />진행 중인 답변은 멈춰요.</p>{archiveError && <p role="alert">{archiveError}</p>}<div className="modal-actions"><button className="outline-button" onClick={() => setResetOpen(false)}>계속 대화하기</button><button className="primary-button" onClick={reset}>새로 시작하기</button></div></Overlay>}
     {homeConfirm && <Overlay titleId="home-confirm-title" className="reset-modal" onClose={() => setHomeConfirm(false)}><h2 id="home-confirm-title">첫 화면으로 돌아갈까요?</h2><p>현재 대화는 이전 대화에 보관돼요.</p>{archiveError && <p role="alert">{archiveError}</p>}<div className="modal-actions"><button className="outline-button" onClick={() => setHomeConfirm(false)}>계속 대화하기</button><button className="primary-button" onClick={() => void returnHome()}>보관하고 돌아가기</button></div></Overlay>}

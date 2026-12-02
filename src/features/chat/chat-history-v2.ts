@@ -39,6 +39,7 @@ export type ArchiveDeletion = {
   legacyPending: boolean;
   generation: string;
 };
+export type ArchiveDeletionState = Pick<ArchiveSnapshot, "instanceId" | "revision" | "pendingDeletions">;
 type ArchiveMeta = Pick<ArchiveSnapshot, "generation" | "revision" | "pendingDeletions"> & {
   migrationSkipped: number;
   legacyMarker?: string | null;
@@ -758,6 +759,25 @@ export async function prepareArchiveForStart() {
 export async function readArchive(): Promise<ArchiveSnapshot> {
   await openOrderDatabase();
   return (await archiveSnapshot()).snapshot;
+}
+
+/** Cleanup receipts can still be read when the chats store is unavailable. */
+export async function readArchiveDeletionState(): Promise<ArchiveDeletionState> {
+  const db = await openOrderDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(META, "readonly");
+    const store = tx.objectStore(META);
+    const archive = store.get(ARCHIVE);
+    const order = store.get(ARCHIVE_ORDER);
+    tx.oncomplete = () => {
+      try {
+        const meta = readMeta(archive.result);
+        if (!meta) throw new Error("Browser archive metadata is missing");
+        resolve({ instanceId: order.result?.instanceId, revision: meta.revision, pendingDeletions: meta.pendingDeletions });
+      } catch (error) { reject(error); }
+    };
+    tx.onabort = () => reject(tx.error ?? new Error("Could not read pending archive deletions"));
+  });
 }
 
 export async function saveArchive(chat: ArchivedChat, generation: string, start?: ArchivePosition): Promise<ArchiveSnapshot> {

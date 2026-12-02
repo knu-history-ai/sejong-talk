@@ -2192,3 +2192,140 @@ for (const scenario of [
     assert.deepEqual(deletes, [second]);
   }
 }));
+
+test("archive refresh hides completed cleanup even when reading the chats fails", { timeout: 45000 }, () => withContext(async context => {
+  const owner = await context.newPage(), survivor = await context.newPage();
+  const deletes = trackSessionDeletes(context);
+  await open(owner);
+  const original = await startWithBinding(owner);
+  await askModel(owner, original, modelTurns[0]);
+  const first = await list(owner);
+  await button(first, "모든 대화 기록 삭제").click();
+
+  // Keep the predecessor open until its real cleanup response arrives.
+  const observe = Promise.withResolvers(), cleanup = Promise.withResolvers();
+  await owner.route("**/api/sessions/browser", async route => {
+    await observe.promise;
+    await route.continue().catch(() => {});
+  });
+  await owner.route("**/api/sessions/current", async route => {
+    if (route.request().method() !== "DELETE") return route.continue();
+    const response = await route.fetch();
+    assert.equal(response.status(), 409);
+    await cleanup.promise;
+    await route.fulfill({ response });
+  });
+  try {
+    await open(survivor);
+    const live = await startWithBinding(survivor);
+    await askModel(survivor, live, modelTurns[1]);
+    const drawer = await list(survivor);
+    await button(first, "모두 삭제하기").click();
+    const finish = button(survivor, "삭제 마무리");
+    await finish.waitFor();
+    await failArchiveListReads(survivor);
+    await survivor.evaluate(() => window.dispatchEvent(new Event("focus")));
+    const reloadList = button(drawer, "목록 다시 불러오기");
+    await reloadList.waitFor();
+    assert.ok(await finish.isVisible(), "a failed list read must keep genuine cleanup available");
+    cleanup.resolve();
+    await owner.getByText("모든 대화 기록을 삭제했어요.", { exact: true }).waitFor();
+
+    await reloadList.waitFor();
+    await finish.waitFor({ state: "detached", timeout: 3500 });
+    assert.equal(await drawer.locator("article, .saved-chat-list button").count(), 0);
+    await survivor.evaluate(() => window.restoreListReads());
+    await reloadList.click();
+    await drawer.getByText("보관된 대화가 없어요", { exact: true }).waitFor();
+    await button(drawer, "닫기").click();
+    await askModel(survivor, live, modelTurns[2]);
+    await reloadHome(survivor);
+    await assertCurrent(context, live);
+    await assertArchivedTurns(survivor, [modelTurns[2]]);
+    assert.deepEqual(deletes, [original]);
+  } finally { cleanup.resolve(); observe.resolve(); }
+}));
+
+// Observe a real application read, including its transaction completion and the following render.
+async function observeNextArchiveListRead(page) {
+  await page.evaluate(() => {
+    const getAll = IDBObjectStore.prototype.getAll;
+    window.archiveListRendered = false;
+    IDBObjectStore.prototype.getAll = function (...args) {
+      const request = getAll.apply(this, args);
+      if (this.name === "chats" && this.transaction.db.name.endsWith(":sejong-chat-archive-v2")) {
+        IDBObjectStore.prototype.getAll = getAll;
+        this.transaction.addEventListener("complete", () => requestAnimationFrame(() =>
+          requestAnimationFrame(() => { window.archiveListRendered = true; })));
+      }
+      return request;
+    };
+  });
+}
+
+test("archive refresh preserves keyboard focus on a surviving detail control", { timeout: 45000 }, () => withContext(async context => {
+  const reader = await context.newPage(), writer = await context.newPage();
+  await open(reader);
+  const original = await startWithBinding(reader);
+  await askModel(reader, original, modelTurns[0]);
+  const resume = Promise.withResolvers();
+  await reader.route("**/api/sessions/browser", async route => {
+    await resume.promise;
+    await route.continue().catch(() => {});
+  });
+  try {
+    await open(writer);
+    const live = await startWithBinding(writer);
+    const drawer = await list(reader);
+    await drawer.getByRole("button").filter({ hasText: modelTurns[0].question }).click();
+    const back = button(drawer, "목록으로");
+    await back.focus();
+    assert.ok(await back.evaluate(element => element === document.activeElement));
+    await observeNextArchiveListRead(reader);
+    await askModel(writer, live, modelTurns[1]);
+    await reader.waitForFunction(() => window.archiveListRendered);
+    await drawer.getByText(modelTurns[0].answer, { exact: true }).waitFor();
+    assert.ok(await back.evaluate(element => element === document.activeElement), "the refreshed detail must keep keyboard focus");
+    await reader.keyboard.press("Enter");
+    const row = drawer.getByRole("button").filter({ hasText: modelTurns[1].question });
+    await row.focus();
+    await observeNextArchiveListRead(reader);
+    await askModel(writer, live, modelTurns[2]);
+    await reader.waitForFunction(() => window.archiveListRendered);
+    await row.waitFor();
+    assert.ok(await row.evaluate(element => element === document.activeElement), "the updated chat row must keep keyboard focus");
+    await reader.keyboard.press("Enter");
+    await drawer.getByText(modelTurns[2].answer, { exact: true }).waitFor();
+  } finally { resume.resolve(); }
+}));
+
+test("archive refresh preserves a deletion failure notice when a record is unreadable", { timeout: 45000 }, () => withContext(async context => {
+  const page = await context.newPage();
+  await open(page);
+  const original = await startWithBinding(page);
+  await askModel(page, original, modelTurns[0]);
+  const drawer = await list(page);
+  await page.evaluate(async () => {
+    const open = indexedDB.open("sejong-preview:/sejong-review:sejong-chat-archive-v2");
+    const db = await new Promise((resolve, reject) => {
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    try {
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction("chats", "readwrite");
+        tx.objectStore("chats").put({ id: "malformed-row" });
+        tx.oncomplete = resolve;
+        tx.onabort = () => reject(tx.error);
+      });
+    } finally { db.close(); }
+  });
+  await button(drawer, "모든 대화 기록 삭제").click();
+  await abortConfirmedClear(page, drawer);
+  await observeNextArchiveListRead(page);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.waitForFunction(() => window.archiveListRendered);
+  assert.ok(await drawer.getByText(/삭제를 완료하지 못했어요/).isVisible(), "refresh must preserve the actionable deletion error");
+  assert.ok(await button(page, "삭제 마무리").isVisible());
+  await drawer.getByRole("button").filter({ hasText: modelTurns[0].question }).waitFor();
+}));
