@@ -5,9 +5,10 @@ import { appPath, APP_SESSION_CHANGE_KEY } from "../../lib/app-scope";
 import { browserUuid } from "../../lib/browser-uuid";
 import { requestSampleTurn } from "./sample-turn";
 import { CHAT_CLEAR_EVENT_KEY, CHAT_HISTORY_KEY, clearAllSavedChats, mergeConversationTurns, readSavedChats, saveChat, type Conversation, type OrderedVoiceLine, type SavedChat } from "./chat-history";
+import { persistPreviewTranscript, useArchiveTurnVisibility, type PreviewTranscript } from "./use-preview-history";
 import { ChatVoiceButton } from "../voice-input/chat-voice-button";
 import {
-  archiveAccepts, beginArchiveDeletion, finishArchiveLegacyDeletion, finishArchiveServerDeletion, LegacyArchiveMarkerUnverifiedError, prepareArchiveForStart, readArchive, reserveArchiveOrder, saveArchive,
+  archiveAccepts, beginArchiveDeletion, finishArchiveLegacyDeletion, finishArchiveServerDeletion, LegacyArchiveMarkerUnverifiedError, prepareArchiveForStart, readArchive, reserveArchiveOrder, successorCutoff,
   type ArchiveDeletion, type ArchivePosition, type ArchiveSnapshot,
 } from "./chat-history-v2";
 import { archiveChangeKey, createPreviewStarter, deletePreviewSession, isPreviewSessionExpired, isPreviewUpdateRequired, notifyPreview, previewChannel, previewSessions, type SessionBinding } from "./session-v2";
@@ -20,8 +21,7 @@ import { canStartVoice, createVoiceCloseScope, VOICE_ERROR_MESSAGES, type VoiceC
 type IconName = "arrow" | "clock" | "plus" | "close" | "mic" | "send" | "speaker" | "document" | "chevron" | "info";
 
 const suggestions = ["한글은 왜 만들었나요?", "백성을 위해 어떤 일을 했나요?", "장영실은 어떤 사람인가요?"];
-type PreviewTranscript = { readonly id: string; readonly archiveGeneration: string; readonly start: ArchivePosition };
-type DeleteIntent = { id: string; archiveGeneration: string; target: SessionBinding | null };
+type DeleteIntent = { id: string; archiveGeneration: string; target: SessionBinding | null; targetStart?: ArchivePosition };
 
 const welcome = "만나서 반갑구나. 내게 궁금한 것이 있느냐? 한글부터 조선의 일상까지, 함께 이야기해 보자꾸나.";
 const FIXED_ANSWERS: Record<string, { text: string; sources: { id: string; title: string; institution: string; url: string }[] }> = {
@@ -110,6 +110,11 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   const voiceLinesRef = useRef<OrderedVoiceLine[]>([]);
   const chatClearToken = useRef<string | null>(null);
   const clearGeneration = useRef(0);
+  const { visibleOrders, setVisibleOrders, applyTurnCutoff, markTurnActivity } = useArchiveTurnVisibility(
+    previewTranscript, archiveSnapshot,
+    transcript => persistPreviewTranscript(transcript, historyRef.current, voiceLinesRef.current),
+    () => setNotice("새 문답을 보관하지 못했어요. 홈으로 돌아가기 전에 저장 공간을 확인해 주세요."),
+  );
 
   function setHistoryState(next: Conversation[] | ((prev: Conversation[]) => Conversation[])) {
     const updated = typeof next === "function" ? next(historyRef.current) : next;
@@ -125,6 +130,11 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       line.role === lines[index]?.role && line.text === lines[index]?.text);
     if (!isPrefix || lines.length === saved.length) return;
     const appended = lines.slice(saved.length).map((line) => ({ ...line, order: nextOrder.current++ }));
+    const orders = appended.map(line => line.order);
+    const last = saved.at(-1);
+    // An answer received after a delete keeps its paired question, including across batches.
+    if (last?.role === "user" && appended[0].role === "agent") orders.push(last.order);
+    markTurnActivity(orders);
     const updated = [...saved, ...appended];
     voiceLinesRef.current = updated;
     setVoiceLines(updated);
@@ -278,6 +288,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
         (previewSessions && !previewTranscript.current)) return;
     const index = history.length;
     const order = nextOrder.current++;
+    markTurnActivity([order]);
     const fixedTurn = makeFixedTurn(text);
     if (fixedTurn) {
       cancelAudio.current?.();
@@ -311,6 +322,8 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
         : await requestTurn({ requestId, text }, controller.signal, binding.current);
       if (activeRequest.current !== controller || controller.signal.aborted) return;
       if (response.status === "approved") {
+        const order = historyRef.current[index]?.order;
+        if (order !== undefined) markTurnActivity([order]);
         setHistoryState((items) => items.map((item, position) => position === index ? { ...item, answer: response.answer, status: "answered" } : item));
       } else if (response.status === "failed") {
         setHistoryState((items) => items.map((item, position) => position === index ? { ...item, error: response, status: "failed" } : item));
@@ -406,6 +419,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
 
   function clearPreviewTranscript() {
     previewTranscript.current = null;
+    setVisibleOrders(null);
     cancelAnswer();
     stopFixedAnswerSpeech();
     void voiceStop.current?.();
@@ -439,8 +453,12 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     setSelectedChat(selected => selected && candidate.chats.find(chat => chat.id === selected.id) || null);
     const active = previewTranscript.current;
     if (active && !archiveAccepts(candidate, active.archiveGeneration, active.start)) {
-      clearPreviewTranscript();
-      setSessionExpired(true);
+      const cutoff = successorCutoff(candidate, active.start, active.previousSessionId);
+      if (cutoff !== undefined) applyTurnCutoff(active, cutoff);
+      else {
+        clearPreviewTranscript();
+        setSessionExpired(true);
+      }
     }
     return candidate;
   }
@@ -452,13 +470,9 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     if (!currentHistory.length && !currentVoice.length) return true;
     try {
       const before = archiveSnapshot.current;
-      const turns = mergeConversationTurns(currentHistory, currentVoice);
-      const state = await saveArchive({
-        id: transcript.id, title: turns[0]?.question.slice(0, 40) ?? "음성 대화",
-        savedAt: new Date().toISOString(), sample: showSamples, turns,
-      }, transcript.archiveGeneration, transcript.start);
+      const state = await persistPreviewTranscript(transcript, currentHistory, currentVoice);
       applyArchiveSnapshot(state);
-      if (archiveAccepts(state, transcript.archiveGeneration, transcript.start) && state.revision > (before?.revision ?? -1)) {
+      if (state.chats.some(chat => chat.id === transcript.id) && state.revision > (before?.revision ?? -1)) {
         notifyPreview("archive");
       }
       setArchiveError("");
@@ -496,7 +510,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
         setArchiveError("기록 목록을 먼저 불러온 뒤 다시 시도해 주세요.");
         return;
       }
-      deleteIntent.current = { id: browserUuid(), archiveGeneration: current.generation, target: binding.current };
+      deleteIntent.current = { id: browserUuid(), archiveGeneration: current.generation, target: binding.current, targetStart: previewTranscript.current?.start };
     }
     setDeleteConfirm(true);
   }
@@ -557,7 +571,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       stopFixedAnswerSpeech();
       if (questionMode === "voice") void voiceStop.current?.();
       const confirmation = await reserveArchiveOrder();
-      const result = await beginArchiveDeletion(intent.archiveGeneration, intent.target, intent.id, confirmation);
+      const result = await beginArchiveDeletion(intent.archiveGeneration, intent.target, intent.id, confirmation, intent.targetStart);
       applyArchiveSnapshot(result);
       deleteIntent.current = null;
       setDeleteConfirm(false);
@@ -843,7 +857,10 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
         if (!start.archiveGeneration || !archiveAccepts(currentArchive, start.archiveGeneration, start.position)) throw cleared();
       }
       clearPreviewTranscript();
-      previewTranscript.current = { id: browserUuid(), archiveGeneration: currentArchive.generation, start: start.position };
+      previewTranscript.current = {
+        id: browserUuid(), archiveGeneration: currentArchive.generation, start: start.position,
+        previousSessionId: attempt?.previousSessionId, sample, receipts: new Map(),
+      };
       binding.current = next ? { generation: next.generation, sessionId: next.sessionId } : null;
       setIntro(next?.intro ?? welcome);
       setRecommended(next?.suggestedQuestions ?? suggestions);
@@ -918,6 +935,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
         cancelAudio.current?.();
         const closing = voiceStop.current?.();
         const order = nextOrder.current++;
+        markTurnActivity([order]);
         setHistoryState((items) => [...items, { ...fixedTurn, order }]);
         setQuestion("");
         setSourceOpen(false);
@@ -979,7 +997,8 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   const orderedTranscript = [
     ...history.map((item, index) => ({ kind: "turn" as const, order: item.order ?? index, item, index })),
     ...voiceLines.map((line, index) => ({ kind: "voice" as const, order: line.order, line, index })),
-  ].sort((a, b) => a.order - b.order);
+  ].filter(entry => !visibleOrders || visibleOrders.has(entry.order))
+    .sort((a, b) => a.order - b.order);
   const previewUpdateDialog = previewUpdateMessage && (
     <Overlay titleId="preview-update-title" className="reset-modal" onClose={() => {}} dismissible={false}>
       <h2 id="preview-update-title">테스트 버전이 바뀌었어요</h2>

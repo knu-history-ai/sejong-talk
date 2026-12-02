@@ -298,7 +298,7 @@ test("a failed IndexedDB clear keeps both the archived chats and the legacy roll
   } finally { await page.close(); }
 });
 
-for (const version of [1, 2]) test(`upgrading a populated v${version} database preserves rows and fences old opens`, async () => {
+for (const version of [1, 2, 3]) test(`upgrading a populated v${version} database preserves rows and fences old opens`, async () => {
   const page = await openTab();
   try {
     const result = await page.evaluate(async version => {

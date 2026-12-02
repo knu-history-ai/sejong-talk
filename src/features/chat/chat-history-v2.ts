@@ -7,7 +7,7 @@ import {
 
 const DATABASE = appStorageKey("sejong-chat-archive-v2");
 // Older clients clear the store unconditionally and cannot honor the recorded delete boundary.
-const DATABASE_VERSION = 3;
+const DATABASE_VERSION = 4;
 const CHATS = "chats";
 const META = "meta";
 const ARCHIVE = "archive";
@@ -24,6 +24,8 @@ export type ArchiveSnapshot = {
   skipped: number;
   pendingDeletions: ArchiveDeletion[];
   clearedThrough?: number;
+  clearedSessionId?: string;
+  clearedSessionStart?: number;
   instanceId?: string;
   legacyCleanupPending?: boolean;
 };
@@ -42,12 +44,12 @@ export type ArchivePosition = { readonly instanceId: string; readonly order: num
 type StartPosition = { sessionId: string; position: ArchivePosition; archiveGeneration?: string; confirmed?: boolean };
 type ArchiveReservation = Omit<StartPosition, "sessionId">;
 type ArchiveWrite =
-  | { kind: "save"; chat: SavedChat; generation: string; start?: ArchivePosition }
-  | { kind: "begin-deletion"; expectedGeneration: string; target: ArchiveDeletion["target"]; id?: string; confirmation?: ArchivePosition }
+  | { kind: "save"; chat: ArchivedChat; generation: string; start?: ArchivePosition }
+  | { kind: "begin-deletion"; expectedGeneration: string; target: ArchiveDeletion["target"]; id?: string; confirmation?: ArchivePosition; targetStart?: ArchivePosition }
   | { kind: "compat-clear" };
-type ArchivedChat = SavedChat & { archiveStart?: ArchivePosition };
+type ArchivedChat = SavedChat & { archiveStart?: ArchivePosition; previousSessionId?: string };
 type ArchiveRecord = { chat: ArchivedChat; content: string };
-type ClearCutoff = { generation: string; position: ArchivePosition; targetSessionId?: string };
+type ClearCutoff = { generation: string; position: ArchivePosition; targetSessionId?: string; targetStart?: ArchivePosition };
 type FinalizeStart = { previousSessionId?: string };
 type ArchiveResult = ArchiveSnapshot & { deletion: ArchiveDeletion | null };
 type ArchiveTransactionResult = { snapshot: ArchiveSnapshot; deletion: ArchiveDeletion | null };
@@ -70,6 +72,30 @@ export function archiveAccepts(
     return start.order > snapshot.clearedThrough;
   }
   return snapshot.generation === generation;
+}
+
+type ArchiveBoundary = Pick<ArchiveSnapshot, "instanceId" | "clearedThrough" | "clearedSessionId" | "clearedSessionStart">;
+
+/** A later session may keep new turns even if it replaced the target more than once. */
+export function successorCutoff(snapshot: ArchiveBoundary, start?: ArchivePosition, previousSessionId?: string): number | undefined {
+  if (!start || start.instanceId !== snapshot.instanceId || !snapshot.clearedSessionId ||
+      snapshot.clearedThrough === undefined || start.order > snapshot.clearedThrough) return;
+  if (snapshot.clearedSessionStart !== undefined ? start.order > snapshot.clearedSessionStart
+      : previousSessionId === snapshot.clearedSessionId) return snapshot.clearedThrough;
+}
+
+export function turnSurvives(observedOrder: number | undefined, cutoff: number): boolean {
+  // A turn observes the current counter without incrementing it. Equality includes the delete click.
+  return observedOrder !== undefined && Number.isSafeInteger(observedOrder) && observedOrder >= cutoff;
+}
+
+function retainSuccessorTurns(chat: ArchivedChat, boundary: ArchiveBoundary): ArchivedChat | undefined {
+  const cutoff = successorCutoff(boundary, chat.archiveStart, chat.previousSessionId);
+  if (cutoff === undefined) return;
+  const turns = chat.turns.filter(turn => turnSurvives(turn.observedArchiveOrder, cutoff));
+  if (turns.length === 0) return;
+  if (turns.length === chat.turns.length) return chat;
+  return { ...chat, title: turns[0].question.slice(0, 40), turns };
 }
 
 function newestFirst(a: SavedChat, b: SavedChat): number {
@@ -188,6 +214,17 @@ function openOrderDatabase(): Promise<IDBDatabase> {
   return orderDatabase;
 }
 
+/** Observe the order at delivery, independently of when the transcript is archived. */
+export async function observeArchiveOrder(): Promise<ArchivePosition | undefined> {
+  const db = await openOrderDatabase();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction(META);
+    const request = transaction.objectStore(META).get(ARCHIVE_ORDER);
+    transaction.oncomplete = () => resolve(request.result);
+    transaction.onabort = () => reject(transaction.error ?? new Error("Could not read browser archive order"));
+  });
+}
+
 /** Reserve an operation before opening the potentially delayed records transaction. */
 export async function reserveArchiveOrder(database?: IDBDatabase, sessionId?: string): Promise<ArchivePosition> {
   const reservation = await updateArchiveOrder(database, sessionId, "reserve");
@@ -228,8 +265,10 @@ async function updateArchiveOrder(
         const accepted = archiveAccepts({
           generation, instanceId: previous?.instanceId, clearedThrough: boundary?.position.order,
         }, existing.archiveGeneration, existing.position);
-        const previousSessionWasCleared = !!finalize.previousSessionId && boundary?.targetSessionId === finalize.previousSessionId;
-        if (!accepted && !previousSessionWasCleared) return;
+        const replacement = boundary && sessionId !== boundary.targetSessionId && successorCutoff(
+          cutoffSnapshot(boundary), existing.position, finalize.previousSessionId,
+        ) !== undefined;
+        if (!accepted && !replacement) return;
         if (existing.confirmed && accepted) {
           next = existing;
           return;
@@ -300,10 +339,18 @@ function readMeta(value: unknown): ArchiveMeta | undefined {
   return { generation: raw.generation, migrationSkipped: raw.migrationSkipped, revision, pendingDeletions, legacyMarker: raw.legacyMarker };
 }
 
+function cutoffSnapshot(cutoff?: ClearCutoff): ArchiveBoundary {
+  if (!cutoff) return {};
+  return {
+    instanceId: cutoff.position.instanceId, clearedThrough: cutoff.position.order,
+    clearedSessionId: cutoff.targetSessionId, clearedSessionStart: cutoff.targetStart?.order,
+  };
+}
+
 function snapshot(meta: ArchiveMeta, chats: SavedChat[], skipped = meta.migrationSkipped, cutoff?: ClearCutoff, instanceId?: string): ArchiveSnapshot {
   return {
     chats, generation: meta.generation, revision: meta.revision, skipped, pendingDeletions: meta.pendingDeletions,
-    ...(cutoff ? { clearedThrough: cutoff.position.order } : {}),
+    ...cutoffSnapshot(cutoff),
     ...(instanceId ? { instanceId } : {}),
   };
 }
@@ -354,10 +401,24 @@ function archiveSnapshot(operation?: ArchiveWrite, database?: IDBDatabase): Prom
           generation: cleared.meta.generation,
           position: through,
           targetSessionId: keepCutoff ? currentCutoff?.targetSessionId : intent?.target?.sessionId,
+          targetStart: keepCutoff ? currentCutoff?.targetStart :
+            intent?.targetStart?.instanceId === through.instanceId ? intent.targetStart : undefined,
         };
-        const retained = storedRows.map(archiveRecord).flatMap(record =>
-          record && isNewerThanClear(record.chat.archiveStart, through) ? [record.chat] : []
-        ).sort((a, b) => newestFirst(a, b) || a.id.localeCompare(b.id));
+        const retained: ArchivedChat[] = [];
+        for (const row of storedRows) {
+          const chat = archiveRecord(row)?.chat;
+          if (!chat || !newCutoff) continue;
+          if (isNewerThanClear(chat.archiveStart, through)) {
+            retained.push(chat);
+            continue;
+          }
+          const surviving = retainSuccessorTurns(chat, cutoffSnapshot(newCutoff));
+          if (surviving) {
+            if (surviving !== chat) chatStore.put(surviving);
+            retained.push(surviving);
+          }
+        }
+        retained.sort((a, b) => newestFirst(a, b) || a.id.localeCompare(b.id));
         if (retained.length) {
           const kept = new Set<IDBValidKey>(retained.map(({ id }) => id));
           read(chatStore.getAllKeys(), keys => {
@@ -388,15 +449,16 @@ function archiveSnapshot(operation?: ArchiveWrite, database?: IDBDatabase): Prom
         if (record) chats.set(record.chat.id, record);
         else skipped += 1;
       }
-      const canSave = operation?.kind === "save" &&
-        archiveAccepts({ generation: meta.generation, clearedThrough: cutoff?.order, instanceId }, operation.generation, operation.start);
+      let writable: ArchivedChat | undefined;
+      if (operation?.kind === "save") {
+        const boundary = { generation: meta.generation, instanceId, ...cutoffSnapshot(currentCutoff) };
+        const chat = { ...operation.chat, archiveStart: operation.start };
+        writable = archiveAccepts(boundary, operation.generation, operation.start) ? chat : retainSuccessorTurns(chat, boundary);
+      }
       let update: SavedChat | undefined;
       let hadPrevious = false;
-      if (canSave) {
-        const incoming = archiveRecord(normalizeChat({
-          ...operation.chat,
-          ...(operation.start ? { archiveStart: operation.start } : {}),
-        }));
+      if (writable) {
+        const incoming = archiveRecord(normalizeChat(writable));
         if (!incoming) throw new Error("Cannot save an invalid browser archive chat");
         const previous = chats.get(incoming.chat.id);
         if (incoming.chat.turns.length && previous?.content !== incoming.content) {
@@ -408,7 +470,7 @@ function archiveSnapshot(operation?: ArchiveWrite, database?: IDBDatabase): Prom
       const sorted = [...chats.values()].map(({ chat }) => chat)
         .sort((a, b) => newestFirst(a, b) || a.id.localeCompare(b.id));
       const retained = sorted.slice(0, MAX_SAVED_CHATS);
-      const evicted = canSave ? sorted.slice(MAX_SAVED_CHATS).filter((chat) => chat !== update || hadPrevious) : [];
+      const evicted = writable ? sorted.slice(MAX_SAVED_CHATS).filter((chat) => chat !== update || hadPrevious) : [];
       const put = update && retained.includes(update);
       if (put) chatStore.put(update);
       for (const chat of evicted) chatStore.delete(chat.id);
@@ -445,12 +507,12 @@ export async function readArchive(): Promise<ArchiveSnapshot> {
   return (await archiveSnapshot()).snapshot;
 }
 
-export async function saveArchive(chat: SavedChat, generation: string, start?: ArchivePosition): Promise<ArchiveSnapshot> {
+export async function saveArchive(chat: ArchivedChat, generation: string, start?: ArchivePosition): Promise<ArchiveSnapshot> {
   return (await archiveSnapshot({ kind: "save", chat, generation, start })).snapshot;
 }
 
-export async function beginArchiveDeletion(expectedGeneration: string, target: ArchiveDeletion["target"], id?: string, confirmation?: ArchivePosition): Promise<ArchiveResult> {
-  const result = await archiveSnapshot({ kind: "begin-deletion", expectedGeneration, target: target && { ...target }, id, confirmation });
+export async function beginArchiveDeletion(expectedGeneration: string, target: ArchiveDeletion["target"], id?: string, confirmation?: ArchivePosition, targetStart?: ArchivePosition): Promise<ArchiveResult> {
+  const result = await archiveSnapshot({ kind: "begin-deletion", expectedGeneration, target: target && { ...target }, id, confirmation, targetStart });
   return { ...result.snapshot, deletion: result.deletion };
 }
 

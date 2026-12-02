@@ -4,7 +4,7 @@ import type { Answer, ApiError } from "@/contracts";
 import type { VoiceLine } from "@/features/realtime-voice/voice-state";
 
 export type ConversationStatus = "loading" | "failed" | "answered" | "cancelled";
-export type Conversation = { question: string; answer: Answer | null; error?: ApiError; status: ConversationStatus; fixed?: boolean; order?: number };
+export type Conversation = { question: string; answer: Answer | null; error?: ApiError; status: ConversationStatus; fixed?: boolean; order?: number; observedArchiveOrder?: number };
 export type OrderedVoiceLine = VoiceLine & { order: number };
 export interface SavedChat {
   id: string;

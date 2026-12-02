@@ -1222,6 +1222,115 @@ test("a pending browser clear preserves newer live and already archived transcri
   });
 });
 
+for (const saveFirst of [false, true]) test(
+  `a predecessor clear trims only pre-click turns from a ${saveFirst ? "saved" : "live"} replacement conversation`,
+  { timeout: 45_000 }, async () => withContext(async context => {
+    const older = await context.newPage(), newer = await context.newPage();
+    const seed = "훈민정음은 왜 만들었나요?";
+    const beforeClick = "한글은 왜 만들었나요?";
+    const pendingQuestion = "측우기는 어떻게 사용했나요?";
+    const answer = "측우기로 내린 비의 양을 측정했단다.";
+    await open(older);
+    await start(older);
+    await ask(older, seed);
+    await goHome(older);
+    await start(older);
+    const records = await list(older);
+    await records.getByRole("button").filter({ hasText: seed }).waitFor();
+    await button(records, "모든 대화 기록 삭제").click();
+    await button(records, "모두 삭제하기").waitFor();
+    await older.waitForLoadState("networkidle");
+
+    // An inactive tab has not yet observed the server-side replacement.
+    const allowObservation = Promise.withResolvers();
+    await older.route("**/api/sessions/browser", async route => {
+      await allowObservation.promise;
+      await route.continue().catch(() => {});
+    });
+    await open(newer);
+    await start(newer);
+    if (saveFirst) {
+      await goHome(newer);
+      await start(newer);
+    }
+    await ask(newer, beforeClick);
+    const original = await (await api(context, "/api/sessions/browser")).json();
+    const pending = Promise.withResolvers(), deliver = Promise.withResolvers();
+    await newer.route("**/api/turns", async route => {
+      const { requestId } = route.request().postDataJSON();
+      pending.resolve();
+      await deliver.promise;
+      await route.fulfill({ json: { requestId, status: "approved", answer: {
+        answerId: "held-after-clear", kind: "grounded", text: answer, sources: [],
+      } } });
+    }, { times: 1 });
+    await newer.getByRole("textbox").fill(pendingQuestion);
+    await button(newer, "질문 보내기").click();
+    await pending.promise;
+    await holdNextArchiveOpen(older);
+    try {
+      await button(records, "모두 삭제하기").click();
+      await older.waitForFunction(() => window.archiveDeleteIsHeld);
+      allowObservation.resolve();
+      deliver.resolve();
+      await chat(newer).getByText(answer, { exact: true }).waitFor();
+      if (saveFirst) await goHome(newer);
+      await older.evaluate(() => window.releaseArchiveDelete());
+      await older.getByText("모든 대화 기록을 삭제했어요.", { exact: true }).waitFor();
+      const current = await (await api(context, "/api/sessions/browser")).json();
+      assert.equal(current.session.sessionId, original.session.sessionId);
+      if (!saveFirst) {
+        await chat(newer).getByText(beforeClick, { exact: true }).waitFor({ state: "detached" });
+        await chat(newer).getByText(pendingQuestion, { exact: true }).waitFor();
+        assert.equal(await newer.getByRole("textbox").isEnabled(), true);
+        // The question's receipt remains valid if IndexedDB fails only at answer delivery.
+        const followup = "측우기로 무엇을 알 수 있나요?";
+        const followupAnswer = "내린 비의 양을 알 수 있단다.";
+        const reply = Promise.withResolvers();
+        await newer.route("**/api/turns", async route => {
+          assert.equal(route.request().headers()["x-sejong-session-id"], original.session.sessionId);
+          await reply.promise;
+          await route.fulfill({ json: { requestId: route.request().postDataJSON().requestId, status: "approved",
+            answer: { answerId: "followup-after-clear", kind: "grounded", text: followupAnswer, sources: [] } } });
+        }, { times: 1 });
+        await newer.getByRole("textbox").fill(followup);
+        await button(newer, "질문 보내기").click();
+        await chat(newer).getByText(followup, { exact: true }).waitFor();
+        await newer.evaluate(() => {
+          const get = IDBObjectStore.prototype.get;
+          IDBObjectStore.prototype.get = function(key) {
+            if (key === "operation-order" && this.transaction.mode === "readonly") {
+              IDBObjectStore.prototype.get = get;
+              window.answerReceiptReadFailed = true;
+              throw new DOMException("Injected receipt read failure", "UnknownError");
+            }
+            return get.call(this, key);
+          };
+        });
+        reply.resolve();
+        await chat(newer).getByText(followupAnswer, { exact: true }).waitFor();
+        assert.equal(await newer.evaluate(() => window.answerReceiptReadFailed), true);
+      }
+      // Reload directly from the live chat or from home after an explicit archive.
+      await newer.reload();
+      await waitForHome(newer);
+      await start(newer);
+      const archive = await list(newer);
+      await archive.getByRole("button").filter({ hasText: pendingQuestion }).click();
+      await archive.getByText(answer, { exact: true }).waitFor();
+      if (!saveFirst) await archive.getByText("내린 비의 양을 알 수 있단다.", { exact: true }).waitFor();
+      assert.equal(await archive.getByText(beforeClick, { exact: true }).count(), 0);
+      await button(archive, "목록으로").click();
+      assert.equal(await archive.getByRole("button").filter({ hasText: seed }).count(), 0);
+      assert.equal(await archive.getByRole("button").filter({ hasText: beforeClick }).count(), 0);
+    } finally {
+      deliver.resolve();
+      allowObservation.resolve();
+      await older.evaluate(() => window.releaseArchiveDelete?.());
+    }
+  })
+);
+
 async function lateCancelDuringDeletion(cancelFirst) {
   await withContext(async context => {
     const page = await context.newPage();
