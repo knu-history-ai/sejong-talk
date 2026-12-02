@@ -551,3 +551,30 @@ for (const marker of [null, "v2:unverified-legacy-clear"]) test(`a recovered leg
     assert.deepEqual(result.current.pendingDeletions, [result.cleared.deletion]);
   } finally { await page.close(); }
 });
+
+test("a recovered receipt can cross a clear of its predecessor but not a clear of itself", async () => {
+  const page = await openTab();
+  try {
+    const result = await page.evaluate(async () => {
+      const prepared = await archive.prepareArchiveForStart();
+      try {
+        await prepared.reserve("candidate");
+        const first = await prepared.finalize("candidate", "previous");
+        const clear = async (sessionId, id) => {
+          const { generation } = await prepared.read();
+          return archive.beginArchiveDeletion(generation, { sessionId, generation: id }, id, await archive.reserveArchiveOrder());
+        };
+        const oldClear = await clear("previous", "clear-old");
+        const recovered = await prepared.finalize("candidate", "previous");
+        const replay = await prepared.finalize("candidate", "previous");
+        await clear("candidate", "clear-new");
+        const deleted = await prepared.finalize("candidate", "previous");
+        return { first, oldClear, recovered, replay, deleted };
+      } finally { prepared.close(); }
+    });
+    assert.ok(result.oldClear.clearedThrough > result.first.position.order);
+    assert.ok(result.recovered.position.order > result.oldClear.clearedThrough);
+    assert.deepEqual(result.replay.position, result.recovered.position);
+    assert.equal(result.deleted, null);
+  } finally { await page.close(); }
+});

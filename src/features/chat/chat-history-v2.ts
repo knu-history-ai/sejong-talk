@@ -229,8 +229,8 @@ async function updateArchiveOrder(
           generation, instanceId: previous?.instanceId, clearedThrough: boundary?.position.order,
         }, existing.archiveGeneration, existing.position);
         const previousSessionWasCleared = !!finalize.previousSessionId && boundary?.targetSessionId === finalize.previousSessionId;
-        if (!accepted && (existing.confirmed || !previousSessionWasCleared)) return;
-        if (existing.confirmed) {
+        if (!accepted && !previousSessionWasCleared) return;
+        if (existing.confirmed && accepted) {
           next = existing;
           return;
         }

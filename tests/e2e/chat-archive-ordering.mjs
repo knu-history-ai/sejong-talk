@@ -984,6 +984,87 @@ async function clearReservedDuringCommitCannotEraseNewChat() {
   });
 }
 
+async function recoverWhilePreviousTabClears(duringFinalCheck) {
+  await withContext(async context => {
+    const older = await context.newPage(), newer = await context.newPage();
+    await open(older);
+    await start(older);
+    await ask(older);
+    await goHome(older);
+    await start(older);
+    const drawer = await list(older);
+    await drawer.getByRole("button", { name: /훈민정음은 왜 만들었나요/ }).waitFor();
+    await button(drawer, "모든 대화 기록 삭제").click();
+    await open(newer);
+
+    const reached = Promise.withResolvers(), release = Promise.withResolvers();
+    let sessionId, attemptId;
+    let loseLookup = false, holdStatus = false, commits = 0;
+    newer.on("request", request => {
+      if (request.method() === "POST" && request.url() === origin + prefix + "/api/sessions") commits++;
+    });
+    await newer.route("**/api/sessions", async route => {
+      const response = await route.fetch();
+      assert.equal(response.status(), 201);
+      sessionId = (await response.json()).sessionId;
+      attemptId = route.request().headers()["x-sejong-start-id"];
+      loseLookup = true;
+      await route.abort();
+    }, { times: 1 });
+    await newer.route("**/api/sessions/prepare", async route => {
+      if (loseLookup) {
+        loseLookup = false;
+        return route.abort();
+      }
+      const response = await route.fetch();
+      if ((await response.json()).status === "created") {
+        assert.equal(route.request().headers()["x-sejong-start-id"], attemptId);
+        if (duringFinalCheck) holdStatus = true;
+        else {
+          reached.resolve();
+          await release.promise;
+        }
+      }
+      await route.fulfill({ response });
+    });
+    await newer.route("**/api/sessions/browser", async route => {
+      if (!holdStatus) return route.continue();
+      holdStatus = false;
+      const response = await route.fetch();
+      assert.equal((await response.json()).session.sessionId, sessionId);
+      reached.resolve();
+      await release.promise;
+      await route.fulfill({ response });
+    });
+    try {
+      await button(newer, "세종대왕 만나기").click();
+      await newer.getByRole("main").getByRole("alert").waitFor();
+      await newer.reload();
+      await waitForHome(newer);
+      await button(newer, "세종대왕 만나기").click();
+      await reached.promise;
+      const deleted = older.waitForResponse(reply => reply.url().endsWith("/api/sessions/current"));
+      await button(drawer, "모두 삭제하기").click();
+      assert.equal((await deleted).status(), 409);
+      await older.getByText("모든 대화 기록을 삭제했어요.", { exact: true }).waitFor();
+      release.resolve();
+      await chat(newer).waitFor();
+      assert.equal(commits, 1);
+      assert.equal((await (await api(context, "/api/sessions/browser")).json()).session.sessionId, sessionId);
+      await ask(newer, "백성을 위해 어떤 일을 했나요?");
+      await goHome(newer);
+      await newer.reload();
+      await waitForHome(newer);
+      await start(newer);
+      const history = await list(newer);
+      await history.getByRole("button", { name: /백성을 위해 어떤 일을 했나요/ }).click();
+      await history.getByText(/백성의 삶을 더 편안하게/).waitFor();
+      await button(history, "목록으로").click();
+      assert.equal(await history.getByRole("button", { name: /훈민정음은 왜 만들었나요/ }).count(), 0);
+    } finally { release.resolve(); }
+  });
+}
+
 async function refreshOutdatedConversation() {
   await withContext(async context => {
     const page = await context.newPage();
@@ -1208,6 +1289,8 @@ test("a delayed status response cannot change the session observed at the click"
 test("a failed reset preparation leaves the current answer and archived turns alone", { timeout: 45_000 }, () => preserveAnswerDuringReset(true));
 test("an answer completed during reset preparation is included in the archived transcript", { timeout: 45_000 }, () => preserveAnswerDuringReset(false));
 test("a delayed clear reserved before finalizing the replacement cannot erase its active or archived turns", { timeout: 45_000 }, clearReservedDuringCommitCannotEraseNewChat);
+test("a previous-tab clear before returning the committed receipt preserves the recovered chat", { timeout: 45_000 }, () => recoverWhilePreviousTabClears(false));
+test("a previous-tab clear during the final status check preserves the recovered chat", { timeout: 45_000 }, () => recoverWhilePreviousTabClears(true));
 test("an outdated reset shows a reload action and retains the saved conversation", { timeout: 45_000 }, refreshOutdatedConversation);
 test("a missing cookie restores browser identity before retrying the same deletion target", { timeout: 45_000 }, () => restoreIdentityForDeletion(true));
 test("missing credentials keep the deletion pending instead of creating a replacement identity", { timeout: 45_000 }, () => restoreIdentityForDeletion(false));

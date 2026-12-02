@@ -807,12 +807,6 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       const next = attempt && planned
         ? planned.status === "created" ? planned : await activeStarter.commit(entry, attempt, planned.sessionId)
         : null;
-      if (next && attempt) {
-        const confirmed = await checkedArchive.finalize(next.sessionId, attempt.previousSessionId).catch(() => { throw archiveFailure(); });
-        activeStarter.assertEntry(entry);
-        if (!confirmed?.archiveGeneration) throw cleared();
-        start = confirmed;
-      }
       if (destination === "reset" && previous && previewTranscript.current === previous) {
         previewVoiceFrozen.current = true;
         stopFixedAnswerSpeech();
@@ -827,11 +821,18 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
         let ready = false;
         for (let check = 0; check < 3; check += 1) {
           const changes = previewChanges.current;
-          const latest = await checkedArchive.read().catch(() => { throw archiveFailure(); });
           await activeStarter.confirm(entry, attempt, next);
           if (previewChanges.current !== changes) continue;
+          const latest = await checkedArchive.read().catch(() => { throw archiveFailure(); });
+          // Allocate the publishable position after the server check. A clear reserved
+          // while the response was delayed must precede the new transcript.
+          const confirmed = await checkedArchive.finalize(next.sessionId, attempt.previousSessionId).catch(() => { throw archiveFailure(); });
+          activeStarter.assertEntry(entry);
+          if (!confirmed?.archiveGeneration) throw cleared();
+          if (previewChanges.current !== changes) continue;
           currentArchive = applyArchiveSnapshot(latest);
-          if (!start.archiveGeneration || !archiveAccepts(currentArchive, start.archiveGeneration, start.position)) throw cleared();
+          if (!archiveAccepts(currentArchive, confirmed.archiveGeneration, confirmed.position)) continue;
+          start = confirmed;
           ready = true;
           break;
         }
