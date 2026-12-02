@@ -39,14 +39,16 @@ type ArchiveMeta = Pick<ArchiveSnapshot, "generation" | "revision" | "pendingDel
   legacyMarker?: string | null;
 };
 export type ArchivePosition = { readonly instanceId: string; readonly order: number };
-type StartPosition = { sessionId: string; position: ArchivePosition };
+type StartPosition = { sessionId: string; position: ArchivePosition; archiveGeneration?: string; confirmed?: boolean };
+type ArchiveReservation = Omit<StartPosition, "sessionId">;
 type ArchiveWrite =
   | { kind: "save"; chat: SavedChat; generation: string; start?: ArchivePosition }
   | { kind: "begin-deletion"; expectedGeneration: string; target: ArchiveDeletion["target"]; id?: string; confirmation?: ArchivePosition }
   | { kind: "compat-clear" };
 type ArchivedChat = SavedChat & { archiveStart?: ArchivePosition };
 type ArchiveRecord = { chat: ArchivedChat; content: string };
-type ClearCutoff = { generation: string; position: ArchivePosition };
+type ClearCutoff = { generation: string; position: ArchivePosition; targetSessionId?: string };
+type FinalizeStart = { previousSessionId?: string };
 type ArchiveResult = ArchiveSnapshot & { deletion: ArchiveDeletion | null };
 type ArchiveTransactionResult = { snapshot: ArchiveSnapshot; deletion: ArchiveDeletion | null };
 type RequestHandler = <T>(request: IDBRequest<T>, handle: (value: T) => void) => void;
@@ -188,13 +190,26 @@ function openOrderDatabase(): Promise<IDBDatabase> {
 
 /** Reserve an operation before opening the potentially delayed records transaction. */
 export async function reserveArchiveOrder(database?: IDBDatabase, sessionId?: string): Promise<ArchivePosition> {
+  const reservation = await updateArchiveOrder(database, sessionId, "reserve");
+  if (!reservation) throw new Error("Could not reserve browser archive operation");
+  return reservation.position;
+}
+
+async function updateArchiveOrder(
+  database: IDBDatabase | undefined,
+  sessionId: string | undefined,
+  mode: "reserve" | "existing" | FinalizeStart,
+): Promise<ArchiveReservation | null> {
   const db = database ?? await openOrderDatabase();
   return new Promise((resolve, reject) => {
     const transaction = db.transaction(META, "readwrite");
     const counters = transaction.objectStore(META);
     const starts = sessionId ? counters.get(START_POSITIONS) : null;
+    const finalize = typeof mode === "object" ? mode : undefined;
+    const cutoff = finalize ? counters.get(CLEAR_CUTOFF) : null;
+    const archiveMeta = counters.get(ARCHIVE);
     const request = counters.get(ARCHIVE_ORDER);
-    let next: ArchivePosition;
+    let next: ArchiveReservation | null = null;
     request.onsuccess = () => {
       const previous = request.result as ArchivePosition | undefined;
       if (previous && (typeof previous.instanceId !== "string" || !Number.isSafeInteger(previous.order) ||
@@ -203,20 +218,36 @@ export async function reserveArchiveOrder(database?: IDBDatabase, sessionId?: st
         return;
       }
       const positions = Array.isArray(starts?.result) ? starts.result as StartPosition[] : [];
-      for (const entry of positions) {
-        if (entry?.sessionId === sessionId && previous && entry.position?.instanceId === previous.instanceId &&
-            Number.isSafeInteger(entry.position.order) && entry.position.order > 0 && entry.position.order <= previous.order) {
-          next = entry.position;
+      const existing = positions.find(entry => entry?.sessionId === sessionId && previous &&
+        entry.position?.instanceId === previous.instanceId && Number.isSafeInteger(entry.position.order) &&
+        entry.position.order <= previous.order);
+      const generation = readMeta(archiveMeta.result)?.generation;
+      if (finalize) {
+        if (!existing?.archiveGeneration || !generation) return;
+        const boundary = matchingClearCutoff(cutoff?.result, generation, previous?.instanceId);
+        const accepted = archiveAccepts({
+          generation, instanceId: previous?.instanceId, clearedThrough: boundary?.position.order,
+        }, existing.archiveGeneration, existing.position);
+        const previousSessionWasCleared = !!finalize.previousSessionId && boundary?.targetSessionId === finalize.previousSessionId;
+        if (!accepted && (existing.confirmed || !previousSessionWasCleared)) return;
+        if (existing.confirmed) {
+          next = existing;
           return;
         }
+        // A browser clear can reserve an order before writing its cutoff. Confirm
+        // the new session's order after commitment so that delayed clear leaves it intact.
+      } else if (existing || mode === "existing") {
+        next = existing ?? null;
+        return;
       }
-      next = { instanceId: previous?.instanceId ?? browserUuid(), order: (previous?.order ?? 0) + 1 };
-      counters.put(next, ARCHIVE_ORDER);
+      const position = { instanceId: previous?.instanceId ?? browserUuid(), order: (previous?.order ?? 0) + 1 };
+      next = { position, archiveGeneration: generation, ...(finalize ? { confirmed: true } : {}) };
+      counters.put(position, ARCHIVE_ORDER);
       if (sessionId) {
         // A retry of a confirmed server session must keep its position across a reload and any later clear.
         counters.put([
           ...positions.filter(entry => entry?.sessionId !== sessionId).slice(1 - MAX_START_POSITIONS),
-          { sessionId, position: next },
+          { sessionId, ...next },
         ], START_POSITIONS);
       }
     };
@@ -269,10 +300,10 @@ function readMeta(value: unknown): ArchiveMeta | undefined {
   return { generation: raw.generation, migrationSkipped: raw.migrationSkipped, revision, pendingDeletions, legacyMarker: raw.legacyMarker };
 }
 
-function snapshot(meta: ArchiveMeta, chats: SavedChat[], skipped = meta.migrationSkipped, cutoff?: ArchivePosition, instanceId?: string): ArchiveSnapshot {
+function snapshot(meta: ArchiveMeta, chats: SavedChat[], skipped = meta.migrationSkipped, cutoff?: ClearCutoff, instanceId?: string): ArchiveSnapshot {
   return {
     chats, generation: meta.generation, revision: meta.revision, skipped, pendingDeletions: meta.pendingDeletions,
-    ...(cutoff ? { clearedThrough: cutoff.order } : {}),
+    ...(cutoff ? { clearedThrough: cutoff.position.order } : {}),
     ...(instanceId ? { instanceId } : {}),
   };
 }
@@ -293,6 +324,12 @@ function beginDeletion(meta: ArchiveMeta | undefined, target: ArchiveDeletion["t
   };
 }
 
+function matchingClearCutoff(value: unknown, generation?: string, instanceId?: string): ClearCutoff | undefined {
+  const boundary = value as ClearCutoff | undefined;
+  return boundary && boundary.generation === generation && boundary.position?.instanceId === instanceId &&
+    Number.isSafeInteger(boundary.position?.order) ? boundary : undefined;
+}
+
 function archiveSnapshot(operation?: ArchiveWrite, database?: IDBDatabase): Promise<ArchiveTransactionResult> {
   return runArchive(({ metaStore, chatStore }, read, done) => {
     const metaRequest = metaStore.get(ARCHIVE);
@@ -301,10 +338,8 @@ function archiveSnapshot(operation?: ArchiveWrite, database?: IDBDatabase): Prom
     read(chatStore.getAll(), (storedRows: unknown[]) => {
       let meta = readMeta(metaRequest.result);
       const instanceId = (orderRequest.result as ArchivePosition | undefined)?.instanceId;
-      const boundary = cutoffRequest.result as ClearCutoff | undefined;
-      const cutoff = boundary && boundary.generation === meta?.generation &&
-        boundary.position?.instanceId === instanceId && Number.isSafeInteger(boundary.position?.order)
-        ? boundary.position : undefined;
+      const currentCutoff = matchingClearCutoff(cutoffRequest.result, meta?.generation, instanceId);
+      const cutoff = currentCutoff?.position;
       const intent = operation?.kind === "begin-deletion" ? operation : undefined;
       const existingDeletion = intent?.id === undefined
         ? undefined : meta?.pendingDeletions.find((pending) => pending.id === intent.id);
@@ -313,7 +348,13 @@ function archiveSnapshot(operation?: ArchiveWrite, database?: IDBDatabase): Prom
       if (operation?.kind === "compat-clear" || (matches && !existingDeletion)) {
         const cleared = beginDeletion(meta, intent?.target ?? null, intent?.id ?? browserUuid());
         const confirmation = intent?.confirmation;
-        const through = isNewerThanClear(cutoff, confirmation) ? cutoff : confirmation;
+        const keepCutoff = isNewerThanClear(cutoff, confirmation);
+        const through = keepCutoff ? cutoff : confirmation;
+        const newCutoff: ClearCutoff | undefined = through && {
+          generation: cleared.meta.generation,
+          position: through,
+          targetSessionId: keepCutoff ? currentCutoff?.targetSessionId : intent?.target?.sessionId,
+        };
         const retained = storedRows.map(archiveRecord).flatMap(record =>
           record && isNewerThanClear(record.chat.archiveStart, through) ? [record.chat] : []
         ).sort((a, b) => newestFirst(a, b) || a.id.localeCompare(b.id));
@@ -323,10 +364,10 @@ function archiveSnapshot(operation?: ArchiveWrite, database?: IDBDatabase): Prom
             for (const key of keys) if (!kept.has(key)) chatStore.delete(key);
           });
         } else chatStore.clear();
-        if (through === undefined) metaStore.delete(CLEAR_CUTOFF);
-        else metaStore.put({ generation: cleared.meta.generation, position: through }, CLEAR_CUTOFF);
+        if (newCutoff) metaStore.put(newCutoff, CLEAR_CUTOFF);
+        else metaStore.delete(CLEAR_CUTOFF);
         metaStore.put(cleared.meta, ARCHIVE);
-        done({ snapshot: snapshot(cleared.meta, retained, 0, through, instanceId), deletion: cleared.deletion });
+        done({ snapshot: snapshot(cleared.meta, retained, 0, newCutoff, instanceId), deletion: cleared.deletion });
         return;
       }
 
@@ -373,7 +414,7 @@ function archiveSnapshot(operation?: ArchiveWrite, database?: IDBDatabase): Prom
       for (const chat of evicted) chatStore.delete(chat.id);
       if (put || evicted.length) meta.revision += 1;
       if (initialize || put || evicted.length) metaStore.put(meta, ARCHIVE);
-      done({ snapshot: snapshot(meta, retained, skipped, cutoff, instanceId), deletion: existingDeletion ?? null });
+      done({ snapshot: snapshot(meta, retained, skipped, currentCutoff, instanceId), deletion: existingDeletion ?? null });
     });
   }, database);
 }
@@ -385,7 +426,14 @@ export async function prepareArchiveForStart() {
   try {
     await reserveArchiveOrder(database);
     await read();
-    return { read, reserve: (sessionId?: string) => reserveArchiveOrder(database, sessionId), close: () => database.close() };
+    return {
+      read,
+      reserve: (sessionId?: string) => updateArchiveOrder(database, sessionId, "reserve"),
+      existing: (sessionId: string) => updateArchiveOrder(database, sessionId, "existing"),
+      finalize: (sessionId: string, previousSessionId?: string) =>
+        updateArchiveOrder(database, sessionId, { previousSessionId }),
+      close: () => database.close(),
+    };
   } catch (error) {
     database.close();
     throw error;

@@ -13,6 +13,7 @@ type Props = {
   /** "자동 듣기": start once when this answer first appears. */
   autoPlay?: boolean;
   disabled?: boolean;
+  startBlocked?: boolean;
   /** Cancel downloads and release audio before a session change or microphone opens. */
   cancelRef?: Ref<() => void>;
   onSessionExpired?: () => void;
@@ -21,7 +22,7 @@ type Props = {
 };
 
 /** Chat-styled wrapper around the W03-05 approved-answer playback. Mount with key={answerId}. */
-export function ChatAnswerAudio({ answerId, speed, autoPlay = false, disabled = false, cancelRef, onSessionExpired, binding, icon }: Props) {
+export function ChatAnswerAudio({ answerId, speed, autoPlay = false, disabled = false, startBlocked = false, cancelRef, onSessionExpired, binding, icon }: Props) {
   const { status, play, stop: stopPlayback, replay, setSpeed, reset } = useVoicePlayback();
   const pending = useRef<AbortController | null>(null);
   const [loading, setLoading] = useState(false);
@@ -40,7 +41,7 @@ export function ChatAnswerAudio({ answerId, speed, autoPlay = false, disabled = 
   }, []);
 
   const listen = useCallback(async () => {
-    if (disabled || pending.current) return;
+    if (disabled || startBlocked || pending.current) return;
     const controller = new AbortController();
     pending.current = controller;
     reset();
@@ -61,7 +62,7 @@ export function ChatAnswerAudio({ answerId, speed, autoPlay = false, disabled = 
     } finally {
       if (pending.current === controller) { pending.current = null; setLoading(false); }
     }
-  }, [answerId, binding, disabled, play, reset]);
+  }, [answerId, binding, disabled, play, reset, startBlocked]);
 
   const stop = useCallback((release = false) => {
     pending.current?.abort();
@@ -75,18 +76,18 @@ export function ChatAnswerAudio({ answerId, speed, autoPlay = false, disabled = 
   useEffect(() => { if (disabled) stop(true); }, [disabled, stop]);
 
   useEffect(() => {
-    if (!autoPlay || disabled || autoStarted.current) return;
+    if (!autoPlay || disabled || startBlocked || autoStarted.current) return;
     autoStarted.current = true;
     void listen();
-  }, [autoPlay, disabled, listen]);
+  }, [autoPlay, disabled, listen, startBlocked]);
 
   const preparing = loading || status === "loading";
   const busy = preparing || status === "playing";
   const label = preparing ? "음성 준비 중" : status === "playing" ? "듣기 멈추기" : status === "paused" ? "다시 듣기" : "답변 듣기";
   const message = error ?? (status === "error" ? "음성을 재생하지 못했어요. 답변 듣기를 다시 눌러 주세요." : null);
   return <>
-    <button type="button" className="primary-button listen-button" disabled={disabled} aria-pressed={status === "playing"}
-      onClick={() => { if (disabled) return; if (busy) stop(); else if (status === "paused") void replay(); else void listen(); }}>
+    <button type="button" className="primary-button listen-button" disabled={disabled || (startBlocked && !busy)} aria-pressed={status === "playing"}
+      onClick={() => { if (disabled || (startBlocked && !busy)) return; if (busy) stop(); else if (status === "paused") void replay(); else void listen(); }}>
       {icon}{label}
     </button>
     {message && <p className="voice-status" role="alert">{message}</p>}

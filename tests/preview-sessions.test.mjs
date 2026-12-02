@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { NextRequest } from "next/server.js";
 import {
-  browserSessionResponse, createSessionResponse, deleteSessionResponse, requireSession,
+  browserSessionResponse, createSessionResponse, deleteSessionResponse, prepareSessionResponse, requireSession,
 } from "../src/server/sessions/http.ts";
-import { IDLE_TIMEOUT_MS, SessionStore } from "../src/server/sessions/store.ts";
+import { ABSOLUTE_TIMEOUT_MS, IDLE_TIMEOUT_MS, SessionStore } from "../src/server/sessions/store.ts";
 import { PREVIEW_START_VERSION, PREVIEW_START_VERSION_HEADER } from "../src/lib/app-scope.ts";
 
 const config = {
@@ -24,6 +24,17 @@ function request(path, { method = "GET", origin = config.origin, cookie, headers
 function harness() {
   let now = 1_800_000_000_000;
   let store = new SessionStore({ now: () => now, maxSessions: 1 });
+  function startRequest(path, cookie, generation, id, headers = {}, version = PREVIEW_START_VERSION) {
+    return request(path, {
+      method: "POST", cookie, body: { characterId: "sejong" },
+      headers: {
+        ...(generation ? { "x-sejong-generation": generation } : {}),
+        "x-sejong-start-id": id,
+        ...(version === null ? {} : { [PREVIEW_START_VERSION_HEADER]: version }),
+        ...headers,
+      },
+    });
+  }
   return {
     advance(ms) { now += ms; },
     restart() { store = new SessionStore({ now: () => now, maxSessions: 1 }); },
@@ -31,16 +42,19 @@ function harness() {
       return browserSessionResponse(request(endPoint, { method: "POST", cookie, origin, body: { bootstrapId: id } }), store, config);
     },
     current(cookie) { return browserSessionResponse(request(endPoint, { cookie }), store, config); },
-    start(cookie, generation, id = randomUUID(), headers, version = PREVIEW_START_VERSION) {
-      return createSessionResponse(request("/api/sessions", {
-        method: "POST", cookie, body: { characterId: "sejong" },
-        headers: {
-          ...(generation ? { "x-sejong-generation": generation } : {}),
-          "x-sejong-start-id": id,
-          ...(version === null ? {} : { [PREVIEW_START_VERSION_HEADER]: version }),
-          ...headers,
-        },
-      }), store, config);
+    prepare(cookie, generation, id = randomUUID(), headers, version = PREVIEW_START_VERSION) {
+      return prepareSessionResponse(startRequest("/api/sessions/prepare", cookie, generation, id, headers, version), store, config);
+    },
+    commit(cookie, generation, id, sessionId, headers, version = PREVIEW_START_VERSION) {
+      return createSessionResponse(startRequest("/api/sessions", cookie, generation, id, {
+        ...(sessionId ? { "x-sejong-session-id": sessionId } : {}), ...headers,
+      }, version), store, config);
+    },
+    async start(cookie, generation, id = randomUUID(), headers, version = PREVIEW_START_VERSION) {
+      const prepared = await this.prepare(cookie, generation, id, headers, version);
+      if (prepared.status !== 200) return prepared;
+      const result = await prepared.json();
+      return this.commit(cookie, generation, id, result.sessionId, headers, version);
     },
     streamed(request) { return createSessionResponse(request, store, config); },
     remove(cookie, generation, sessionId) {
@@ -109,6 +123,17 @@ test("missing and legacy preview identities fail closed, and bootstrap has a har
   const rootResponse = await browserSessionResponse(request(endPoint), new SessionStore(), root);
   assert.equal(rootResponse.status, 404);
   assert.equal(rootResponse.headers.get("set-cookie"), null);
+  const rootPrepare = await prepareSessionResponse(request("/api/sessions/prepare", {
+    method: "POST", body: { characterId: "sejong" },
+  }), new SessionStore(), root);
+  assert.equal(rootPrepare.status, 404);
+  assert.equal(rootPrepare.headers.get("set-cookie"), null);
+  const rootCreate = await createSessionResponse(request("/api/sessions", {
+    method: "POST", body: { characterId: "sejong" },
+  }), new SessionStore(), root);
+  assert.equal(rootCreate.status, 201);
+  assert.equal((await rootCreate.json()).status, "created");
+  assert.match(rootCreate.headers.get("set-cookie"), /Path=\//);
 
   for (let n = 0; n < 1000; n++) {
     const id = n.toString(16).padStart(64, "0");
@@ -123,11 +148,14 @@ test("missing and legacy preview identities fail closed, and bootstrap has a har
 test("preview CAS accepts no start proof, rejects a delayed start and replays only the current result", async () => {
   const h = harness();
   const { cookie, generation } = await bootstrap(h);
+  const delayedId = randomUUID();
+  const delayed = await (await h.prepare(cookie, generation, delayedId)).json();
   let stream;
   const pending = h.streamed(new NextRequest(config.origin + config.cookiePath + "/api/sessions", {
     method: "POST", duplex: "half",
     headers: { origin: config.origin, cookie, "content-type": "application/json",
-      "x-sejong-generation": generation, "x-sejong-start-id": randomUUID(),
+      "x-sejong-generation": generation, "x-sejong-start-id": delayedId,
+      "x-sejong-session-id": delayed.sessionId,
       [PREVIEW_START_VERSION_HEADER]: PREVIEW_START_VERSION },
     body: new ReadableStream({ start(controller) { stream = controller; } }),
   }));
@@ -153,18 +181,137 @@ test("preview CAS accepts no start proof, rejects a delayed start and replays on
   await error(await h.start(cookie, generation, id), 409, "REQUEST_CONFLICT");
 });
 
+test("prepare keeps the old session alive and commit requires its browser-bound proposal", async () => {
+  const h = harness();
+  const { cookie, generation } = await bootstrap(h);
+  const initial = await (await h.start(cookie, generation)).json();
+  const old = h.auth(cookie, initial.generation, initial.sessionId, { touch: false });
+  const attempt = randomUUID();
+  const preparedResponse = await h.prepare(cookie, initial.generation, attempt);
+  assert.equal(preparedResponse.status, 200);
+  assert.equal(preparedResponse.headers.get("cache-control"), "no-store");
+  assert.equal(preparedResponse.headers.get("set-cookie"), null);
+  const proposal = await preparedResponse.json();
+  assert.deepEqual(Object.keys(proposal).sort(), ["sessionId", "status"]);
+  assert.equal(proposal.status, "prepared");
+  assert.match(proposal.sessionId, /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/);
+  assert.deepEqual(await (await h.prepare(cookie, initial.generation, attempt)).json(), proposal);
+  assert.equal(old.signal.aborted, false);
+  assert.equal(old.assertActive().sessionId, initial.sessionId);
+  assert.equal((await (await h.current(cookie)).json()).session.sessionId, initial.sessionId);
+
+  await error(await h.commit(cookie, initial.generation, attempt), 409, "REQUEST_CONFLICT");
+  await error(await h.commit(cookie, initial.generation, attempt, randomUUID()), 409, "REQUEST_CONFLICT");
+  await error(await h.commit(cookie, "wrong-generation", attempt, proposal.sessionId), 409, "REQUEST_CONFLICT");
+  await error(await h.commit(cookie, initial.generation, randomUUID(), proposal.sessionId), 409, "REQUEST_CONFLICT");
+  const otherResponse = await h.bootstrap("b".repeat(64));
+  const otherCookie = otherResponse.headers.get("set-cookie").split(";")[0];
+  const otherGeneration = (await otherResponse.json()).generation;
+  await error(await h.commit(otherCookie, initial.generation, attempt, proposal.sessionId), 409, "REQUEST_CONFLICT");
+  const otherProposal = await (await h.prepare(otherCookie, otherGeneration, attempt)).json();
+  assert.notEqual(otherProposal.sessionId, proposal.sessionId);
+  await error(await h.commit(otherCookie, otherGeneration, attempt, proposal.sessionId), 409, "REQUEST_CONFLICT");
+  await error(await h.commit(otherCookie, otherGeneration, attempt, otherProposal.sessionId), 503, "UNAVAILABLE");
+  assert.deepEqual(await (await h.prepare(otherCookie, otherGeneration, attempt)).json(), otherProposal);
+  assert.equal(old.signal.aborted, false);
+  assert.equal(old.assertActive().sessionId, initial.sessionId);
+
+  const committedResponse = await h.commit(cookie, initial.generation, attempt, proposal.sessionId);
+  assert.equal(committedResponse.status, 201);
+  const committed = await committedResponse.json();
+  assert.equal(committed.status, "created");
+  assert.equal(committed.sessionId, proposal.sessionId);
+  assert.notEqual(committed.generation, initial.generation);
+  assert.equal(old.signal.aborted, true);
+  h.advance(5_000);
+  h.auth(cookie, committed.generation, committed.sessionId); // Touch must not change the receipt.
+  const preparedReplay = await h.prepare(cookie, initial.generation, attempt);
+  assert.equal(preparedReplay.status, 200);
+  assert.deepEqual(await preparedReplay.json(), committed);
+  const committedReplay = await h.commit(cookie, initial.generation, attempt, proposal.sessionId);
+  assert.equal(committedReplay.status, 201);
+  assert.deepEqual(await committedReplay.json(), committed);
+  await error(await h.prepare(cookie, committed.generation, attempt), 409, "REQUEST_CONFLICT");
+  await error(await h.commit(cookie, initial.generation, attempt, randomUUID()), 409, "REQUEST_CONFLICT");
+});
+
+test("competing proposals recheck generation and cannot replay after replacement or deletion", async () => {
+  const h = harness();
+  const { cookie, generation } = await bootstrap(h);
+  const firstId = randomUUID(), secondId = randomUUID();
+  const first = await (await h.prepare(cookie, generation, firstId)).json();
+  const second = await (await h.prepare(cookie, generation, secondId)).json();
+  assert.notEqual(first.sessionId, second.sessionId);
+  const winner = await (await h.commit(cookie, generation, secondId, second.sessionId)).json();
+  const active = h.auth(cookie, winner.generation, winner.sessionId);
+  await error(await h.commit(cookie, generation, firstId, first.sessionId), 409, "REQUEST_CONFLICT");
+  await error(await h.prepare(cookie, generation, firstId), 409, "REQUEST_CONFLICT");
+  await error(await h.prepare(cookie, winner.generation, firstId), 409, "REQUEST_CONFLICT");
+  assert.equal(active.signal.aborted, false);
+  const replacement = await (await h.start(cookie, winner.generation)).json();
+  await error(await h.prepare(cookie, generation, secondId), 409, "REQUEST_CONFLICT");
+  await error(await h.commit(cookie, generation, secondId, second.sessionId), 409, "REQUEST_CONFLICT");
+  assert.equal((await h.remove(cookie, replacement.generation, replacement.sessionId)).status, 200);
+  await error(await h.prepare(cookie, generation, secondId), 409, "REQUEST_CONFLICT");
+});
+
+test("bounded proposals allow existing commits at capacity and expire without invalidating sessions", async () => {
+  const h = harness();
+  const { cookie, generation } = await bootstrap(h);
+  const initial = await (await h.start(cookie, generation)).json();
+  const active = h.auth(cookie, initial.generation, initial.sessionId, { touch: false });
+  const firstId = randomUUID();
+  const first = await (await h.prepare(cookie, initial.generation, firstId)).json();
+  // The initial committed start and first proposal consume two of 1000 rows.
+  for (let n = 0; n < 998; n++) {
+    assert.equal((await h.prepare(cookie, initial.generation)).status, 200);
+  }
+  await error(await h.prepare(cookie, initial.generation), 503, "UNAVAILABLE");
+  assert.deepEqual(await (await h.prepare(cookie, initial.generation, firstId)).json(), first);
+  assert.equal(active.signal.aborted, false);
+  const committed = await h.commit(cookie, initial.generation, firstId, first.sessionId);
+  assert.equal(committed.status, 201);
+  assert.equal(active.signal.aborted, true);
+  const receipt = await committed.json();
+  await error(await h.prepare(cookie, receipt.generation), 503, "UNAVAILABLE");
+  h.advance(ABSOLUTE_TIMEOUT_MS);
+  const current = await (await h.current(cookie)).json();
+  assert.equal(current.session, null);
+  assert.equal((await h.prepare(cookie, current.generation)).status, 200);
+  await error(await h.commit(cookie, initial.generation, firstId, first.sessionId), 409, "REQUEST_CONFLICT");
+});
+
+test("a late commit remains replayable for the active session's lifetime", async () => {
+  const h = harness();
+  const { cookie, generation } = await bootstrap(h);
+  const id = randomUUID();
+  const proposal = await (await h.prepare(cookie, generation, id)).json();
+  h.advance(ABSOLUTE_TIMEOUT_MS - 1);
+  const committed = await (await h.commit(cookie, generation, id, proposal.sessionId)).json();
+  h.advance(1);
+  assert.deepEqual(await (await h.prepare(cookie, generation, id)).json(), committed);
+  assert.deepEqual(await (await h.commit(cookie, generation, id, proposal.sessionId)).json(), committed);
+  assert.equal(h.auth(cookie, committed.generation, committed.sessionId).assertActive().sessionId, committed.sessionId);
+});
+
 test("outdated start requests cannot replace an active preview session with the current generation", async () => {
   const h = harness();
   const { cookie, generation } = await bootstrap(h);
   const active = await (await h.start(cookie, generation)).json();
   const handle = h.auth(cookie, active.generation, active.sessionId);
-  for (const version of [null, "1"]) {
-    const response = await h.start(cookie, active.generation, randomUUID(), {}, version);
-    assert.equal(response.status, 409);
-    assert.equal(response.headers.get("set-cookie"), null);
-    const body = await response.json();
-    assert.equal(body.code, "CLIENT_UPDATE_REQUIRED");
-    assert.match(body.message, /새로고침/);
+  for (const version of [null, "1", "2"].filter(value => value !== PREVIEW_START_VERSION)) {
+    const attempt = randomUUID();
+    const responses = [
+      await h.prepare(cookie, active.generation, attempt, {}, version),
+      await h.commit(cookie, active.generation, attempt, randomUUID(), {}, version),
+    ];
+    for (const response of responses) {
+      assert.equal(response.status, 409);
+      assert.equal(response.headers.get("set-cookie"), null);
+      const body = await response.json();
+      assert.equal(body.code, "CLIENT_UPDATE_REQUIRED");
+      assert.match(body.message, /새로고침/);
+    }
     assert.equal(handle.signal.aborted, false);
     const current = await (await h.current(cookie)).json();
     assert.equal(current.generation, active.generation);

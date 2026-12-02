@@ -69,7 +69,12 @@ interface BrowserEntry {
   generation: string;
   expiresAt: number;
   sessionKey?: string;
-  lastStart?: { id: string; expected: string };
+}
+interface BrowserStart {
+  expected: string;
+  sessionId: string;
+  expiresAt: number;
+  committed?: { generation: string; session: SessionSnapshot };
 }
 interface Options {
   now?: () => number;
@@ -87,7 +92,7 @@ export class SessionStore {
   private readonly browserEpoch = randomUUID();
   private browserSequence = BigInt(0);
   private readonly browsers = new Map<string, BrowserEntry>();
-  private readonly browserStarts = new Map<string, number>();
+  private readonly browserStarts = new Map<string, BrowserStart>();
   private readonly starts = new Map<string, {
     originalKey: string | undefined; issuedKey: string; proofHash: string; expiresAt: number;
   }>();
@@ -230,7 +235,6 @@ export class SessionStore {
     const current = this.live(browser.sessionKey);
     if (!current) {
       browser.sessionKey = undefined;
-      browser.lastStart = undefined;
       browser.generation = this.nextGeneration();
     }
     return current;
@@ -260,30 +264,64 @@ export class SessionStore {
     return { generation: browser.generation, session: active ? this.snapshot(active) : null };
   }
 
-  startBrowserSession(token: string | undefined, expected: string | null, id: string) {
+  private pruneBrowserStarts(): void {
+    const now = this.now();
+    for (const [attempt, record] of this.browserStarts) {
+      if (now >= record.expiresAt) this.browserStarts.delete(attempt);
+    }
+  }
+
+  private browserStartKey(token: string | undefined, id: string): string {
+    return `${this.browserKey(token)}:${id}`;
+  }
+
+  private committedBrowserStart(browser: BrowserEntry, active: Entry | undefined, start: BrowserStart) {
+    const committed = start.committed;
+    if (!committed || !active || browser.generation !== committed.generation ||
+        active.sessionId !== committed.session.sessionId) throw this.conflict();
+    return committed;
+  }
+
+  prepareBrowserSession(token: string | undefined, expected: string, id: string) {
     const browser = this.requireBrowser(token);
     const active = this.currentBrowserSession(browser);
-    const previous = browser.lastStart;
-    if (active && previous?.id === id && previous.expected === expected) {
-      return { generation: browser.generation, session: this.snapshot(active) };
+    this.pruneBrowserStarts();
+    const key = this.browserStartKey(token, id);
+    const previous = this.browserStarts.get(key);
+    if (previous) {
+      if (previous.expected !== expected) throw this.conflict();
+      if (previous.committed) return { status: "committed" as const, ...this.committedBrowserStart(browser, active, previous) };
+      if (browser.generation !== expected) throw this.conflict();
+      return { status: "prepared" as const, sessionId: previous.sessionId };
     }
     if (browser.generation !== expected) throw this.conflict();
-    // Keep a bounded tombstone for changed/expired attempts even when the
-    // caller has since learned a newer generation.
-    const now = this.now();
-    for (const [attempt, expiresAt] of this.browserStarts) {
-      if (now >= expiresAt) this.browserStarts.delete(attempt);
-    }
-    const attempt = `${this.browserKey(token)}:${id}`;
-    if (this.browserStarts.has(attempt)) throw this.conflict();
     if (this.browserStarts.size >= MAX_START_ATTEMPTS) throw this.unavailable();
-    const created = this.activateSession(browser.sessionKey);
-    this.browserStarts.set(attempt, now + this.absoluteTimeoutMs);
+    const sessionId = randomUUID();
+    this.browserStarts.set(key, { expected, sessionId, expiresAt: this.now() + this.absoluteTimeoutMs });
+    return { status: "prepared" as const, sessionId };
+  }
+
+  commitBrowserSession(token: string | undefined, expected: string, id: string, sessionId: string) {
+    const browser = this.requireBrowser(token);
+    const active = this.currentBrowserSession(browser);
+    this.pruneBrowserStarts();
+    const start = this.browserStarts.get(this.browserStartKey(token, id));
+    if (!start || start.expected !== expected || start.sessionId !== sessionId) throw this.conflict();
+    if (start.committed) return this.committedBrowserStart(browser, active, start);
+    if (browser.generation !== expected) throw this.conflict();
+    // Validation and replacement are synchronous: no competing request can
+    // change the browser generation between this check and activation.
+    const created = this.activateSession(browser.sessionKey, {
+      token: randomBytes(32).toString("base64url"), sessionId,
+    });
     browser.sessionKey = this.key(created.token)!;
     browser.generation = this.nextGeneration();
-    browser.lastStart = { id, expected };
     this.renewBrowser(browser);
-    return { generation: browser.generation, session: created.session };
+    // A late commit must remain replayable for the entire lifetime of the
+    // session, even when its preparation was close to expiring.
+    start.expiresAt = created.session.createdAt + this.absoluteTimeoutMs;
+    start.committed = { generation: browser.generation, session: created.session };
+    return start.committed;
   }
 
   authenticateBrowserSession(token: string | undefined, generation: string | null, sessionId: string | null, touch: boolean) {
@@ -299,7 +337,6 @@ export class SessionStore {
     if (!active || generation !== browser.generation || sessionId !== active.sessionId) throw this.conflict();
     const key = browser.sessionKey!;
     browser.sessionKey = undefined;
-    browser.lastStart = undefined;
     browser.generation = this.nextGeneration();
     this.renewBrowser(browser);
     this.remove(key, active);
