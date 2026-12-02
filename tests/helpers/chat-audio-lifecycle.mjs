@@ -171,6 +171,7 @@ export function createChatAudioHarness({ playGate, rejectPlay = false } = {}) {
   const storage = new Map(), listeners = new Map();
   const window = {
     location: { search: "" },
+    history: { state: null, replaceState(state) { this.state = state; } },
     localStorage: { getItem: (key) => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, String(value)), removeItem: (key) => storage.delete(key) },
     addEventListener(type, listener) { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type).add(listener); },
     removeEventListener(type, listener) { listeners.get(type)?.delete(listener); },
