@@ -417,6 +417,106 @@ async function restoreIdentityForDeletion(keepIdentity) {
   });
 }
 
+test("confirming deletion stops voice before a stalled archive transaction fails", { timeout: 45_000 }, async () => {
+  await withContext(async context => {
+    const page = await context.newPage();
+    await page.goto(address + "&sample=1");
+    await waitForHome(page);
+    await start(page);
+    await ask(page);
+    await button(page, "말로 질문").click();
+    await button(page, "대화 시작").click();
+    const voice = page.locator(".voice-mode-panel [role=status]");
+    await voice.getByText("듣는 중", { exact: true }).waitFor();
+    const records = await list(page);
+    await button(records, "모든 대화 기록 삭제").click();
+    await page.evaluate(() => {
+      const open = IDBFactory.prototype.open;
+      const clear = IDBObjectStore.prototype.clear;
+      const held = new Promise(resolve => { window.releaseArchiveDelete = resolve; });
+      IDBFactory.prototype.open = function (name, ...args) {
+        const request = open.call(this, name, ...args);
+        if (name.endsWith(":sejong-chat-archive-v2")) {
+          IDBFactory.prototype.open = open;
+          Object.defineProperty(request, "onsuccess", {
+            set(callback) {
+              request.addEventListener("success", async event => {
+                window.archiveDeleteIsHeld = true;
+                await held;
+                callback(event);
+              });
+            },
+          });
+        }
+        return request;
+      };
+      IDBObjectStore.prototype.clear = function () {
+        IDBObjectStore.prototype.clear = clear;
+        throw new DOMException("forced archive delete failure", "QuotaExceededError");
+      };
+    });
+    try {
+      await button(records, "모두 삭제하기").click();
+      await page.waitForFunction(() => window.archiveDeleteIsHeld);
+      await voice.getByText("대화 종료", { exact: true }).waitFor();
+      assert.equal(await button(page, "대화 시작").isDisabled(), true);
+    } finally {
+      await page.evaluate(() => window.releaseArchiveDelete());
+    }
+    await records.getByRole("alert").filter({ hasText: "삭제를 완료하지 못했어요" }).waitFor();
+    await button(records, "닫기").click();
+    assert.equal(await button(page, "대화 시작").isEnabled(), true);
+    await chat(page).getByText("훈민정음은 왜 만들었나요?", { exact: true }).waitFor();
+  });
+});
+
+async function lateCancelDuringDeletion(cancelFirst) {
+  await withContext(async context => {
+    const page = await context.newPage();
+    await open(page);
+    await start(page);
+    const turnStarted = Promise.withResolvers(), stopTurn = Promise.withResolvers();
+    const cancelStarted = Promise.withResolvers(), failCancel = Promise.withResolvers();
+    await page.route("**/api/turns", async route => {
+      turnStarted.resolve();
+      await stopTurn.promise;
+      await route.abort().catch(() => {});
+    }, { times: 1 });
+    await page.route("**/api/requests/*", async route => {
+      if (route.request().method() !== "DELETE") { await route.continue(); return; }
+      cancelStarted.resolve();
+      await failCancel.promise;
+      await route.abort();
+    }, { times: 1 });
+    try {
+      await page.getByRole("textbox", { name: "이어서 궁금한 점을 물어보세요" }).fill("태종은 어떤 임금이었나요?");
+      await button(page, "질문 보내기").click();
+      await turnStarted.promise;
+      if (cancelFirst) {
+        await button(page, "답변 취소").click();
+        await cancelStarted.promise;
+      }
+      const records = await list(page);
+      await button(records, "모든 대화 기록 삭제").click();
+      await button(records, "모두 삭제하기").click();
+      await cancelStarted.promise;
+      const deleted = page.getByRole("alert").filter({ hasText: "모든 대화 기록을 삭제했어요." });
+      await deleted.waitFor();
+      const failed = page.waitForEvent("requestfailed", request => request.method() === "DELETE" && request.url().includes("/api/requests/"));
+      failCancel.resolve();
+      await failed;
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.equal(await deleted.isVisible(), true);
+      assert.equal((await (await api(context, "/api/sessions/browser")).json()).session, null);
+    } finally {
+      stopTurn.resolve();
+      failCancel.resolve();
+    }
+  });
+}
+
+test("an automatic cancellation failure cannot replace the completed delete notice", { timeout: 45_000 }, () => lateCancelDuringDeletion(false));
+test("a manual cancellation failure that arrives after deletion cannot replace its notice", { timeout: 45_000 }, () => lateCancelDuringDeletion(true));
 test("a stale archive notification preserves the replacement transcript", { timeout: 45_000 }, delayedArchiveNotice);
 test("retry after a lost server delete response preserves new history across reload", { timeout: 45_000 }, retryArchiveDelete);
 test("retrying a stale reset cannot rearchive deleted content", { timeout: 45_000 }, obsoleteArchiveDoesNotReturn);

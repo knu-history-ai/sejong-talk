@@ -16,7 +16,7 @@ const deferred = () => {
 
 // Execute the actual hook and client with the project's existing TS compiler.
 // Only React's hook storage, browser resources and the SDK import are substituted.
-function hookHarness(t) {
+function hookHarness(t, closeScope) {
   const sdk = deferred();
   const refs = [];
   const effects = [];
@@ -36,6 +36,11 @@ function hookHarness(t) {
     useRef(value) {
       const i = refIndex++;
       return refs[i] ??= { current: value };
+    },
+    useState(initialize) {
+      const i = refIndex++;
+      const entry = refs[i] ??= { current: initialize() };
+      return [entry.current];
     },
     useReducer(reducer, initial) {
       state ??= initial;
@@ -86,7 +91,7 @@ function hookHarness(t) {
   new Function("require", "module", "exports", outputText)(require, loaded, loaded.exports);
   const render = () => {
     refIndex = effectIndex = 0;
-    api = loaded.exports.useSpeechEngineVoice();
+    api = loaded.exports.useSpeechEngineVoice(undefined, undefined, closeScope);
     pendingEffects.splice(0).forEach((run) => run());
     return api;
   };
@@ -107,6 +112,14 @@ function hookHarness(t) {
   return {
     get api() { return api; }, get state() { return state; }, get callbacks() { return callbacks; },
     calls, events, render, unmount, sessionOrder,
+    remount() {
+      unmount();
+      refs.length = 0;
+      effects.length = 0;
+      state = undefined;
+      mounted = true;
+      return render();
+    },
     pagehide: () => window.dispatchEvent(new Event("pagehide")),
     pageshow: () => window.dispatchEvent(new Event("pageshow")),
     replayMountEffect() {
@@ -305,6 +318,36 @@ test("leave while stop awaits an SDK session closes the late handle without stal
   h.callbacks.onError("synthetic late error");
   assert.equal(h.calls.end, 1);
   assert.equal(h.events.length, eventCount);
+});
+
+test("a replacement preview waits for the closing SDK session from its previous mount", async (t) => {
+  const { createVoiceCloseScope } = loadTs("src/features/realtime-voice/voice-state.ts");
+  const h = hookHarness(t, createVoiceCloseScope());
+  const session = deferred();
+  const ending = deferred();
+  h.delaySession(session.promise);
+  h.delayEnd(ending.promise);
+  const first = h.api.start();
+  h.loadSdk();
+  await first;
+  await tick();
+  assert.equal(h.calls.session, 1);
+
+  const stopping = h.render().stop();
+  const replacement = h.remount().start();
+  await tick();
+  assert.deepEqual([h.calls.mic, h.calls.token, h.calls.session], [1, 1, 1]);
+  session.resolve();
+  await tick();
+  assert.deepEqual(h.sessionOrder, ["start", "end-start"]);
+  assert.deepEqual([h.calls.mic, h.calls.token, h.calls.session], [1, 1, 1]);
+
+  ending.resolve();
+  await Promise.all([stopping, replacement]);
+  await tick();
+  assert.deepEqual(h.sessionOrder, ["start", "end-start", "end-done", "start"]);
+  assert.deepEqual([h.calls.mic, h.calls.token, h.calls.session], [2, 2, 2]);
+  assert.equal(h.state.phase, "listening");
 });
 
 test("SDK import failure shows a bounded error and allows stop and retry", async (t) => {
