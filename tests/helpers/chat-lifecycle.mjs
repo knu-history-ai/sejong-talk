@@ -58,7 +58,7 @@ function network() {
       throw new Error(`Unexpected request: ${call.method} ${url}`);
     }
     if (url === "/api/turns" && result.requestId === undefined) result = { ...result, requestId: call.body.requestId };
-    return { ok: true, json: async () => result };
+    return { ok: true, json: async () => { if (result instanceof SyntaxError) throw result; return result; } };
   }
   return {
     calls, fetch, enqueue,
@@ -158,13 +158,18 @@ function descendants(node, predicate, found = []) {
   return found;
 }
 
-export function mountChat({ sourceRoot = process.env.CHAT_LIFECYCLE_SOURCE_ROOT ?? defaultSourceRoot, voiceModeEnabled = false, voiceConfigured = false } = {}) {
+export function mountChat({
+  sourceRoot = process.env.CHAT_LIFECYCLE_SOURCE_ROOT ?? defaultSourceRoot,
+  voiceModeEnabled = false, voiceConfigured = false,
+  browserHistory = { state: null, replaceState(state) { this.state = state; } },
+  crypto = webcrypto,
+} = {}) {
   const hooks = hookRunner();
   const api = network();
   const storage = memoryStorage();
   const listeners = new Map();
   const window = {
-    localStorage: storage, location: { search: "" },
+    localStorage: storage, history: browserHistory, location: { search: "" },
     addEventListener(type, listener) {
       if (!listeners.has(type)) listeners.set(type, new Set());
       listeners.get(type).add(listener);
@@ -173,7 +178,7 @@ export function mountChat({ sourceRoot = process.env.CHAT_LIFECYCLE_SOURCE_ROOT 
   };
   const jsx = (type, props, key) => ({ type, props: props ?? {}, key });
   const context = createContext({
-    window, fetch: api.fetch, AbortController, URLSearchParams, crypto: webcrypto,
+    window, fetch: api.fetch, AbortController, URLSearchParams, crypto,
     setTimeout, clearTimeout, process: { env: { NODE_ENV: "test" } },
     requestAnimationFrame: (callback) => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
   });
@@ -208,7 +213,7 @@ export function mountChat({ sourceRoot = process.env.CHAT_LIFECYCLE_SOURCE_ROOT 
   let tree;
   const voicePanel = () => app.one((node) => typeof node.type === "function" && node.type.name === "VoiceQuestionMode");
   const app = {
-    api, storage, historyKey: archives.CHAT_HISTORY_KEY,
+    api, storage, browserHistory, historyKey: archives.CHAT_HISTORY_KEY,
     flush() { tree = hooks.render(() => ChatExperience({ voiceModeEnabled, voiceConfigured })) ?? tree; return tree; },
     async settle() {
       // Drain the finite fetch/json/API/component promise chain without timers.

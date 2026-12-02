@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { browserUuid } from "../../lib/browser-uuid";
 import { fetchApprovedSpeech, SpeechPlaybackError } from "./speech-client";
 import { useVoicePlayback } from "./use-voice-playback";
 import { VoicePlaybackControls } from "./voice-playback-controls";
@@ -26,7 +27,7 @@ export function ApprovedAnswerPlayer({ answerId }: { answerId: string }) {
     setError(null);
     setLoading(true);
     try {
-      const blob = await fetchApprovedSpeech({ requestId: crypto.randomUUID(), answerId }, controller.signal);
+      const blob = await fetchApprovedSpeech({ requestId: browserUuid(), answerId }, controller.signal);
       if (pending.current !== controller || controller.signal.aborted) return;
       setLoading(false);
       await playback.play(blob);

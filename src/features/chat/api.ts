@@ -1,4 +1,5 @@
-import { appPath } from "../../lib/app-scope";
+import { appPath, appStorageKey } from "../../lib/app-scope";
+import { browserUuid } from "../../lib/browser-uuid";
 import type { CreateSessionResponse, SessionId, SessionStartAttempt, TurnRequest, TurnResponse } from "@/contracts";
 
 export class ChatTransportError extends Error {
@@ -8,7 +9,31 @@ export class ChatTransportError extends Error {
 }
 
 export function newChatStartAttempt(): SessionStartAttempt {
-  return { id: crypto.randomUUID(), proof: crypto.randomUUID() };
+  return { id: browserUuid(), proof: browserUuid() };
+}
+
+const pendingStartKey = appStorageKey("sejong-pending-chat-start");
+const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+export function restorePendingChatStart(): SessionStartAttempt | null {
+  const attempt = window.history.state?.[pendingStartKey];
+  if (typeof attempt?.id === "string" && typeof attempt.proof === "string" &&
+      uuidV4.test(attempt.id) && uuidV4.test(attempt.proof) && attempt.id !== attempt.proof) {
+    return { id: attempt.id, proof: attempt.proof };
+  }
+  return null;
+}
+
+export function storePendingChatStart(attempt: SessionStartAttempt | null): void {
+  try {
+    // Reload keeps this history entry, while a newly opened page or a different entry has its own state.
+    const state = { ...window.history.state };
+    if (attempt) state[pendingStartKey] = attempt;
+    else delete state[pendingStartKey];
+    window.history.replaceState(state, "");
+  } catch {
+    // A browser that disallows history state changes can still retry from memory.
+  }
 }
 
 async function send(url: string, method: string, { body, signal, headers }: {
@@ -18,12 +43,10 @@ async function send(url: string, method: string, { body, signal, headers }: {
     headers: body === undefined ? headers : { "Content-Type": "application/json", ...headers },
     body: body === undefined ? undefined : JSON.stringify(body),
   }).catch(error => { throw new ChatTransportError(error); });
-  const result = await response.json().catch(error => {
-    if (error?.name === "TypeError") throw new ChatTransportError(error);
-    throw error;
-  });
-  if (!result || typeof result.status !== "string") throw new Error("Invalid API response");
-  if (!response.ok && result.status !== "failed") throw new Error("API failed");
+  const result = await response.json().catch(error => { throw new ChatTransportError(error); });
+  if (!result || typeof result.status !== "string" || (!response.ok && result.status !== "failed")) {
+    throw new ChatTransportError(new Error("서버 응답을 확인하지 못했어요. 다시 시도해 주세요."));
+  }
   return result;
 }
 
@@ -32,7 +55,13 @@ export async function createChatSession({ id, proof }: SessionStartAttempt): Pro
     body: { characterId: "sejong" },
     headers: { "x-sejong-start-id": id, "x-sejong-start-proof": proof },
   });
-  if (result.status !== "created") throw new Error(result.message ?? "대화를 시작하지 못했어요.");
+  if (result.status === "failed" && typeof result.code === "string" && typeof result.message === "string") {
+    throw new Error(result.message);
+  }
+  if (result.status !== "created" || typeof result.sessionId !== "string" || typeof result.intro !== "string" ||
+      !Array.isArray(result.suggestedQuestions) || !result.suggestedQuestions.every((question: unknown) => typeof question === "string")) {
+    throw new ChatTransportError(new Error("대화 시작 응답을 확인하지 못했어요. 다시 시도해 주세요."));
+  }
   return result;
 }
 export async function deleteChatSession(sessionId: SessionId) {

@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from "react";
+import { browserUuid } from "../../lib/browser-uuid";
 import { fetchApprovedSpeech, SpeechPlaybackError } from "./speech-client";
 import { useVoicePlayback } from "./use-voice-playback";
 
@@ -47,7 +48,7 @@ export function ChatAnswerAudio({ answerId, speed, autoPlay = false, disabled = 
       if (pending.current === controller) setLoading(false);
     }, { once: true });
     try {
-      const blob = await fetchApprovedSpeech({ requestId: crypto.randomUUID(), answerId }, controller.signal);
+      const blob = await fetchApprovedSpeech({ requestId: browserUuid(), answerId }, controller.signal);
       if (pending.current !== controller || controller.signal.aborted) return;
       setLoading(false);
       await play(blob);

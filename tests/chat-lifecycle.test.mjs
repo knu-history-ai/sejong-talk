@@ -1,11 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { webcrypto } from "node:crypto";
 import { approved, mountChat, textContent } from "./helpers/chat-lifecycle.mjs";
 
 // Compare without editing either implementation:
 // CHAT_LIFECYCLE_SOURCE_ROOT=/path/to/pr51-source node --test tests/chat-lifecycle.test.mjs
-function setup(t) {
-  const app = mountChat();
+function setup(t, options) {
+  const app = mountChat(options);
   t.after(() => app.dispose());
   return app;
 }
@@ -169,6 +170,65 @@ test("a definitive failure releases the logical start without adopting a session
   await start(app);
   assert.equal(app.isChat(), true);
   assert.notEqual(app.api.calls[1].headers["x-sejong-start-id"], app.api.calls[0].headers["x-sejong-start-id"]);
+});
+
+for (const [caseName, lostResponse] of [
+  ["disconnected request", () => Promise.resolve().then(() => { throw new TypeError("connection lost"); })],
+  ["unreadable response", () => new SyntaxError("Unexpected end of JSON input")],
+]) {
+  test(`reload resumes the same session start after a ${caseName}`, async t => {
+    const app = setup(t);
+    app.browserHistory.replaceState({ existing: true });
+    app.api.enqueue("POST", "/api/sessions", lostResponse());
+    await start(app);
+    const original = app.api.calls[0].headers;
+    assert.equal(app.isChat(), false);
+
+    const reloaded = setup(t, { browserHistory: app.browserHistory });
+    await start(reloaded);
+    assert.equal(reloaded.isChat(), true);
+    assert.deepEqual({ ...reloaded.api.calls[0].headers }, { ...original });
+    assert.deepEqual({ ...app.browserHistory.state }, { existing: true });
+  });
+}
+
+test("a different history entry does not reuse a pending chat start", async t => {
+  const app = setup(t);
+  app.api.enqueue("POST", "/api/sessions", Promise.resolve().then(() => { throw new TypeError("connection lost"); }));
+  await start(app);
+  const opened = setup(t);
+  await start(opened);
+  assert.notEqual(opened.api.calls[0].headers["x-sejong-start-id"], app.api.calls[0].headers["x-sejong-start-id"]);
+});
+
+test("the chat starts, answers, and saves with only getRandomValues available", async t => {
+  const app = setup(t, { crypto: { getRandomValues: webcrypto.getRandomValues.bind(webcrypto) } });
+  await start(app);
+  const { headers } = app.api.calls[0];
+  const v4 = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+  assert.match(headers["x-sejong-start-id"], v4);
+  assert.match(headers["x-sejong-start-proof"], v4);
+  assert.notEqual(headers["x-sejong-start-id"], headers["x-sejong-start-proof"]);
+  await ask(app, "훈민정음은 왜 만들었나요?");
+  app.click("세종톡 소개 화면");
+  await app.click("보관하고 돌아가기");
+  assert.deepEqual(app.savedChats().map(chat => chat.title), ["훈민정음은 왜 만들었나요?"]);
+});
+
+test("starting from home does not write a duplicate revision after successful archival", async t => {
+  const app = setup(t);
+  await start(app);
+  await ask(app, "한 번만 보관할 질문");
+  app.click("세종톡 소개 화면");
+  await app.click("보관하고 돌아가기");
+  assert.equal(app.isChat(), false);
+  const numberOfArchiveWrites = () => app.storage.writes.filter(write => write.key.startsWith("sejong-chat-item-")).length;
+  assert.equal(numberOfArchiveWrites(), 1);
+
+  await start(app);
+  assert.equal(app.isChat(), true);
+  assert.equal(numberOfArchiveWrites(), 1);
+  assert.deepEqual(app.savedChats().map(chat => chat.title), ["한 번만 보관할 질문"]);
 });
 
 for (const action of ["ask", "retry"]) {

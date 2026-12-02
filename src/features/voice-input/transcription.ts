@@ -1,4 +1,5 @@
 import { appPath } from "../../lib/app-scope";
+import { browserUuid } from "../../lib/browser-uuid";
 import type { CapturedPcm, Transcribe } from "./recorder";
 import { encodePcmWav, PCM_MAX_SAMPLES, PCM_RATE } from "./pcm-wav";
 import { normalizeAudio } from "./normalize-audio";
@@ -32,7 +33,7 @@ export function capturedPcmToWav(pcm: CapturedPcm | undefined): Blob | undefined
 export function audioForm(blob: Blob) {
   const form = new FormData();
   form.set("audio", blob, blob.type === "audio/wav" ? "recording.wav" : "recording");
-  form.set("requestId", crypto.randomUUID());
+  form.set("requestId", browserUuid());
   return form;
 }
 

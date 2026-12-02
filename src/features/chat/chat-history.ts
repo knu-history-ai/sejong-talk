@@ -1,4 +1,5 @@
 import { appStorageKey } from "../../lib/app-scope";
+import { browserUuid } from "../../lib/browser-uuid";
 import type { Answer, ApiError } from "@/contracts";
 import type { VoiceLine } from "@/features/realtime-voice/voice-state";
 
@@ -31,7 +32,7 @@ export function mergeConversationTurns(history: Conversation[], voiceLines: Orde
       pendingQuestion = line;
     } else if (pendingQuestion) {
       voiceTurns.push({ question: pendingQuestion.text, order: pendingQuestion.order, status: "answered", answer: {
-        answerId: `voice_${crypto.randomUUID()}`, kind: "conversation", text: line.text, factIds: [], sources: [], personaVersion: "voice", contentVersion: "voice",
+        answerId: `voice_${browserUuid()}`, kind: "conversation", text: line.text, factIds: [], sources: [], personaVersion: "voice", contentVersion: "voice",
       } });
       pendingQuestion = null;
     }
@@ -156,7 +157,7 @@ export function saveChat(storage: StorageLike, chat: SavedChat, options?: { expe
     turns: chat.turns.map((turn) => ({ ...turn, status: turn.status === "loading" ? "cancelled" as const : turn.status })),
   };
   // An eviction can only remove the revision it saw, even if another tab has since saved the same chat.
-  const key = `${CHAT_ITEM_PREFIX}revision/${crypto.randomUUID()}`;
+  const key = `${CHAT_ITEM_PREFIX}revision/${browserUuid()}`;
   const raw = JSON.stringify(normalized);
   storage.setItem(key, raw);
   // If another tab cleared history before or during setItem, remove only this stale item without touching newer chats.

@@ -2,11 +2,12 @@
 
 import Image from "next/image";
 import { appPath, APP_SESSION_CHANGE_KEY } from "../../lib/app-scope";
+import { browserUuid } from "../../lib/browser-uuid";
 import { requestSampleTurn } from "./sample-turn";
 import { CHAT_CLEAR_EVENT_KEY, CHAT_HISTORY_KEY, clearAllSavedChats, mergeConversationTurns, readSavedChats, saveChat, type Conversation, type OrderedVoiceLine, type SavedChat } from "./chat-history";
 import { ChatVoiceButton } from "../voice-input/chat-voice-button";
 import { ChatAnswerAudio } from "../voice-output/chat-answer-audio";
-import { ChatTransportError, createChatSession, deleteChatSession, newChatStartAttempt, requestTurn, cancelTurn } from "./api";
+import { ChatTransportError, createChatSession, deleteChatSession, newChatStartAttempt, restorePendingChatStart, storePendingChatStart, requestTurn, cancelTurn } from "./api";
 import { FormEvent, KeyboardEvent, ReactNode, useEffect, useRef, useState } from "react";
 import { useSpeechEngineVoice } from "@/features/realtime-voice/use-speech-engine-voice";
 import { canStartVoice, VOICE_ERROR_MESSAGES, type VoiceLine, type VoicePhase } from "@/features/realtime-voice/voice-state";
@@ -37,7 +38,7 @@ function makeFixedTurn(question: string): Conversation | null {
   const fixed = FIXED_ANSWERS[question.replace(/\s+/g, "")];
   if (!fixed) return null;
   return { question, fixed: true, status: "answered", answer: {
-    answerId: `fixed_${crypto.randomUUID()}`, kind: "grounded", text: fixed.text, factIds: [], sources: fixed.sources,
+    answerId: `fixed_${browserUuid()}`, kind: "grounded", text: fixed.text, factIds: [], sources: fixed.sources,
     personaVersion: "sejong-fixed-answer-v1", contentVersion: "sejong-fixed-answer-v1",
   } };
 }
@@ -107,7 +108,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   }
 
   useEffect(() => {
-    startAttempt.current ??= newChatStartAttempt();
+    startAttempt.current ??= restorePendingChatStart();
     return () => {
       activeRequest.current?.abort();
       if (fixedSpeech.current) window.speechSynthesis?.cancel();
@@ -207,7 +208,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     cancelAudio.current?.();
     const controller = new AbortController();
     activeRequest.current = controller;
-    const requestId = crypto.randomUUID();
+    const requestId = browserUuid();
     requestIdRef.current = requestId;
     setLoading(true);
     setSourceOpen(false);
@@ -279,7 +280,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
         nextOrder.current = 0;
         return true;
       }
-      const id = archiveId.current ??= crypto.randomUUID();
+      const id = archiveId.current ??= browserUuid();
       const turns = mergeConversationTurns(currentHistory, currentVoiceLines);
       const saved = saveChat(window.localStorage, {
         id, title: turns[0]?.question.slice(0, 40) ?? "음성 대화", savedAt: new Date().toISOString(), sample: showSamples, turns,
@@ -331,7 +332,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       // Marker + records are removed together; if storage is full the marker is retried after space is freed.
       let storageCleared = false;
       try {
-        chatClearToken.current = clearAllSavedChats(window.localStorage, crypto.randomUUID());
+        chatClearToken.current = clearAllSavedChats(window.localStorage, browserUuid());
         storageCleared = true;
       } catch {
         // Even if localStorage is full, still revoke the server session below.
@@ -391,17 +392,22 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
 
   function notifySessionChange() {
     // Tab coordination is best effort; storage quota must not undo an API success.
-    try { window.localStorage.setItem(APP_SESSION_CHANGE_KEY, crypto.randomUUID()); }
+    try { window.localStorage.setItem(APP_SESSION_CHANGE_KEY, browserUuid()); }
     catch { /* Local storage may be unavailable; the active API session still works. */ }
   }
 
   async function startServerSession() {
     const attempt = startAttempt.current ??= newChatStartAttempt();
+    storePendingChatStart(attempt);
     const session = await createChatSession(attempt).catch(error => {
-      if (!(error instanceof ChatTransportError)) startAttempt.current = newChatStartAttempt();
+      if (!(error instanceof ChatTransportError)) {
+        startAttempt.current = null;
+        storePendingChatStart(null);
+      }
       throw error;
     });
-    startAttempt.current = newChatStartAttempt();
+    startAttempt.current = null;
+    storePendingChatStart(null);
     sessionIdRef.current = session.sessionId;
     setIntro(session.intro);
     setRecommended(session.suggestedQuestions);
@@ -442,7 +448,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
 
   async function startChat() {
     if (startingRef.current) return;
-    if (!archiveCurrentChat()) return;
+    // Returning home already archives the conversation before showing this button.
     startingRef.current = true; setStarting(true); setNotice("");
     const sample = process.env.NODE_ENV === "development" && new URLSearchParams(window.location.search).get("sample") === "1";
     try {
