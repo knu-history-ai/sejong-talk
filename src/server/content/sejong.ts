@@ -54,8 +54,9 @@ function scoreFact(questionTokens: string[], fact: Fact): number {
   );
 }
 
-const TIME_QUESTION = /언제|몇\s*(?:년|해|월|달|일)|어느\s*(?:해|달|날)|(?:만든|지은|지으신|펴낸|창제한|반포한)\s*(?:해|달|때)|며칠|연도|년도|시기|날짜/u;
+const TIME_QUESTION = /언제|몇\s*(?:년|해|월|달|일)|어느\s*(?:해|달|날)|(?:만든|지은|지으신|펴낸|창제한|반포한)\s*(?:해|달|때)|며칠|연도|년도|시기|시점|날짜/u;
 const DATE_MENTION = /[0-9]+\s*(?:년도?|월|일)/gu;
+const PURPOSE_QUESTION = /왜|이유|목적|취지|(?:무엇을|누구를|누굴|누구)\s*위해/u;
 const FOLLOW_UP_LEAD = /^(?:그럼|그러면|그렇다면|그리고)(?:\s*[,，]\s*|\s+)/u;
 const ELLIPTICAL_EVENT = /^(?:창제|반포|공표|간행)(?:은|는)?요?[?？!.]?$/u;
 const EVENT_WORD = "(?:창제|반포|공표|간행)";
@@ -76,8 +77,14 @@ function isChronologyFollowUp(question: string): boolean {
 }
 
 function isHunminjeongeumTopic(question: string): boolean {
-  const excludedTopic = /(?:훈민정음|한글)(?:은|는|이|가|을|를)?\s*(?:말고|빼고|제외하고|대신|아니라)/gu;
+  const excludedTopic = /(?:훈민정음|한글)(?:(?:은|는|이|가|을|를)?\s*(?:말고|빼고|제외하고|대신|아니라)|(?:와|과)(?:는)?\s*(?:달리|다르게))/gu;
   return tokenize(question.replace(excludedTopic, " ")).includes("훈민정음");
+}
+
+function asksAboutTiming(question: string): boolean {
+  const withoutDates = question.replace(DATE_MENTION, " ");
+  return TIME_QUESTION.test(withoutDates)
+    || (withoutDates !== question && !PURPOSE_QUESTION.test(question));
 }
 
 function hunminjeongeumDateFactIds(question: string, followsTiming = false): string[] {
@@ -85,13 +92,9 @@ function hunminjeongeumDateFactIds(question: string, followsTiming = false): str
   const promulgation = /반포|공표|간행|공개|펴[낸냈내]|(?:널리|세상에)\s*알|(?:사람|백성)(?:들)?(?:한테|에게)\s*알려/u.test(question);
   const comparesEvents = creation && promulgation && /바로|같은\s*(?:해|달|날)|얼마\s*뒤|차이/u.test(question);
   const asksElapsedTime = promulgation && /(?:까지|사이).{0,12}(?:얼마|몇\s*(?:해|년)).{0,10}걸/u.test(question);
-  const withoutDates = question.replace(DATE_MENTION, " ");
-  const asksWhy = /왜|이유|목적|취지|무엇을\s*위해/u.test(question);
   const inheritsTiming = followsTiming && ELLIPTICAL_EVENT.test(withoutFollowUpLead(question));
-
-  if (!TIME_QUESTION.test(withoutDates)
-    && !inheritsTiming
-    && (asksWhy || (withoutDates === question && !comparesEvents && !asksElapsedTime))) return [];
+  const asksForComparison = (comparesEvents || asksElapsedTime) && !PURPOSE_QUESTION.test(question);
+  if (!asksAboutTiming(question) && !inheritsTiming && !asksForComparison) return [];
 
   if (creation === promulgation || asksElapsedTime) return HUNMINJEONGEUM_DATES;
   return [creation ? HUNMINJEONGEUM_CREATION : HUNMINJEONGEUM_PROMULGATION];
@@ -121,7 +124,7 @@ export function selectReviewedFactsForQuestion(
     const topicIndex = recentQuestions.findLastIndex((previous) =>
       isHunminjeongeumTopic(previous) || !isChronologyFollowUp(previous));
     if (topicIndex >= 0 && isHunminjeongeumTopic(recentQuestions[topicIndex])) {
-      const followsTiming = recentQuestions.slice(topicIndex).some((previous) => TIME_QUESTION.test(previous));
+      const followsTiming = recentQuestions.slice(topicIndex).some(asksAboutTiming);
       dateFactIds = hunminjeongeumDateFactIds(question, followsTiming);
     }
   }

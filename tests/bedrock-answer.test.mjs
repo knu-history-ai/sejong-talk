@@ -161,6 +161,42 @@ test("a voice follow-up can cite promulgation after a creation question", async 
   }
 });
 
+const creationTiming = {
+  card: "sejong_hunminjeongeum_creation_year",
+  text: "1443년 음력 12월에 만들었단다.",
+  urls: ["https://sillok.history.go.kr/id/kda_12512030_002"],
+};
+const promulgationTiming = {
+  card: "sejong_hunminjeongeum_promulgation_year",
+  text: "보통 1446년에 반포되었다고 한단다.",
+  urls: [
+    "https://sillok.history.go.kr/id/kda_12809029_004",
+    "https://contents.history.go.kr/front/hm/print.do?levelId=hm_091_0020&treeId=020405",
+  ],
+};
+const calendarYearHistory = [
+  { role: "user", content: "훈민정음은 1443년에 만들었나요?" },
+  { role: "agent", content: creationTiming.text },
+];
+
+for (const [name, question, { card, text, urls }, history = []] of [
+  ["calendar-year follow-up", "그럼 반포는요?", promulgationTiming, calendarYearHistory],
+  ["creation timing", "훈민정음 창제 시점을 알려 주세요.", creationTiming],
+  ["promulgation timing", "훈민정음의 반포 시점을 알려 주세요.", promulgationTiming],
+]) {
+  test(`voice pipeline approves the correct source for ${name}`, async () => {
+    const turn = input(question);
+    const result = await generateBedrockVoiceAnswer({ ...turn, transcript: [...history, ...turn.transcript] }, {
+      candidate: candidate({ kind: "grounded", text, factIds: [card] }),
+    });
+    assert.equal(result.serverStatus, "approved");
+    assert.equal(result.answer.kind, "grounded");
+    assert.equal(result.answer.text, text);
+    assert.deepEqual(result.answer.factIds, [card]);
+    assert.deepEqual(result.answer.sources.map((source) => source.url), urls);
+  });
+}
+
 for (const draft of ["broken SECRET", { ...grounded, factIds: ["unknown"] }, { ...grounded, factIds: [...grounded.factIds, "unknown"] }, { ...grounded, text: "x".repeat(401) }, { kind: "fallback", text: "SECRET", factIds: [] }]) {
   test(`invalid candidate ${JSON.stringify(draft).slice(0, 60)} only publishes fixed fallback`, async () => {
     const result = await generateBedrockVoiceAnswer(input(), { candidate: candidate(draft) });

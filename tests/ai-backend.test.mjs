@@ -117,6 +117,8 @@ test("Hunminjeongeum timing questions select the matching date card", async () =
     ["한글은 몇 년에 반포됐나요?", promulgation, creation],
     ["훈민정음은 몇 해에 반포했나요?", promulgation, creation],
     ["한글은 언제 세상에 공개됐나요?", promulgation, creation],
+    ["훈민정음 창제 시점을 알려 주세요.", creation, promulgation],
+    ["훈민정음의 반포 시점을 알려 주세요.", promulgation, creation],
   ]) {
     const selected = selectReviewedFactsForQuestion(knowledgeBase, question);
     assert.equal(selected[0]?.id, expectedId, question);
@@ -126,6 +128,7 @@ test("Hunminjeongeum timing questions select the matching date card", async () =
     "훈민정음은 언제 창제하고 언제 반포했나요?",
     "한글 만들고 바로 사람들한테 알려줬어요?",
     "훈민정음은 반포까지 얼마나 걸렸나요?",
+    "훈민정음 창제 시점과 반포 시점을 각각 알려 주세요.",
   ]) {
     const both = selectReviewedFactsForQuestion(knowledgeBase, question);
     assert.deepEqual(new Set(both.slice(0, 2).map((fact) => fact.id)), new Set([creation, promulgation]), question);
@@ -156,6 +159,14 @@ test("a short timing follow-up uses the previous topic without overriding a new 
     assert.deepEqual(selectIds(question, "측우기는 언제 만들었나요?"), [], question);
   }
   assert.deepEqual(selectIds("그럼 반포는요?", previous, "창제는 어느 달인가요?"), [promulgation]);
+  assert.deepEqual(selectIds("그럼 반포는요?", "훈민정음은 1443년에 만들었나요?"), [promulgation]);
+  for (const otherContext of [
+    "훈민정음을 1443년에 왜 만들었나요?",
+    "훈민정음은 1443년에 누구를 위해 만들었나요?",
+    "훈민정음과 달리 경국대전은 1485년에 완성됐나요?",
+  ]) {
+    assert.deepEqual(selectIds("그럼 반포는요?", otherContext), [], otherContext);
+  }
   assert.deepEqual(selectIds("언제 반포했나요?", previous, "측우기는 언제 만들었나요?"), []);
   assert.deepEqual(selectIds("그럼 반포는 언제 했나요?", previous, "훈민정음 말고 경국대전은 언제 완성됐나요?"), []);
   assert.ok(!selectIds("훈민정음이 아니라 경국대전은 언제 반포했나요?", previous).includes(promulgation));
