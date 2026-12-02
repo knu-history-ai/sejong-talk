@@ -46,7 +46,7 @@ if (response.status === "approved") {
 | 요청 | 입력 | 성공 출력·HTTP |
 |---|---|---|
 | POST /api/sessions | JSON CreateSessionRequest (`characterId: "sejong"`) | 201 CreateSessionResponse + 세션 쿠키 |
-| DELETE /api/sessions/current | 본문 없음, 세션 쿠키 | 200 `{status:"deleted"}` + 쿠키 해제 |
+| DELETE /api/sessions/current | 본문 없음, 세션 쿠키, 선택 헤더 `X-Sejong-Session-Id` | 200 `{status:"deleted"}`. 헤더가 없으면 쿠키 해제 |
 | POST /api/transcriptions | multipart/form-data: requestId + audio 파일 | 200 CompletedTranscription 또는 202 PendingResponse |
 | POST /api/turns | JSON TurnRequest | 200 ApprovedTurn 또는 202 PendingResponse |
 | POST /api/speech | JSON SpeechRequest | 200 CompletedSpeech 또는 202 PendingResponse |
@@ -84,8 +84,10 @@ if (!response.ok) {
 
 - 시작 요청은 세종만 허용한다. 인물 외의 필드(토큰·대화 기록·system 등)는 400이다.
 - 같은 쿠키로 다시 시작하면 기존 세션을 없애고 새 ID와 쿠키를 발급한다. 시작 버튼의 연속 클릭은 처리 중 비활성화한다.
-- 초기화/교체가 완료된 이전 쿠키의 늦은 요청은 401 SESSION_EXPIRED로 끝나며 쿠키를 발급하거나 지우지 않는다. 요청 도착 순서와 관계없이 같은 이전 쿠키로 세션을 여러 개 만들 수 없다. 자연 만료된 쿠키로 새 대화를 시작하는 요청은 한 번 허용한다. 쿠키가 없는 최초 시작의 중복 클릭은 화면에서 직렬화한다.
-- 초기화 확인 후 로컬 진행 요청·녹음·재생을 중단하고 `DELETE /api/sessions/current`를 보낸다. 성공 후 화면 기록을 지운다. 계속 대화하려면 POST로 새 세션을 시작한다. DELETE는 이미 만료되었거나 쿠키가 없어도 200이다.
+- 교체되었거나 헤더 없는 DELETE로 폐기된 쿠키를 담아 뒤늦게 도착한 시작 요청은 401 SESSION_EXPIRED로 끝나며 쿠키를 발급하거나 지우지 않는다. 요청 도착 순서와 관계없이 같은 이전 쿠키로 세션을 여러 개 만들 수 없다. 자연 만료된 쿠키로 새 대화를 시작하는 요청은 한 번 허용한다. 쿠키가 없는 최초 시작의 중복 클릭은 화면에서 직렬화한다.
+- 새 대화는 로컬 진행 요청·녹음·재생을 중단한 후 POST 한 번으로 시작한다. 기존 쿠키가 가리키는 활성 세션은 서버에서 교체한다.
+- 기록 전체 삭제 화면은 작업을 시작할 때 그 탭의 세션 ID를 기억하고 `X-Sejong-Session-Id`에 넣어 삭제를 요청한다. 서버는 요청 쿠키가 해당 활성 세션을 인증할 때만 폐기한다. 쿠키가 없거나 만료되었거나 ID가 다르면 같은 200 응답으로 끝난다. 범위를 지정한 DELETE는 `Set-Cookie`를 보내지 않는다. 폐기된 쿠키는 인증에 사용할 수 없고, 이후 POST로 새 세션을 한 번 시작할 수 있다.
+- 헤더 없는 DELETE는 기존대로 쿠키를 해제한다. 이미 만료되었거나 쿠키가 없어도 200이다.
 - UI는 작업 시작 시점의 sessionId와 requestId를 보관하고, 완료 시 현재 화면과 다른 결과를 버려야 한다. 서버 차단만으로 이미 내려간 응답이나 브라우저 음원이 자동으로 지워지지는 않는다.
 - 쿠키는 **같은 브라우저 프로필의 탭끼리 공유**한다. 독립 브라우저/시크릿 프로필의 세션은 분리된다. 여러 탭에서 각각 독립 대화를 제공하는 기능은 이번 구현에 없다. 후속 화면 통합에서 새 대화/초기화를 다른 탭에도 알리고 오래된 화면의 전송을 막아야 한다.
 - `expiresAt`은 생성 시점의 유휴 만료 예정 시각이다. 사용자 활동으로 연장될 수 있으므로 이 최초 값만으로 화면을 강제 종료하지 않는다. 서버의 SESSION_EXPIRED 응답이 기준이다.

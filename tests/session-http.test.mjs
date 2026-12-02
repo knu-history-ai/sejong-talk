@@ -127,6 +127,79 @@ test("reset is idempotent, clears the same cookie, and invalidates retained cred
   assert.throws(() => h.store.authenticate(token), { code: "SESSION_EXPIRED" });
 });
 
+test("scoped deletion leaves the replacement and unauthenticated sessions alone", async t => {
+  const h = harness(t);
+  const previous = await h.create();
+  const { sessionId: previousId } = await previous.response.json();
+  const replacement = await h.create(request({ cookie: previous.cookie }));
+  const { sessionId: replacementId } = await replacement.response.json();
+  const other = await h.create();
+
+  for (const [cookie, target] of [
+    [replacement.cookie, previousId],
+    [previous.cookie, replacementId],
+    [other.cookie, replacementId],
+    [undefined, replacementId],
+    [config.cookieName + "=" + replacementId, replacementId],
+  ]) {
+    const response = deleteSessionResponse(request({
+      method: "DELETE", cookie, headers: { "x-sejong-session-id": target },
+    }), h.store, config);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { status: "deleted" });
+    assert.equal(response.headers.get("set-cookie"), null);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal(h.store.authenticate(replacement.token).assertActive().sessionId, replacementId);
+    assert.ok(h.store.authenticate(other.token));
+  }
+});
+
+test("malformed or cross-origin scoped deletion does not revoke the cookie", async t => {
+  const h = harness(t);
+  const { token, cookie, response: created } = await h.create();
+  const { sessionId } = await created.json();
+  for (const [target, origin, status] of [
+    ["", config.origin, 400],
+    ["invalid", config.origin, 400],
+    [sessionId + ", " + sessionId, config.origin, 400],
+    [sessionId, "https://other.example", 403],
+  ]) {
+    const response = deleteSessionResponse(request({
+      method: "DELETE", cookie, origin, headers: { "x-sejong-session-id": target },
+    }), h.store, config);
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get("set-cookie"), null);
+    assert.ok(h.store.authenticate(token));
+  }
+});
+
+test("scoped deletion revokes the session, and its cookie can start a fresh session only once", async t => {
+  const h = harness(t, { maxSessions: 1 });
+  const previous = await h.create();
+  const { sessionId } = await previous.response.json();
+  const handle = h.store.authenticate(previous.token);
+  const scopedDelete = cookie => deleteSessionResponse(request({
+    method: "DELETE", cookie, headers: { "x-sejong-session-id": sessionId },
+  }), h.store, config);
+  const earlierReply = scopedDelete(previous.cookie);
+  assert.equal(handle.signal.aborted, true);
+  assert.throws(() => h.store.authenticate(previous.token), { code: "SESSION_EXPIRED" });
+  const [replacement, retry] = await Promise.all([
+    h.create(request({ cookie: previous.cookie })),
+    h.create(request({ cookie: previous.cookie })),
+  ]);
+  assert.equal(replacement.response.status, 201);
+  assert.notEqual(replacement.token, previous.token);
+  assert.equal(retry.response.status, 401);
+  assert.equal(retry.response.headers.get("set-cookie"), null);
+  for (const response of [earlierReply, scopedDelete(previous.cookie), scopedDelete(replacement.cookie)]) {
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { status: "deleted" });
+    assert.equal(response.headers.get("set-cookie"), null);
+  }
+  assert.ok(h.store.authenticate(replacement.token));
+});
+
 test("starting again rotates both identifiers and aborts the previous session", async t => {
   const h = harness(t); const first = await h.create();
   const old = h.store.authenticate(first.token);

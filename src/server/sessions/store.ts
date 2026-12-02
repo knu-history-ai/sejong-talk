@@ -71,8 +71,8 @@ interface Options {
 
 export class SessionStore {
   private readonly sessions = new Map<string, Entry>();
-  // Keep hashes only, so delayed retries cannot reuse a replaced/reset cookie.
-  private readonly retired = new Map<string, number>();
+  // Keep token hashes only. Scoped deletion leaves an inert cookie that can start once.
+  private readonly retired = new Map<string, { expiresAt: number; canStartAgain: boolean }>();
   private readonly now: () => number;
   private readonly idleTimeoutMs: number;
   private readonly absoluteTimeoutMs: number;
@@ -137,7 +137,7 @@ export class SessionStore {
   }
 
   private pruneRetired(): void {
-    for (const [key, expiresAt] of this.retired) {
+    for (const [key, { expiresAt }] of this.retired) {
       if (this.now() >= expiresAt) this.retired.delete(key);
     }
   }
@@ -146,11 +146,12 @@ export class SessionStore {
     this.pruneRetired();
     for (const key of this.sessions.keys()) this.live(key);
     const previousKey = this.key(previousToken);
-    if (previousKey && this.retired.has(previousKey)) throw this.expired();
+    const retired = previousKey === undefined ? undefined : this.retired.get(previousKey);
+    if (retired && !retired.canStartAgain) throw this.expired();
     const previous = this.live(previousKey);
     // Fail closed instead of evicting replay protection under excessive churn.
     // Revoking existing sessions can add at most maxSessions extra hashes.
-    if (this.retired.size >= MAX_RETIRED_TOKENS ||
+    if ((this.retired.size >= MAX_RETIRED_TOKENS && !retired?.canStartAgain) ||
         (this.sessions.size >= this.maxSessions && !previous)) {
       throw new SessionError("UNAVAILABLE", 503, "현재 대화 인원이 많습니다. 잠시 후 다시 시작해 주세요.");
     }
@@ -163,8 +164,8 @@ export class SessionStore {
       lastActivityAt: now, controller: new AbortController(), turns: [],
     };
     if (previous && previousKey) this.remove(previousKey, previous);
-    // A naturally expired cookie may restart once; retries must not multiply it.
-    if (previousKey) this.retired.set(previousKey, now + this.absoluteTimeoutMs);
+    // Starting from an inactive cookie consumes its single restart.
+    if (previousKey) this.retired.set(previousKey, { expiresAt: now + this.absoluteTimeoutMs, canStartAgain: false });
     this.sessions.set(key, entry);
     this.scheduleExpiry(key, entry);
     return { token, session: this.snapshot(entry) };
@@ -212,14 +213,16 @@ export class SessionStore {
     };
   }
 
-  revoke(token: string | undefined): void {
+  revoke(token: string | undefined, expectedSessionId?: string): void {
     this.pruneRetired();
     const key = this.key(token);
     const entry = this.live(key);
-    if (entry && key) {
-      this.retired.set(key, this.now() + this.absoluteTimeoutMs);
-      this.remove(key, entry);
-    }
+    if (!entry || !key || (expectedSessionId !== undefined && expectedSessionId !== entry.sessionId)) return;
+    this.retired.set(key, {
+      expiresAt: this.now() + this.absoluteTimeoutMs,
+      canStartAgain: expectedSessionId !== undefined,
+    });
+    this.remove(key, entry);
   }
 
   private expired(): SessionError {

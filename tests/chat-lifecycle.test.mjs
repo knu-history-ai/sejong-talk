@@ -120,7 +120,7 @@ test("session notification storage failure does not prevent successful start and
   assert.equal(hasText(app, approved().answer.text), true);
 });
 
-test("session notification storage failure does not interrupt reset after deletion", async (t) => {
+test("session notification storage failure does not interrupt reset", async (t) => {
   const app = setup(t);
   await start(app);
   const answer = approved("보관할 답변");
@@ -128,6 +128,7 @@ test("session notification storage failure does not interrupt reset after deleti
   app.storage.failedWrites.add("sejong-session-change");
   await reset(app);
   assert.equal(app.api.count("POST", "/api/sessions"), 2, "reset must create a replacement session despite notification failure");
+  assert.equal(app.api.count("DELETE", "/api/sessions/current"), 0, "reset uses the server's atomic replacement");
   assert.equal(app.storage.writes.at(-1).failed, true);
   assert.deepEqual(app.questions(), []);
   assert.deepEqual(app.savedChats()[0].turns[0].answer, answer.answer);
@@ -272,4 +273,27 @@ test("deleteAllChats still revokes the server session when localStorage is full 
   await app.settle();
 
   assert.equal(app.api.count("DELETE", "/api/sessions/current"), 1, "server session revocation must still run when clear marker hits QuotaExceededError");
+  assert.equal(app.api.calls.at(-1).headers?.["x-sejong-session-id"], "session-1");
+});
+
+test("delayed history deletion targets the tab's own session when no replacement notification arrived", async (t) => {
+  const app = mountChat({ voiceModeEnabled: true, voiceConfigured: true });
+  t.after(() => app.dispose());
+  await start(app);
+  await reset(app);
+
+  const voiceStop = Promise.withResolvers();
+  app.voice.setStop(() => voiceStop.promise);
+  app.click("이전 대화");
+  app.click("모든 대화 기록 삭제");
+  const deleting = app.click("모두 삭제하기");
+  await app.settle();
+  assert.equal(app.api.count("DELETE", "/api/sessions/current"), 0);
+
+  voiceStop.resolve();
+  await deleting;
+  await app.settle();
+  assert.equal(app.api.count("DELETE", "/api/sessions/current"), 1);
+  assert.equal(app.api.calls.at(-1).headers?.["x-sejong-session-id"], "session-2");
+  assert.equal(app.isChat(), false);
 });
