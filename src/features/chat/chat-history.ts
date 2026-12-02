@@ -39,10 +39,12 @@ export function mergeConversationTurns(history: Conversation[], voiceLines: Orde
   return [...history, ...voiceTurns].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
 }
 
-function itemKey(id: string, clearToken: string | null): string {
-  // A new epoch uses different keys so a stale write or cleanup cannot overwrite the same chat ID.
-  const epoch = clearToken?.startsWith(VERSIONED_CLEAR_PREFIX) ? `${encodeURIComponent(clearToken)}/` : "";
-  return `${CHAT_ITEM_PREFIX}${epoch}${id}`;
+function newItemKey(id: string, clearToken: string | null): string {
+  if (clearToken?.startsWith(VERSIONED_CLEAR_PREFIX)) {
+    // An eviction can only remove the revision it saw, even if another tab has since saved the same chat.
+    return `${CHAT_ITEM_PREFIX}${encodeURIComponent(clearToken)}/revision/${crypto.randomUUID()}`;
+  }
+  return `${CHAT_ITEM_PREFIX}${id}`;
 }
 
 function listItemKeys(storage: Partial<Pick<Storage, "length" | "key">>): string[] {
@@ -160,7 +162,7 @@ export function saveChat(storage: StorageLike, chat: SavedChat, options?: { expe
     clearToken,
     turns: chat.turns.map((turn) => ({ ...turn, status: turn.status === "loading" ? "cancelled" as const : turn.status })),
   };
-  const key = itemKey(normalized.id, clearToken);
+  const key = newItemKey(normalized.id, clearToken);
   const raw = JSON.stringify(normalized);
   storage.setItem(key, raw);
   // If another tab cleared history before or during setItem, remove only this stale item without touching newer chats.
