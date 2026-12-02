@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { loadTs } from "./helpers/load-ts.mjs";
-const { readSavedChats, saveChat, clearSavedChats, mergeConversationTurns, CHAT_HISTORY_KEY, CHAT_ITEM_PREFIX, CHAT_CLEAR_EVENT_KEY } = loadTs("src/features/chat/chat-history.ts");
+const { readSavedChats, saveChat, clearSavedChats, clearAllSavedChats, mergeConversationTurns, CHAT_HISTORY_KEY, CHAT_ITEM_PREFIX, CHAT_CLEAR_EVENT_KEY } = loadTs("src/features/chat/chat-history.ts");
 function storage() {
   const values = new Map();
   return {
@@ -129,4 +129,87 @@ test("paused saveChat does not erase newer chat saved after clear or resurrect d
   const saved = saveChat(racingStorage, chat("stale"), { expectedClearToken: null });
   assert.deepEqual(saved.map((item) => item.id), ["newer"]);
   assert.deepEqual(readSavedChats(disk).map((item) => item.id), ["newer"]);
+});
+
+function limitedStorage(maxKeys) {
+  const values = new Map();
+  return {
+    get length() { return values.size; },
+    key: (index) => [...values.keys()][index] ?? null,
+    getItem: (key) => values.get(key) ?? null,
+    setItem(key, value) {
+      if (!values.has(key) && values.size >= maxKeys) throw new Error("QuotaExceededError");
+      values.set(key, String(value));
+    },
+    removeItem: (key) => values.delete(key),
+  };
+}
+
+test("delete-all still records the clear marker when storage is full, so a late save cannot resurrect the old chat", () => {
+  const disk = limitedStorage(3);
+  saveChat(disk, chat("saved-by-b"));
+  disk.setItem("filler-1", "x");
+  disk.setItem("filler-2", "x");
+  assert.throws(() => disk.setItem(CHAT_CLEAR_EVENT_KEY, "probe"), /Quota/);
+
+  clearAllSavedChats(disk, "clear-1");
+  assert.equal(disk.getItem(CHAT_CLEAR_EVENT_KEY), "clear-1");
+  assert.deepEqual(readSavedChats(disk), []);
+
+  // Tab A still holds the pre-delete epoch (marker was null) and tries to save late.
+  assert.deepEqual(saveChat(disk, chat("voice-from-a"), { expectedClearToken: null }), []);
+  assert.deepEqual(readSavedChats(disk), []);
+});
+
+test("delete-all reports failure when the clear marker cannot be written even after freeing space", () => {
+  const disk = storage();
+  saveChat(disk, chat("one"));
+  const broken = {
+    get length() { return disk.length; },
+    key: (index) => disk.key(index),
+    getItem: (key) => disk.getItem(key),
+    removeItem: (key) => disk.removeItem(key),
+    setItem(key, value) {
+      if (key === CHAT_CLEAR_EVENT_KEY) throw new Error("QuotaExceededError");
+      disk.setItem(key, value);
+    },
+  };
+  assert.throws(() => clearAllSavedChats(broken, "clear-1"), /Quota/);
+});
+
+test("a chat written under an older clear marker is never listed, even while it still sits in storage", () => {
+  const disk = storage();
+  saveChat(disk, chat("stale-from-a"), { expectedClearToken: null });
+  assert.deepEqual(readSavedChats(disk).map((item) => item.id), ["stale-from-a"]);
+  disk.setItem(CHAT_CLEAR_EVENT_KEY, "clear-1");
+  assert.deepEqual(readSavedChats(disk), []);
+  saveChat(disk, chat("new-from-b"), { expectedClearToken: "clear-1" });
+  assert.deepEqual(readSavedChats(disk).map((item) => item.id), ["new-from-b"]);
+});
+
+test("a list opened between a stale write and its cleanup never shows the deleted chat", () => {
+  const disk = storage();
+  let listedDuringRace = null;
+  const racing = {
+    get length() { return disk.length; },
+    key: (index) => disk.key(index),
+    getItem: (key) => disk.getItem(key),
+    removeItem: (key) => disk.removeItem(key),
+    setItem(key, value) {
+      if (key === `${CHAT_ITEM_PREFIX}stale`) {
+        // Tab B deletes everything and saves a new chat while tab A is paused before its write.
+        clearAllSavedChats(disk, "clear-1");
+        saveChat(disk, chat("newer"), { expectedClearToken: "clear-1" });
+        disk.setItem(key, value);
+        // Tab B opens the list right now: the stale item is physically present but must not be listed.
+        listedDuringRace = readSavedChats(disk).map((item) => item.id);
+        return;
+      }
+      disk.setItem(key, value);
+    },
+  };
+  saveChat(racing, chat("stale"), { expectedClearToken: null });
+  assert.deepEqual(listedDuringRace, ["newer"]);
+  assert.deepEqual(readSavedChats(disk).map((item) => item.id), ["newer"]);
+  assert.equal(disk.getItem(`${CHAT_ITEM_PREFIX}stale`), null);
 });

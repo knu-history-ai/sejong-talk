@@ -10,6 +10,8 @@ export interface SavedChat {
   savedAt: string;
   sample: boolean;
   turns: Conversation[];
+  /** Clear-marker value when this chat was written. A different current marker means it was deleted. */
+  clearToken?: string | null;
 }
 export const CHAT_HISTORY_KEY = "sejong-chat-history-v1";
 export const CHAT_ITEM_PREFIX = "sejong-chat-item-";
@@ -68,7 +70,26 @@ export function clearSavedChats(storage: Pick<Storage, "removeItem"> & Partial<P
   storage.removeItem(CHAT_HISTORY_KEY);
 }
 
+/**
+ * Delete-all. The clear marker is what stops other tabs' in-flight saves, so it must really be written.
+ * When storage is full the first write can fail; removing the records frees space for a retry, and a final
+ * sweep drops anything that slipped in before the marker landed. Throws if the marker still cannot be written.
+ */
+export function clearAllSavedChats(storage: Pick<Storage, "setItem" | "removeItem"> & Partial<Pick<Storage, "length" | "key">>, clearToken: string): void {
+  let markerWritten = false;
+  try { storage.setItem(CHAT_CLEAR_EVENT_KEY, clearToken); markerWritten = true; } catch { /* Retried after freeing space. */ }
+  clearSavedChats(storage);
+  if (!markerWritten) storage.setItem(CHAT_CLEAR_EVENT_KEY, clearToken);
+  clearSavedChats(storage);
+}
+
+// A chat written by a tab whose clear marker is no longer current belongs to a conversation that was deleted.
+function belongsToCurrentEpoch(chat: SavedChat, currentMarker: string | null): boolean {
+  return !("clearToken" in chat) || (chat.clearToken ?? null) === currentMarker;
+}
+
 export function readSavedChats(storage: StorageLike): SavedChat[] {
+  const currentMarker = storage.getItem(CHAT_CLEAR_EVENT_KEY);
   const byId = new Map<string, { chat: SavedChat; order: number }>();
   let order = 0;
   const legacyRaw = storage.getItem(CHAT_HISTORY_KEY);
@@ -85,6 +106,7 @@ export function readSavedChats(storage: StorageLike): SavedChat[] {
     byId.set(parsed.id, { chat: parsed, order: order++ });
   }
   return [...byId.values()]
+    .filter((entry) => belongsToCurrentEpoch(entry.chat, currentMarker))
     .sort((a, b) => Date.parse(b.chat.savedAt) - Date.parse(a.chat.savedAt) || b.order - a.order)
     .map((entry) => entry.chat)
     .slice(0, MAX_SAVED_CHATS);
@@ -97,6 +119,8 @@ export function saveChat(storage: StorageLike, chat: SavedChat, options?: { expe
   if (!chat.turns.length) return previous;
   const normalized: SavedChat = {
     ...chat,
+    // Tag the item with the epoch it was written in so readers can ignore it after a delete-all.
+    ...(hasClearGuard ? { clearToken: options.expectedClearToken ?? null } : {}),
     turns: chat.turns.map((turn) => ({ ...turn, status: turn.status === "loading" ? "cancelled" as const : turn.status })),
   };
   const key = itemKey(normalized.id);

@@ -2,7 +2,7 @@
 
 import Image from "next/image";
 import { requestSampleTurn } from "./sample-turn";
-import { CHAT_CLEAR_EVENT_KEY, CHAT_HISTORY_KEY, clearSavedChats, mergeConversationTurns, readSavedChats, saveChat, type Conversation, type OrderedVoiceLine, type SavedChat } from "./chat-history";
+import { CHAT_CLEAR_EVENT_KEY, CHAT_HISTORY_KEY, clearAllSavedChats, mergeConversationTurns, readSavedChats, saveChat, type Conversation, type OrderedVoiceLine, type SavedChat } from "./chat-history";
 import { ChatVoiceButton } from "../voice-input/chat-voice-button";
 import { ChatAnswerAudio } from "../voice-output/chat-answer-audio";
 import { createChatSession, deleteChatSession, requestTurn, cancelTurn } from "./api";
@@ -318,11 +318,10 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     try {
       stopFixedAnswerSpeech();
       await voiceStop.current?.();
-      // Write the clear marker first so concurrent per-item saves roll back, then remove all saved items.
+      // Marker + records are removed together; if storage is full the marker is retried after space is freed.
       const clearToken = crypto.randomUUID();
-      try { window.localStorage.setItem(CHAT_CLEAR_EVENT_KEY, clearToken); chatClearToken.current = clearToken; } catch { /* Records are still removed below. */ }
-      // Clear only chat storage; unrelated browser preferences remain intact.
-      clearSavedChats(window.localStorage);
+      clearAllSavedChats(window.localStorage, clearToken);
+      chatClearToken.current = clearToken;
       cancelAudio.current?.();
       const controller = activeRequest.current;
       activeRequest.current = null;
