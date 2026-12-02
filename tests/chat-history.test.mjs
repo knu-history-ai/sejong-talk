@@ -116,41 +116,41 @@ test("v2 saves can replace a record from the previous per-ID layout", () => {
   assert.deepEqual(readSavedChats(disk).map(({ id, title }) => [id, title]), [[previous.id, "updated"]]);
 });
 
-test("v2 eviction cannot remove an updated revision saved immediately before removeItem", () => {
-  const disk = storage();
-  const clearToken = clearAllSavedChats(disk, "eviction-race");
-  saveChat(disk, chat("shared-id"), { expectedClearToken: clearToken });
-  const previousKey = Array.from({ length: disk.length }, (_, i) => disk.key(i))
-    .find((key) => key.startsWith(CHAT_ITEM_PREFIX));
-  assert.ok(previousKey);
-  for (let i = 0; i < MAX_SAVED_CHATS - 1; i++) {
-    saveChat(disk, { ...chat(`existing-${i}`), savedAt: "2026-10-08T00:00:00Z" });
-  }
-  const update = { ...chat("shared-id"), title: "saved by the other tab", savedAt: "2026-10-10T00:00:00Z" };
-  let interleaved = false;
-  const racing = {
-    ...disk,
-    get length() { return disk.length; },
-    removeItem(key) {
-      if (key === previousKey) {
-        interleaved = true;
-        // Tab A has checked the old value. Tab B updates the same chat before A deletes that key.
-        assert.equal(saveChat(disk, update, { expectedClearToken: clearToken })[0].title, update.title);
-      }
-      disk.removeItem(key);
-    },
-  };
+for (const clearToken of [null, "legacy-clear-uuid", "v2:eviction-race"]) {
+  test(`eviction keeps a simultaneous update with marker ${clearToken}`, () => {
+    const disk = storage();
+    if (clearToken !== null) disk.setItem(CHAT_CLEAR_EVENT_KEY, clearToken);
+    const previousKey = `${CHAT_ITEM_PREFIX}shared-id`;
+    disk.setItem(previousKey, JSON.stringify({ ...legacyChat("shared-id"), clearToken }));
+    for (let i = 0; i < MAX_SAVED_CHATS - 1; i++) {
+      saveChat(disk, { ...chat(`existing-${i}`), savedAt: "2026-10-08T00:00:00Z" });
+    }
+    const update = { ...chat("shared-id"), title: "saved by the other tab", savedAt: "2026-10-10T00:00:00Z" };
+    let interleaved = false;
+    const racing = {
+      ...disk,
+      get length() { return disk.length; },
+      removeItem(key) {
+        if (key === previousKey) {
+          interleaved = true;
+          // Tab A has checked the old value. Tab B updates the same chat before A deletes that key.
+          assert.equal(saveChat(disk, update, { expectedClearToken: clearToken })[0].title, update.title);
+        }
+        disk.removeItem(key);
+      },
+    };
 
-  saveChat(racing, { ...chat("current-tab"), savedAt: "2026-10-09T00:00:00Z" });
+    saveChat(racing, { ...chat("current-tab"), savedAt: "2026-10-09T00:00:00Z" });
 
-  assert.equal(interleaved, true);
-  assert.equal(disk.getItem(previousKey), null);
-  const saved = readSavedChats(disk);
-  assert.deepEqual(saved.slice(0, 2).map(({ id, title }) => [id, title]),
-    [[update.id, update.title], ["current-tab", chat("current-tab").title]]);
-  assert.equal(saved.length, MAX_SAVED_CHATS);
-  assert.equal(disk.length, MAX_SAVED_CHATS + 1);
-});
+    assert.equal(interleaved, true);
+    assert.equal(disk.getItem(previousKey), null);
+    const saved = readSavedChats(disk);
+    assert.deepEqual(saved.slice(0, 2).map(({ id, title }) => [id, title]),
+      [[update.id, update.title], ["current-tab", chat("current-tab").title]]);
+    assert.equal(saved.length, MAX_SAVED_CHATS);
+    assert.equal(disk.length, MAX_SAVED_CHATS + Number(clearToken !== null));
+  });
+}
 
 test("corrupted or unavailable storage fails without overwriting existing records", () => {
   const disk = storage();
@@ -232,7 +232,7 @@ test("paused saveChat does not erase newer chat saved after clear or resurrect d
     getItem: (key) => disk.getItem(key),
     removeItem: (key) => disk.removeItem(key),
     setItem(key, value) {
-      if (key === `${CHAT_ITEM_PREFIX}stale`) {
+      if (key.startsWith(CHAT_ITEM_PREFIX)) {
         // Simulate Tab B clearing "old" and saving "newer" while Tab A is paused right before setItem.
         clearSavedChats(disk);
         disk.setItem(CHAT_CLEAR_EVENT_KEY, "other-tab-clear");
@@ -305,13 +305,15 @@ test("a chat written under an older clear marker is never listed, even while it 
 test("a list opened between a stale write and its cleanup never shows the deleted chat", () => {
   const disk = storage();
   let listedDuringRace = null;
+  let staleKey = null;
   const racing = {
     get length() { return disk.length; },
     key: (index) => disk.key(index),
     getItem: (key) => disk.getItem(key),
     removeItem: (key) => disk.removeItem(key),
     setItem(key, value) {
-      if (key === `${CHAT_ITEM_PREFIX}stale`) {
+      if (key.startsWith(CHAT_ITEM_PREFIX)) {
+        staleKey = key;
         // Tab B deletes everything and saves a new chat while tab A is paused before its write.
         const clearToken = clearAllSavedChats(disk, "clear-1");
         saveChat(disk, { ...chat("stale"), title: "Saved after the clear" }, { expectedClearToken: clearToken });
@@ -326,7 +328,8 @@ test("a list opened between a stale write and its cleanup never shows the delete
   saveChat(racing, chat("stale"), { expectedClearToken: null });
   assert.deepEqual(listedDuringRace, ["Saved after the clear"]);
   assert.deepEqual(readSavedChats(disk).map((item) => item.title), ["Saved after the clear"]);
-  assert.equal(disk.getItem(`${CHAT_ITEM_PREFIX}stale`), null);
+  assert.ok(staleKey);
+  assert.equal(disk.getItem(staleKey), null);
 });
 
 test("upgrading with an existing UUID marker preserves untagged legacy saves and matching tagged saves", () => {
