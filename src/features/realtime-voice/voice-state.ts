@@ -62,6 +62,12 @@ export type VoiceState = {
   lines: VoiceLine[];
   /** 사용자가 답변 도중 끼어든 횟수 (SDK interruption 이벤트 기준) */
   interruptions: number;
+  /** 브라우저가 먼저 사용자 말을 감지해 답변 소리를 줄인 횟수 */
+  localBargeIns: number;
+  /** 줄였지만 엔진 끼어들기 신호가 오지 않아 되돌린 횟수(잘못 감지) */
+  falseLocalBargeIns: number;
+  /** 음성 인식이 "…"로 시작한 사용자 말 수. 엔진이 말 중간부터 받아 적었다는 표시 */
+  truncatedUserTurns: number;
   /** 시험 기록용 시각(ms, performance.now 기준). 원문·키는 넣지 않는다. */
   timing: {
     startedAt: number | null;
@@ -73,6 +79,10 @@ export type VoiceState = {
     lastUserFinalAt: number | null;
     lastAgentAudioAt: number | null;
     lastInterruptionAt: number | null;
+    /** 브라우저가 사용자 말을 감지해 답변 소리를 줄인 시각 */
+    lastLocalBargeInAt: number | null;
+    /** 브라우저 감지 → 엔진 끼어들기 신호까지(ms). 이 사이에 한 말이 잘릴 수 있다. 측정 못 하면 null */
+    lastBargeInDelayMs: number | null;
     /** user_transcript 이벤트 → speaking 모드 이벤트까지(ms). 실제 말 끝·첫 소리 재생 시각이 아님. 측정 못 하면 null */
     lastResponseLatencyMs: number | null;
   };
@@ -87,7 +97,10 @@ export type VoiceEvent =
   | { type: "userFinal"; text: string; at: number }
   | { type: "agentText"; text: string }
   | { type: "mode"; mode: "speaking" | "listening"; at: number }
-  | { type: "interruption"; at: number }
+  /** localBargeInAt: 이 끼어들기 신호와 같은 답변에서 짝이 된 브라우저 감지 시각. 없으면 지연을 재지 않는다. */
+  | { type: "interruption"; at: number; localBargeInAt?: number | null }
+  | { type: "localBargeIn"; at: number }
+  | { type: "localBargeInFalse"; at: number }
   | { type: "endRequested" }
   | { type: "disconnected"; byUser: boolean };
 
@@ -97,6 +110,9 @@ export const initialVoiceState: VoiceState = {
   conversationId: null,
   lines: [],
   interruptions: 0,
+  localBargeIns: 0,
+  falseLocalBargeIns: 0,
+  truncatedUserTurns: 0,
   timing: {
     startedAt: null,
     connectedAt: null,
@@ -105,6 +121,8 @@ export const initialVoiceState: VoiceState = {
     lastUserFinalAt: null,
     lastAgentAudioAt: null,
     lastInterruptionAt: null,
+    lastLocalBargeInAt: null,
+    lastBargeInDelayMs: null,
     lastResponseLatencyMs: null,
   },
 };
@@ -117,6 +135,11 @@ export function isVoiceLive(phase: VoicePhase) {
 
 export function canStartVoice(phase: VoicePhase) {
   return phase === "idle" || phase === "ended" || phase === "error";
+}
+
+/** ElevenLabs 음성 인식은 말 중간부터 받아 적으면 앞에 "…"(또는 "...")를 붙인다. */
+export function isTruncatedTranscript(text: string) {
+  return /^\s*(…|\.\.\.)/.test(text);
 }
 
 export function voiceReducer(state: VoiceState, event: VoiceEvent): VoiceState {
@@ -158,6 +181,7 @@ export function voiceReducer(state: VoiceState, event: VoiceEvent): VoiceState {
         ...state,
         phase: "thinking",
         lines: [...state.lines, { role: "user", text: event.text }],
+        truncatedUserTurns: state.truncatedUserTurns + (isTruncatedTranscript(event.text) ? 1 : 0),
         timing: { ...state.timing, lastUserFinalAt: event.at, lastResponseLatencyMs: null },
       };
     case "agentText":
@@ -167,7 +191,10 @@ export function voiceReducer(state: VoiceState, event: VoiceEvent): VoiceState {
       if (!isVoiceLive(state.phase)) return state;
       if (event.mode === "listening") {
         // 답변 대기 중(thinking)에 SDK가 listening을 다시 알려도 대기 표시를 유지한다.
-        return state.phase === "speaking" ? { ...state, phase: "listening" } : state;
+        // 답변이 엔진 끼어들기 신호 없이 끝났으면, 짝을 찾지 못한 브라우저 감지 시각은 지운다.
+        return state.phase === "speaking"
+          ? { ...state, phase: "listening", timing: { ...state.timing, lastLocalBargeInAt: null } }
+          : state;
       }
       const firstAudio = state.phase !== "speaking";
       const latency =
@@ -184,14 +211,37 @@ export function voiceReducer(state: VoiceState, event: VoiceEvent): VoiceState {
         },
       };
     }
-    case "interruption":
+    case "interruption": {
       if (!isVoiceLive(state.phase)) return state;
       // SDK가 재생을 멈추고 듣기로 돌아간다. 화면도 즉시 '듣는 중'으로 바꾼다.
+      // 지연은 감지기가 이 신호와 짝지은 감지 시각으로만 잰다. 화면 상태에 남은 이전 답변의 감지 시각은 쓰지 않는다.
+      const local = event.localBargeInAt ?? null;
       return {
         ...state,
         phase: "listening",
         interruptions: state.interruptions + 1,
-        timing: { ...state.timing, lastInterruptionAt: event.at },
+        timing: {
+          ...state.timing,
+          lastInterruptionAt: event.at,
+          lastBargeInDelayMs: local !== null ? Math.max(0, Math.round(event.at - local)) : null,
+          lastLocalBargeInAt: null,
+        },
+      };
+    }
+    case "localBargeIn":
+      // 소리만 줄였고 화면 단계는 엔진 신호로 바꾼다(잘못 감지일 수 있음).
+      if (state.phase !== "speaking") return state;
+      return {
+        ...state,
+        localBargeIns: state.localBargeIns + 1,
+        timing: { ...state.timing, lastLocalBargeInAt: event.at },
+      };
+    case "localBargeInFalse":
+      if (!isVoiceLive(state.phase)) return state;
+      return {
+        ...state,
+        falseLocalBargeIns: state.falseLocalBargeIns + 1,
+        timing: { ...state.timing, lastLocalBargeInAt: null },
       };
     case "endRequested":
       if (state.phase === "idle" || state.phase === "ended") return state;

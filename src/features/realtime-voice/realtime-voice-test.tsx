@@ -33,6 +33,7 @@ export function RealtimeVoiceTest() {
       </p>
       <p className="text-sm text-neutral-600">
         상태가 &lsquo;듣는 중&rsquo;으로 바뀐 뒤에 말해 주세요. 스피커와 이어폰으로 각각 시험하면 끼어들 때 앞부분이 빠지는 원인을 나눠 볼 수 있어요.
+        주소 뒤에 <code>?bargein=off</code>를 붙이면 브라우저 먼저 감지를 끄고 비교할 수 있어요.
       </p>
 
       <div className="flex gap-2">
@@ -84,8 +85,17 @@ export function RealtimeVoiceTest() {
         </dd>
         <dt>사용자 메시지 이벤트 → 답변 상태 이벤트</dt>
         <dd>{t.lastResponseLatencyMs !== null ? `${t.lastResponseLatencyMs}ms` : "-"}</dd>
-        <dt>끼어들기 횟수</dt>
+        <dt>끼어들기 횟수 (엔진 신호)</dt>
         <dd>{state.interruptions}</dd>
+        <dt>브라우저가 먼저 감지해 소리를 줄인 횟수</dt>
+        <dd>
+          {state.localBargeIns}
+          {state.falseLocalBargeIns > 0 ? ` (잘못 감지 ${state.falseLocalBargeIns})` : ""}
+        </dd>
+        <dt>브라우저 감지 → 엔진 끼어들기 신호</dt>
+        <dd>{t.lastBargeInDelayMs !== null ? `${t.lastBargeInDelayMs}ms` : "-"}</dd>
+        <dt>앞부분이 잘린 질문 (&ldquo;…&rdquo;로 시작)</dt>
+        <dd>{state.truncatedUserTurns}</dd>
         <dt>대화 ID</dt>
         <dd className="truncate">{state.conversationId ?? "-"}</dd>
       </dl>
