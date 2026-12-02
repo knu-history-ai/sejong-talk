@@ -39,14 +39,6 @@ export function mergeConversationTurns(history: Conversation[], voiceLines: Orde
   return [...history, ...voiceTurns].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
 }
 
-function newItemKey(id: string, clearToken: string | null): string {
-  if (clearToken?.startsWith(VERSIONED_CLEAR_PREFIX)) {
-    // An eviction can only remove the revision it saw, even if another tab has since saved the same chat.
-    return `${CHAT_ITEM_PREFIX}${encodeURIComponent(clearToken)}/revision/${crypto.randomUUID()}`;
-  }
-  return `${CHAT_ITEM_PREFIX}${id}`;
-}
-
 function listItemKeys(storage: Partial<Pick<Storage, "length" | "key">>): string[] {
   if (typeof storage.length !== "number" || typeof storage.key !== "function") return [];
   const keys: string[] = [];
@@ -162,7 +154,8 @@ export function saveChat(storage: StorageLike, chat: SavedChat, options?: { expe
     clearToken,
     turns: chat.turns.map((turn) => ({ ...turn, status: turn.status === "loading" ? "cancelled" as const : turn.status })),
   };
-  const key = newItemKey(normalized.id, clearToken);
+  // An eviction can only remove the revision it saw, even if another tab has since saved the same chat.
+  const key = `${CHAT_ITEM_PREFIX}revision/${crypto.randomUUID()}`;
   const raw = JSON.stringify(normalized);
   storage.setItem(key, raw);
   // If another tab cleared history before or during setItem, remove only this stale item without touching newer chats.
