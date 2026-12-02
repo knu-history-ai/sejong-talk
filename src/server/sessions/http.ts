@@ -1,7 +1,7 @@
 import "server-only";
 import { NextRequest, NextResponse } from "next/server.js";
 import type { CreateSessionResponse, DeleteSessionResponse, ErrorResponse } from "../../contracts/index.ts";
-import { SessionError, isSessionError, type SessionStore, type SessionHandle } from "./store.ts";
+import { SessionError, isSessionError, type SessionStore, type SessionHandle, type SessionSnapshot } from "./store.ts";
 
 export interface SessionHttpConfig {
   origin: string;
@@ -76,7 +76,10 @@ export function requireSession(
   { touch = true }: { touch?: boolean } = {},
 ) {
   checkSessionOrigin(request, config);
-  return store.authenticate(readToken(request, config), touch);
+  const token = readToken(request, config);
+  return config.cookiePath
+    ? store.authenticateBrowserSession(token, request.headers.get("x-sejong-generation"), request.headers.get("x-sejong-session-id"), touch)
+    : store.authenticate(token, touch);
 }
 
 export function sessionErrorResponse(error: unknown, requestId: string | null = null): NextResponse<ErrorResponse> {
@@ -96,7 +99,7 @@ function setCookie(
   });
 }
 
-async function readCreationBody(request: Request): Promise<void> {
+async function readSessionBody(request: Request, message: string): Promise<unknown> {
   if (request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
     throw new SessionError("INVALID_INPUT", 400, "JSON 형식의 시작 요청이 필요합니다.");
   }
@@ -119,32 +122,92 @@ async function readCreationBody(request: Request): Promise<void> {
     const bytes = new Uint8Array(size);
     let offset = 0;
     for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-    const body: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-    if (!body || typeof body !== "object" || Array.isArray(body) ||
-        Object.keys(body).length !== 1 ||
-        !("characterId" in body) || body.characterId !== "sejong") {
-      throw new Error("Only characterId: sejong is supported");
-    }
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as unknown;
   } catch {
-    throw new SessionError("INVALID_INPUT", 400, "현재는 세종과의 대화만 시작할 수 있습니다. 요청 내용을 확인해 주세요.");
+    throw new SessionError("INVALID_INPUT", 400, message);
   } finally {
     reader.releaseLock();
   }
 }
 
+const creationError = "현재는 세종과의 대화만 시작할 수 있습니다. 요청 내용을 확인해 주세요.";
+const previewStartUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+async function readCreationBody(request: Request): Promise<void> {
+  const body = await readSessionBody(request, creationError);
+  if (!body || typeof body !== "object" || Array.isArray(body) ||
+      Object.keys(body).length !== 1 || !("characterId" in body) || body.characterId !== "sejong") {
+    throw new SessionError("INVALID_INPUT", 400, creationError);
+  }
+}
+
+function describeSession(session: SessionSnapshot): CreateSessionResponse {
+  return {
+    status: "created", sessionId: session.sessionId, characterId: session.characterId,
+    expiresAt: new Date(session.expiresAt).toISOString(),
+    intro: "반갑구나. 나 세종에게 궁금한 것을 물어보거라.",
+    suggestedQuestions: ["훈민정음은 왜 만들었나요?", "백성을 위해 어떤 일을 했나요?"],
+  };
+}
+
+type BrowserSessionResponse = { status: "current"; generation: string; session: CreateSessionResponse | null };
+type BrowserStartResponse = CreateSessionResponse & { generation: string };
+
+export async function browserSessionResponse(
+  request: NextRequest, store: SessionStore, config: SessionHttpConfig,
+): Promise<NextResponse<BrowserSessionResponse | ErrorResponse>> {
+  const headers = { "Cache-Control": "no-store" };
+  if (!config.cookiePath) return new NextResponse(null, { status: 404, headers });
+  try {
+    checkSessionOrigin(request, config);
+    const existingToken = readToken(request, config);
+    let state: ReturnType<SessionStore["browserStatus"]>;
+    let token: string | undefined;
+    if (request.method === "POST") {
+      const message = "브라우저 식별자를 확인해 주세요.";
+      const body = await readSessionBody(request, message);
+      if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length !== 1 ||
+          !("bootstrapId" in body) || typeof body.bootstrapId !== "string" || !/^[0-9a-f]{64}$/.test(body.bootstrapId)) {
+        throw new SessionError("INVALID_INPUT", 400, message);
+      }
+      const bootstrapped = store.bootstrapBrowser(body.bootstrapId, existingToken);
+      state = bootstrapped;
+      token = bootstrapped.token;
+    } else {
+      state = store.browserStatus(existingToken);
+    }
+    const response = NextResponse.json<BrowserSessionResponse>({
+      status: "current", generation: state.generation, session: state.session ? describeSession(state.session) : null,
+    }, { headers });
+    if (token) setCookie(response, config, token);
+    return response;
+  } catch (error) {
+    return sessionErrorResponse(error);
+  }
+}
+
 export async function createSessionResponse(
   request: NextRequest, store: SessionStore, config: SessionHttpConfig,
-): Promise<NextResponse<CreateSessionResponse | ErrorResponse>> {
+): Promise<NextResponse<CreateSessionResponse | BrowserStartResponse | ErrorResponse>> {
   try {
     checkSessionOrigin(request, config);
     const id = request.headers.get("x-sejong-start-id");
+    const previousToken = readToken(request, config);
+    if (config.cookiePath) {
+      store.browserStatus(previousToken);
+      if (!id || !previewStartUuid.test(id)) throw new SessionError("INVALID_INPUT", 400, creationError);
+      await readCreationBody(request);
+      const { generation, session } = store.startBrowserSession(previousToken, request.headers.get("x-sejong-generation"), id.toLowerCase());
+      return NextResponse.json<BrowserStartResponse>({ ...describeSession(session), generation }, {
+        status: 201, headers: { "Cache-Control": "no-store" },
+      });
+    }
     const proof = request.headers.get("x-sejong-start-proof");
     const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
     if (request.headers.has("x-sejong-session-recovery") ||
         ((id !== null || proof !== null) && (!id || !proof || !uuid.test(id) || !uuid.test(proof) || id === proof))) {
       throw new SessionError("INVALID_INPUT", 400, "대화 시작 요청 내용을 확인해 주세요.");
     }
-    const previousToken = readToken(request, config);
     let previousSession: SessionHandle | undefined;
     if (previousToken) {
       try {
@@ -162,12 +225,9 @@ export async function createSessionResponse(
     const { token, session } = attempt
       ? store.start(previousToken, attempt, previousSession)
       : store.create(previousToken);
-    const response = NextResponse.json<CreateSessionResponse>({
-      status: "created", sessionId: session.sessionId, characterId: session.characterId,
-      expiresAt: new Date(session.expiresAt).toISOString(),
-      intro: "반갑구나. 나 세종에게 궁금한 것을 물어보거라.",
-      suggestedQuestions: ["훈민정음은 왜 만들었나요?", "백성을 위해 어떤 일을 했나요?"],
-    }, { status: 201, headers: { "Cache-Control": "no-store" } });
+    const response = NextResponse.json<CreateSessionResponse>(describeSession(session), {
+      status: 201, headers: { "Cache-Control": "no-store" },
+    });
     setCookie(response, config, token);
     return response;
   } catch (error) {
@@ -181,11 +241,16 @@ export function deleteSessionResponse(
   try {
     checkSessionOrigin(request, config);
     const target = request.headers.get("x-sejong-session-id");
+    const token = readToken(request, config);
+    if (config.cookiePath) {
+      store.deleteBrowserSession(token, request.headers.get("x-sejong-generation"), target);
+      return NextResponse.json<DeleteSessionResponse>({ status: "deleted" }, { headers: { "Cache-Control": "no-store" } });
+    }
     if (target !== null && !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(target)) {
       throw new SessionError("INVALID_INPUT", 400, "삭제할 대화의 식별자를 확인해 주세요.");
     }
     // Missing/expired cookies and scoped requests for a different session are no-ops.
-    store.revoke(readToken(request, config), target ?? undefined);
+    store.revoke(token, target ?? undefined);
     const response = NextResponse.json<DeleteSessionResponse>(
       { status: "deleted" }, { headers: { "Cache-Control": "no-store" } },
     );

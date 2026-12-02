@@ -28,7 +28,7 @@ test("production HTTP: cookie rotation, cross-route reset, capacity and restart"
     log = "";
     child = spawn(process.execPath, ["node_modules/next/dist/bin/next", "start", "-H", "127.0.0.1", "-p", String(port)], {
       cwd: fileURLToPath(new URL("../../", import.meta.url)),
-      env: { ...process.env, NODE_ENV: "production", APP_ORIGIN: origin, NEXT_TELEMETRY_DISABLED: "1" },
+      env: { ...process.env, NODE_ENV: "production", APP_ORIGIN: origin, NEXT_TELEMETRY_DISABLED: "1", REALTIME_POC_ENABLED: "0" },
       stdio: ["ignore", "pipe", "pipe"],
     });
     child.stdout.on("data", chunk => { log = (log + chunk).slice(-8000); });
@@ -58,6 +58,10 @@ test("production HTTP: cookie rotation, cross-route reset, capacity and restart"
   }
 
   await start();
+  assert.equal((await fetch(origin + "/api/sessions/browser")).status, 404);
+  const bareVoice = await fetch(origin + "/api/realtime-poc/token", { method: "POST", headers: { origin } });
+  assert.equal(bareVoice.status, 503);
+  assert.equal((await bareVoice.json()).code, "REALTIME_POC_DISABLED");
   assert.equal((await create(undefined, "https://foreign.example")).response.status, 403);
   const sessions = [];
   for (let i = 0; i < 5; i++) {

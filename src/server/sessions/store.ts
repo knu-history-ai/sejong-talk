@@ -9,6 +9,8 @@ export const MAX_ACTIVE_SESSIONS = 5;
 export const MAX_COMPLETED_TURNS = 30;
 const MAX_RETIRED_TOKENS = 1000;
 const MAX_START_ATTEMPTS = 1000;
+const MAX_BROWSERS = 1000;
+const BROWSER_RETENTION_MS = 24 * 60 * 60 * 1000;
 const SESSION_ERROR = Symbol.for("sejong.session.error");
 const ERROR_STATUS = { INVALID_INPUT: 400, SESSION_EXPIRED: 401, FORBIDDEN: 403,
   REQUEST_CONFLICT: 409, LIMIT_EXCEEDED: 429, UNAVAILABLE: 503 } as const;
@@ -63,6 +65,12 @@ interface Entry {
   turns: CompletedTurn[];
   timer?: ReturnType<typeof setTimeout>;
 }
+interface BrowserEntry {
+  generation: string;
+  expiresAt: number;
+  sessionKey?: string;
+  lastStart?: { id: string; expected: string };
+}
 interface Options {
   now?: () => number;
   idleTimeoutMs?: number;
@@ -75,6 +83,11 @@ export class SessionStore {
   // Keep token hashes only. Scoped deletion leaves an inert cookie that can start once.
   private readonly retired = new Map<string, { expiresAt: number; canStartAgain: boolean }>();
   private readonly startSecret = randomBytes(32);
+  private readonly browserSecret = randomBytes(32);
+  private readonly browserEpoch = randomUUID();
+  private browserSequence = BigInt(0);
+  private readonly browsers = new Map<string, BrowserEntry>();
+  private readonly browserStarts = new Map<string, number>();
   private readonly starts = new Map<string, {
     originalKey: string | undefined; issuedKey: string; proofHash: string; expiresAt: number;
   }>();
@@ -183,6 +196,115 @@ export class SessionStore {
     return created;
   }
 
+  private nextGeneration(): string {
+    return `${this.browserEpoch}.${++this.browserSequence}`;
+  }
+
+  private browserKey(token: string | undefined): string | undefined {
+    if (!token || !/^v2\.[A-Za-z0-9_-]{43}$/.test(token)) return undefined;
+    return createHash("sha256").update(token).digest("hex");
+  }
+
+  private liveBrowser(key: string | undefined): BrowserEntry | undefined {
+    if (!key) return undefined;
+    const browser = this.browsers.get(key);
+    if (browser && this.now() >= browser.expiresAt) {
+      this.browsers.delete(key);
+      return undefined;
+    }
+    return browser;
+  }
+
+  private requireBrowser(token: string | undefined): BrowserEntry {
+    const browser = this.liveBrowser(this.browserKey(token));
+    if (!browser) throw this.expired();
+    return browser;
+  }
+
+  private renewBrowser(browser: BrowserEntry): void {
+    browser.expiresAt = this.now() + Math.max(BROWSER_RETENTION_MS, this.absoluteTimeoutMs);
+  }
+
+  private currentBrowserSession(browser: BrowserEntry): Entry | undefined {
+    if (!browser.sessionKey) return undefined;
+    const current = this.live(browser.sessionKey);
+    if (!current) {
+      browser.sessionKey = undefined;
+      browser.lastStart = undefined;
+      browser.generation = this.nextGeneration();
+    }
+    return current;
+  }
+
+  bootstrapBrowser(bootstrapId: string, existingToken?: string) {
+    const digest = createHmac("sha256", this.browserSecret).update(bootstrapId).digest("base64url");
+    const token = `v2.${digest}`;
+    const key = this.browserKey(token)!;
+    const existingKey = this.browserKey(existingToken);
+    if (existingKey !== key && this.liveBrowser(existingKey)) throw this.conflict();
+
+    let browser = this.liveBrowser(key);
+    if (!browser) {
+      for (const seen of this.browsers.keys()) this.liveBrowser(seen);
+      if (this.browsers.size >= MAX_BROWSERS) throw this.unavailable();
+      browser = { generation: this.nextGeneration(), expiresAt: 0 };
+      this.browsers.set(key, browser);
+    }
+    this.renewBrowser(browser);
+    return { token, ...this.browserStatus(token) };
+  }
+
+  browserStatus(token: string | undefined) {
+    const browser = this.requireBrowser(token);
+    const active = this.currentBrowserSession(browser);
+    return { generation: browser.generation, session: active ? this.snapshot(active) : null };
+  }
+
+  startBrowserSession(token: string | undefined, expected: string | null, id: string) {
+    const browser = this.requireBrowser(token);
+    const active = this.currentBrowserSession(browser);
+    const previous = browser.lastStart;
+    if (active && previous?.id === id && previous.expected === expected) {
+      return { generation: browser.generation, session: this.snapshot(active) };
+    }
+    if (browser.generation !== expected) throw this.conflict();
+    // Keep a bounded tombstone for changed/expired attempts even when the
+    // caller has since learned a newer generation.
+    const now = this.now();
+    for (const [attempt, expiresAt] of this.browserStarts) {
+      if (now >= expiresAt) this.browserStarts.delete(attempt);
+    }
+    const attempt = `${this.browserKey(token)}:${id}`;
+    if (this.browserStarts.has(attempt)) throw this.conflict();
+    if (this.browserStarts.size >= MAX_START_ATTEMPTS) throw this.unavailable();
+    const created = this.activateSession(browser.sessionKey);
+    this.browserStarts.set(attempt, now + this.absoluteTimeoutMs);
+    browser.sessionKey = this.key(created.token)!;
+    browser.generation = this.nextGeneration();
+    browser.lastStart = { id, expected };
+    this.renewBrowser(browser);
+    return { generation: browser.generation, session: created.session };
+  }
+
+  authenticateBrowserSession(token: string | undefined, generation: string | null, sessionId: string | null, touch: boolean) {
+    const browser = this.requireBrowser(token);
+    const active = this.currentBrowserSession(browser);
+    if (!active || generation !== browser.generation || sessionId !== active.sessionId) throw this.expired();
+    return this.authenticateKey(browser.sessionKey, touch);
+  }
+
+  deleteBrowserSession(token: string | undefined, generation: string | null, sessionId: string | null): void {
+    const browser = this.requireBrowser(token);
+    const active = this.currentBrowserSession(browser);
+    if (!active || generation !== browser.generation || sessionId !== active.sessionId) throw this.conflict();
+    const key = browser.sessionKey!;
+    browser.sessionKey = undefined;
+    browser.lastStart = undefined;
+    browser.generation = this.nextGeneration();
+    this.renewBrowser(browser);
+    this.remove(key, active);
+  }
+
   create(previousToken?: string): { token: string; session: SessionSnapshot } {
     return this.issueSession(previousToken);
   }
@@ -191,17 +313,25 @@ export class SessionStore {
     previousToken: string | undefined, credentials?: { token: string; sessionId: string },
   ): { token: string; session: SessionSnapshot } {
     this.pruneRetired();
-    for (const key of this.sessions.keys()) this.live(key);
     const previousKey = this.key(previousToken);
     const retired = previousKey === undefined ? undefined : this.retired.get(previousKey);
     if (retired && !retired.canStartAgain) throw this.expired();
-    const previous = this.live(previousKey);
     // Fail closed instead of evicting replay protection under excessive churn.
     // Revoking existing sessions can add at most maxSessions extra hashes.
-    if (this.retired.size >= MAX_RETIRED_TOKENS ||
-        (this.sessions.size >= this.maxSessions && !previous)) {
-      throw new SessionError("UNAVAILABLE", 503, "현재 대화 인원이 많습니다. 잠시 후 다시 시작해 주세요.");
-    }
+    if (this.retired.size >= MAX_RETIRED_TOKENS) throw this.unavailable();
+    const created = this.activateSession(previousKey, credentials);
+    if (previousKey) this.retired.set(previousKey, {
+      expiresAt: created.session.createdAt + this.absoluteTimeoutMs, canStartAgain: false,
+    });
+    return created;
+  }
+
+  private activateSession(
+    previousKey: string | undefined, credentials?: { token: string; sessionId: string },
+  ): { token: string; session: SessionSnapshot } {
+    for (const key of this.sessions.keys()) this.live(key);
+    const previous = this.live(previousKey);
+    if (this.sessions.size >= this.maxSessions && !previous) throw this.unavailable();
     // No await between replacing the old session and inserting the new one.
     const token = credentials?.token ?? randomBytes(32).toString("base64url");
     const key = this.key(token)!;
@@ -211,14 +341,16 @@ export class SessionStore {
       lastActivityAt: now, controller: new AbortController(), turns: [],
     };
     if (previous && previousKey) this.remove(previousKey, previous);
-    if (previousKey) this.retired.set(previousKey, { expiresAt: now + this.absoluteTimeoutMs, canStartAgain: false });
     this.sessions.set(key, entry);
     this.scheduleExpiry(key, entry);
     return { token, session: this.snapshot(entry) };
   }
 
   authenticate(token: string | undefined, touch = true): SessionHandle {
-    const key = this.key(token);
+    return this.authenticateKey(this.key(token), touch);
+  }
+
+  private authenticateKey(key: string | undefined, touch: boolean): SessionHandle {
     const entry = this.live(key);
     if (!entry || !key) throw this.expired();
     if (touch) {
@@ -269,6 +401,14 @@ export class SessionStore {
       canStartAgain: expectedSessionId !== undefined,
     });
     this.remove(key, entry);
+  }
+
+  private unavailable(): SessionError {
+    return new SessionError("UNAVAILABLE", 503, "현재 대화 인원이 많습니다. 잠시 후 다시 시작해 주세요.");
+  }
+
+  private conflict(): SessionError {
+    return new SessionError("REQUEST_CONFLICT", 409, "다른 화면에서 대화가 변경되었습니다. 현재 상태를 다시 확인해 주세요.");
   }
 
   private expired(): SessionError {
