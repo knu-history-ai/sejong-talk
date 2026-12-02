@@ -298,7 +298,7 @@ test("a failed IndexedDB clear keeps both the archived chats and the legacy roll
   } finally { await page.close(); }
 });
 
-for (const version of [1, 2, 3]) test(`upgrading a populated v${version} database preserves rows and fences old opens`, async () => {
+for (const version of [1, 2, 3, 4]) test(`upgrading a populated v${version} database preserves rows and fences old opens`, async () => {
   const page = await openTab();
   try {
     const result = await page.evaluate(async version => {
@@ -576,5 +576,379 @@ test("a recovered receipt can cross a clear of its predecessor but not a clear o
     assert.ok(result.recovered.position.order > result.oldClear.clearedThrough);
     assert.deepEqual(result.replay.position, result.recovered.position);
     assert.equal(result.deleted, null);
+  } finally { await page.close(); }
+});
+
+test("a server-confirmed successor reserved before its predecessor finalized recovers exactly once", async () => {
+  const page = await openTab();
+  try {
+    const result = await page.evaluate(async () => {
+      const starts = await archive.prepareArchiveForStart();
+      try {
+        await starts.reserve("A");
+        const candidate = await starts.reserve("B");
+        await starts.reserve("unrelated");
+        const target = await starts.finalize("A");
+        const click = await archive.reserveArchiveOrder();
+        const clear = await archive.beginArchiveDeletion(target.archiveGeneration,
+          { sessionId: "A", generation: "server-A" }, "delete-A", click, target.position);
+        const wrong = await starts.finalize("unrelated", "other");
+        const wrongVisible = archive.successorCutoff(clear, candidate.position, "A", "B", "unrelated-generation");
+        const recovered = await starts.finalize("B", "A");
+        const replay = await starts.finalize("B", "A");
+        const clearedTarget = await starts.finalize("A", "A");
+        await archive.beginArchiveDeletion(clear.generation, { sessionId: "other", generation: "server-other" },
+          "delete-other", await archive.reserveArchiveOrder());
+        const staleGeneration = await starts.finalize("unrelated", "other");
+        return { candidate, target, click, clearedTarget, wrong, wrongVisible, recovered, replay, staleGeneration, clear };
+      } finally { starts.close(); }
+    });
+    assert.ok(result.candidate.position.order < result.target.position.order);
+    assert.ok(result.target.position.order < result.click.order);
+    assert.ok(result.recovered.position.order > result.click.order);
+    assert.equal(result.recovered.archiveGeneration, result.clear.generation);
+    assert.deepEqual(result.replay.position, result.recovered.position);
+    assert.equal(result.wrong, null);
+    assert.equal(result.wrongVisible, undefined);
+    assert.equal(result.clearedTarget, null);
+    assert.equal(result.staleGeneration, null);
+  } finally { await page.close(); }
+});
+
+test("a delayed scoped clear trims shared rows at the click and stale snapshots cannot undo it", async () => {
+  const page = await openTab();
+  const other = await openTab(page.url());
+  try {
+    const state = await page.evaluate(async () => {
+      const starts = await archive.prepareArchiveForStart();
+      try {
+        await starts.reserve("target");
+        await starts.reserve("shared");
+        const target = await starts.finalize("target");
+        const successor = await starts.finalize("shared", "target");
+        const click = await archive.reserveArchiveOrder();
+        return { target, successor, click };
+      } finally { starts.close(); }
+    });
+    const turn = (id, stamp, status = "answered") => ({
+      turnId: id, order: 1, requestId: id + "-request", observedArchiveOrder: stamp,
+      question: id, status, answer: status === "answered" ? { text: id + " answer", sources: [] } : null,
+    });
+    const row = (id, turns) => ({
+      id, title: turns[0].question, turns, savedAt: "2026-12-02T03:00:00Z", sample: false, previousSessionId: "target",
+    });
+    const save = (tab, chat, reservation) => tab.evaluate(({ chat, reservation }) =>
+      archive.saveArchive(chat, reservation.archiveGeneration, reservation.position), { chat, reservation });
+    const old = turn("before click", state.click.order - 1);
+    const loading = turn("same turn", state.click.order, "loading");
+    const completed = turn("same turn", state.click.order);
+    const second = turn("another tab", state.click.order);
+    const generation = state.successor.archiveGeneration;
+    const lateTarget = await other.evaluate(() => archive.reserveArchiveOrder());
+    await save(other, row("target", [second]), { archiveGeneration: generation, position: lateTarget });
+    const pending = await save(other, row("shared", [old, loading]), state.successor);
+    assert.equal(pending.chats.find(chat => chat.id === "shared").turns[1].status, "loading");
+    const clear = await page.evaluate(({ target, click }) =>
+      archive.beginArchiveDeletion(target.archiveGeneration, { generation: "server-target", sessionId: "target" },
+        "click", click, target.position), state);
+    assert.deepEqual(clear.chats.map(chat => chat.id), ["shared"]);
+    assert.deepEqual(clear.chats[0].turns, [loading]);
+    const recovered = await other.evaluate(async () => {
+      const starts = await archive.prepareArchiveForStart();
+      try { return await starts.finalize("shared", "target"); }
+      finally { starts.close(); }
+    });
+    await Promise.all([
+      save(page, row("shared", [old, completed]), state.successor),
+      save(other, row("shared", [second]), recovered),
+    ]);
+    const beforeReplay = await page.evaluate(() => archive.readArchive());
+    await save(other, row("shared", [old, loading]), recovered);
+    await save(page, row("target", [completed]), { archiveGeneration: generation, position: lateTarget });
+    await save(page, row("shared", [turn("invalid generation", state.click.order)]),
+      { ...recovered, archiveGeneration: "different-generation" });
+    await save(page, row("shared", [turn("invalid instance", state.click.order)]),
+      { ...recovered, position: { ...recovered.position, instanceId: "retired-database" } });
+    await page.evaluate(async ({ click, target }) => {
+      await archive.finishArchiveServerDeletion("click");
+      await archive.finishArchiveLegacyDeletion("click");
+      const current = await archive.readArchive();
+      const repeat = await archive.beginArchiveDeletion(current.generation, { sessionId: "target", generation: "server-target" },
+        "click", click, target.position);
+      if (repeat.deletion || repeat.generation !== current.generation) throw Error("replayed a finished click");
+    }, state);
+    await other.reload();
+    await other.addScriptTag({ content: fixture });
+    const final = await other.evaluate(() => archive.readArchive());
+    assert.equal(beforeReplay.revision + 2, final.revision); // Only receipt cleanup wrote metadata.
+    assert.deepEqual(final.chats.map(chat => chat.id), ["shared"]);
+    assert.deepEqual(final.chats[0].turns, [completed, second]);
+    assert.equal(final.chats[0].title, completed.question);
+  } finally { await Promise.all([page.close(), other.close()]); }
+});
+
+test("a reserved deletion keeps its target and first click across abort, reload, and completion", async () => {
+  const page = await openTab();
+  try {
+    const intent = await page.evaluate(async () => {
+      const { generation } = await archive.readArchive();
+      const target = { sessionId: "old", generation: "server-old" };
+      const start = await archive.reserveArchiveOrder();
+      const args = [generation, target, "delete-id", start];
+      const click = await archive.reserveArchiveDeletion(...args);
+      const next = await archive.reserveArchiveOrder();
+      await archive.saveArchive(chat("post-click"), generation, next);
+      const put = IDBObjectStore.prototype.put;
+      let failure;
+      try {
+        IDBObjectStore.prototype.put = function(value, key) {
+          if (this.name === "meta" && key === "archive") throw Error("archive commit failed");
+          return put.apply(this, arguments);
+        };
+        await archive.beginArchiveDeletion(generation, target, "delete-id", click, start);
+      } catch (error) { failure = error.message; }
+      finally { IDBObjectStore.prototype.put = put; }
+      return { args, click, next, failure, afterAbort: await archive.readArchive() };
+    });
+    assert.equal(intent.failure, "archive commit failed");
+    assert.equal(intent.afterAbort.generation, intent.args[0]);
+    await page.reload();
+    await page.addScriptTag({ content: fixture });
+    const result = await page.evaluate(async ({ args, next, click }) => {
+      const [gen, target, id, start] = args;
+      const restored = await archive.readReservedArchiveDeletion(id);
+      const replay = await archive.reserveArchiveDeletion(...args);
+      let rejectedScope = 0;
+      for (const [wrongTarget, wrongStart] of [[{ ...target, generation: "different" }, start], [target, next]]) {
+        try { await archive.reserveArchiveDeletion(gen, wrongTarget, id, wrongStart); }
+        catch { rejectedScope++; }
+      }
+      let rejectedClick = false;
+      try { await archive.beginArchiveDeletion(gen, target, id, next, start); }
+      catch { rejectedClick = true; }
+      const cancelled = await archive.reserveArchiveDeletion(gen, null, "cancelled");
+      await archive.abandonArchiveDeletion(gen, "cancelled");
+      const lateCancel = await archive.beginArchiveDeletion(gen, null, "cancelled", cancelled);
+      const loser = await archive.reserveArchiveDeletion(gen, null, "competing");
+      const cleared = await archive.beginArchiveDeletion(gen, target, id, replay, start);
+      await archive.finishArchiveLegacyDeletion(id);
+      await archive.finishArchiveServerDeletion(id);
+      const replayCompleted = await archive.reserveArchiveDeletion(...args);
+      const alreadyDone = await archive.beginArchiveDeletion(gen, target, id, click, start);
+      const lost = await archive.beginArchiveDeletion(gen, null, "competing", loser);
+      return { restored, replay, rejectedScope, rejectedClick, lateCancel, cleared, replayCompleted, alreadyDone, lost,
+        completed: await archive.readReservedArchiveDeletion(id), cancelled: await archive.readReservedArchiveDeletion("cancelled") };
+    }, intent);
+    assert.deepEqual(result.restored, { expectedGeneration: intent.args[0], target: intent.args[1], id: intent.args[2],
+      targetStart: intent.args[3], position: intent.click });
+    assert.equal(result.completed, null);
+    assert.equal(result.cancelled, null);
+    assert.deepEqual(result.replay, intent.click);
+    assert.equal(result.rejectedScope, 2);
+    assert.equal(result.rejectedClick, true);
+    assert.equal(result.lateCancel.deletion, null);
+    assert.equal(result.lateCancel.generation, intent.args[0]);
+    assert.equal(result.cleared.clearedThrough, intent.click.order);
+    assert.deepEqual(result.cleared.chats.map(chat => chat.id), ["post-click"]);
+    assert.deepEqual(result.replayCompleted, intent.click);
+    assert.equal(result.alreadyDone.deletion, null);
+    assert.deepEqual(result.lost, result.alreadyDone);
+  } finally { await page.close(); }
+});
+
+test("a confirmed successor missing two clears can save from its original tab and recover after reload", async () => {
+  const b = await openTab(), deleter = await openTab(b.url());
+  try {
+    const initial = await b.evaluate(async () => {
+      const starts = await archive.prepareArchiveForStart();
+      try {
+        const confirm = async (id, parent) => {
+          await starts.reserve(id);
+          return starts.finalize(id, parent);
+        };
+        const a1 = await confirm("A1");
+        const a2 = await confirm("A2", "A1");
+        const active = await confirm("B", "A2");
+        const unrelated = await confirm("unrelated", "other");
+        const pending = await starts.reserve("pending");
+        return { a1, a2, active, unrelated, pending };
+      } finally { starts.close(); }
+    });
+    const clear = (sessionId, position) => deleter.evaluate(async ({ sessionId, position }) => {
+      const { generation } = await archive.readArchive();
+      const target = { sessionId, generation: "server-" + sessionId };
+      const id = "clear-" + sessionId;
+      const click = await archive.reserveArchiveDeletion(generation, target, id, position);
+      return archive.beginArchiveDeletion(generation, target, id, click, position);
+    }, { sessionId, position });
+    const first = await clear("A2", initial.a2.position);
+    const last = await clear("A1", initial.a1.position);
+    assert.deepEqual(last.survivingStarts.filter(entry => entry.sessionId === "B"),
+      [{ sessionId: "B", order: initial.active.position.order, generation: initial.active.archiveGeneration }]);
+    assert.ok(first.deletion && last.deletion && last.clearedThrough > first.clearedThrough);
+    // No snapshot, save or finalize in B between the two commits.
+    const result = await b.evaluate(async ({ initial, first, last }) => {
+      const save = (id, owner, orders) => archive.saveArchive({
+        ...chat(id), previousSessionId: "A2", turns: orders.map(order => ({
+          turnId: id + "-" + order, question: id + " " + order, observedArchiveOrder: order,
+          answer: null, status: "cancelled",
+        })),
+      }, owner.archiveGeneration, owner.position);
+      const orders = [first.clearedThrough - 1, first.clearedThrough, last.clearedThrough];
+      await save("B", initial.active, orders);
+      await save("A2", initial.a2, orders);
+      await save("unrelated", initial.unrelated, orders);
+      await save("pending", initial.pending, orders);
+      await save("wrong-row", initial.active, orders);
+      await save("B", { ...initial.active, archiveGeneration: "unknown" }, [last.clearedThrough + 1]);
+      await save("B", { ...initial.active, position: { ...initial.active.position, instanceId: "retired" } }, [last.clearedThrough + 2]);
+      const final = await archive.readArchive();
+      const boundary = (owner, id) => archive.archiveSessionBoundary(final, owner.archiveGeneration, owner.position, id, "A2");
+      return { chats: final.chats, b: boundary(initial.active, "B"), target: boundary(initial.a2, "A2"),
+        unrelated: boundary(initial.unrelated, "unrelated"), wrongRow: boundary(initial.active, "wrong-row") };
+    }, { initial, first, last });
+    assert.deepEqual(result.chats.map(row => [row.id, row.turns.map(t => t.observedArchiveOrder)]),
+      [["B", [last.clearedThrough]]]);
+    assert.deepEqual(result.b, { kind: "trim", through: last.clearedThrough });
+    for (const access of [result.target, result.unrelated, result.wrongRow]) assert.deepEqual(access, { kind: "expired" });
+    await b.reload();
+    await b.addScriptTag({ content: fixture });
+    const recovered = await b.evaluate(async () => {
+      const starts = await archive.prepareArchiveForStart();
+      try {
+        const before = await starts.existing("B");
+        return { rows: (await starts.read()).chats, before, b: await starts.finalize("B", "A2"), a2: await starts.finalize("A2", "A1"),
+          unrelated: await starts.finalize("unrelated", "other"), pending: await starts.finalize("pending", "A1") };
+      } finally { starts.close(); }
+    });
+    assert.deepEqual(recovered.rows, result.chats);
+    assert.equal(recovered.before.archiveGeneration, last.generation);
+    assert.equal(recovered.b?.archiveGeneration, last.generation);
+    assert.equal(recovered.a2, null);
+    assert.equal(recovered.unrelated, null);
+    assert.equal(recovered.pending, null);
+  } finally { await Promise.all([b.close(), deleter.close()]); }
+});
+
+test("a start confirmed after the reserved click survives even without a known predecessor", async () => {
+  const page = await openTab();
+  try {
+    const result = await page.evaluate(async () => {
+      const starts = await archive.prepareArchiveForStart();
+      try {
+        await starts.reserve("old");
+        const old = await starts.finalize("old");
+        await starts.reserve("in-flight");
+        const target = { sessionId: "old", generation: "server-old" };
+        const gen = old.archiveGeneration;
+        const click = await archive.reserveArchiveDeletion(gen, target, "slow", old.position);
+        const active = await starts.finalize("in-flight");
+        const row = { ...chat("in-flight"), turns: [{ ...chat("post-click").turns[0], turnId: "post", observedArchiveOrder: active.position.order }] };
+        await archive.saveArchive(row, active.archiveGeneration, active.position);
+        const clean = await archive.beginArchiveDeletion(gen, target, "slow", click, old.position);
+        const access = archive.archiveSessionBoundary(clean, gen, active.position, "in-flight");
+        const published = await starts.finalize("in-flight");
+        const replay = await starts.finalize("in-flight");
+        return { active, click, clean, access, published, replay };
+      } finally { starts.close(); }
+    });
+    assert.ok(result.active.position.order > result.click.order);
+    assert.deepEqual(result.clean.chats.map(row => row.id), ["in-flight"]);
+    assert.deepEqual(result.access, { kind: "active" });
+    assert.equal(result.published.archiveGeneration, result.clean.generation);
+    assert.deepEqual(result.replay.position, result.published.position);
+  } finally { await page.close(); }
+});
+
+test("34 confirmed transitions preserve ancestry after the 32-entry start cache evicts the middle", async () => {
+  const page = await openTab();
+  try {
+    const result = await page.evaluate(async () => {
+      const starts = await archive.prepareArchiveForStart();
+      try {
+        await starts.reserve("root");
+        await starts.finalize("root");
+        await starts.reserve("A");
+        const target = await starts.finalize("A", "root");
+        await starts.reserve("sibling");
+        const sibling = await starts.finalize("sibling", "root");
+        let parent = "A", active;
+        for (let n = 1; n <= 34; n++) {
+          const session = "successor-" + n;
+          await starts.reserve(session);
+          active = await starts.finalize(session, parent);
+          parent = session;
+        }
+        // A later publication in a different chain must not gain ancestry from its archive ordinal.
+        await starts.reserve("other");
+        const unrelated = await starts.finalize("other");
+        const oldest = await starts.existing("A"), middle = await starts.existing("successor-1");
+        const binding = { sessionId: "A", generation: "server-A" };
+        const click = await archive.reserveArchiveDeletion(target.archiveGeneration, binding, "clear-A", target.position);
+        const clear = await archive.beginArchiveDeletion(target.archiveGeneration, binding, "clear-A", click, target.position);
+        const access = archive.archiveSessionBoundary(clear, active.archiveGeneration, active.position, parent);
+        const otherAccess = archive.archiveSessionBoundary(clear, unrelated.archiveGeneration, unrelated.position, "other");
+        const saved = await archive.saveArchive({ ...chat(parent), turns: [
+          { ...chat("old").turns[0], turnId: "old", observedArchiveOrder: click.order - 1 },
+          { ...chat("new").turns[0], turnId: "new", observedArchiveOrder: click.order },
+        ] }, active.archiveGeneration, active.position);
+        const recovered = await starts.finalize(parent, "successor-33");
+        const nextTarget = { sessionId: "sibling", generation: "server-sibling" };
+        const nextClick = await archive.reserveArchiveDeletion(clear.generation, nextTarget, "clear-sibling", sibling.position);
+        const otherClear = await archive.beginArchiveDeletion(clear.generation, nextTarget, "clear-sibling", nextClick, sibling.position);
+        const branchAccess = archive.archiveSessionBoundary(otherClear, active.archiveGeneration, active.position, parent);
+        return { oldest, middle, through: click.order, access, otherAccess, branchAccess, saved, recovered };
+      } finally { starts.close(); }
+    });
+    assert.equal(result.oldest, null);
+    assert.equal(result.middle, null);
+    assert.deepEqual(result.access, { kind: "trim", through: result.through });
+    assert.deepEqual(result.otherAccess, { kind: "expired" });
+    assert.deepEqual(result.branchAccess, { kind: "expired" });
+    assert.deepEqual(result.saved.chats.map(row => row.turns.map(turn => turn.question)), [["new"]]);
+    assert.equal(result.recovered?.archiveGeneration, result.saved.generation);
+  } finally { await page.close(); }
+});
+
+test("an authentic v4 cutoff recovers the server-confirmed direct successor but not its target", async () => {
+  const page = await openTab();
+  try {
+    const result = await page.evaluate(async () => {
+      const pos = order => ({ instanceId: "original-database", order });
+      await new Promise((resolve, reject) => {
+        const open = indexedDB.open(dbName, 4);
+        open.onerror = () => reject(open.error);
+        open.onupgradeneeded = () => {
+          open.result.createObjectStore("chats", { keyPath: "id" });
+          const meta = open.result.createObjectStore("meta");
+          meta.put({ generation: "after", migrationSkipped: 0, revision: 1, pendingDeletions: [] }, "archive");
+          meta.put(pos(6), "operation-order");
+          meta.put({ generation: "after", position: pos(6), targetSessionId: "A", targetStart: pos(5) }, "clear-cutoff");
+          meta.put([
+            { sessionId: "B", archiveGeneration: "before", position: pos(4) },
+            { sessionId: "A", archiveGeneration: "before", position: pos(5), confirmed: true },
+            { sessionId: "retired", archiveGeneration: "older", position: { instanceId: "retired-db", order: 2 } },
+          ], "accepted-start-positions");
+        };
+        open.onsuccess = () => { open.result.close(); resolve(); };
+      });
+      const starts = await archive.prepareArchiveForStart();
+      try {
+        const existing = await starts.existing("B");
+        const wrong = await starts.finalize("B", "other");
+        const target = await starts.finalize("A", "A");
+        const retired = await starts.finalize("retired", "A");
+        const recovered = await starts.finalize("B", "A");
+        const replay = await starts.finalize("B", "A");
+        return { existing, wrong, target, retired, recovered, replay };
+      } finally { starts.close(); }
+    });
+    assert.equal(result.existing.position.order, 4);
+    assert.equal(result.wrong, null);
+    assert.equal(result.target, null);
+    assert.equal(result.retired, null);
+    assert.equal(result.recovered?.archiveGeneration, "after");
+    assert.ok(result.recovered.position.order > 6);
+    assert.deepEqual(result.recovered.position, result.replay.position);
   } finally { await page.close(); }
 });

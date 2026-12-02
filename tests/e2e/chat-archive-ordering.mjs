@@ -1,41 +1,79 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { cp, mkdtemp, rm, symlink } from "node:fs/promises";
 import { createServer } from "node:net";
+import { createServer as createHttpServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { chromiumRuntime } from "../helpers/browser-audio.mjs";
 
 const prefix = "/sejong-review";
-let app;
+const fixtures = [];
+let sampleFixture;
 let browser;
 let origin;
 let address;
-let directory;
 
-before(async () => {
+// Deliberately distinct Q/A pairs so a stale snapshot or mispaired answer cannot pass.
+const modelTurns = [
+  { question: "첫 질문을 읽어 줄래요?", answer: "첫 질문을 읽었단다." },
+  { question: "다음 질문도 읽어 줄래요?", answer: "다음 질문도 읽었단다." },
+  { question: "방금 질문에 이어 대답해 줄래요?", answer: "방금 질문에 이어 대답하마." },
+];
+const modelPrompts = [];
+const model = createHttpServer(async (req, res) => {
+  try {
+    assert.equal(req.method, "POST");
+    assert.equal(req.url, "/api/generate");
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const { prompt } = JSON.parse(Buffer.concat(chunks).toString());
+    const turn = modelTurns.find(({ question }) => prompt.includes("[사용자 질문]\n" + question + "\n"));
+    assert.ok(turn);
+    modelPrompts.push(prompt);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ response: JSON.stringify({ kind: "conversation", text: turn.answer, factIds: [] }),
+      prompt_eval_count: 20, eval_count: 5 }));
+  } catch { res.writeHead(400); res.end(); }
+});
+
+async function launchFixture(development = false) {
   const root = fileURLToPath(new URL("../../", import.meta.url));
-  directory = await mkdtemp(join(tmpdir(), "sejong-archive-ordering-"));
-  for (const name of ["src", "data", "public", "package.json", "tsconfig.json", "next.config.ts", "postcss.config.mjs"]) {
+  const directory = await mkdtemp(join(tmpdir(), "sejong-archive-ordering-"));
+  const fixture = { directory };
+  fixtures.push(fixture);
+  for (const name of ["src", "data", "public", "tests/fixtures", "package.json", "tsconfig.json", "next.config.ts", "postcss.config.mjs"]) {
     await cp(join(root, name), join(directory, name), { recursive: true });
   }
   await symlink(join(root, "node_modules"), join(directory, "node_modules"), "dir");
   const probe = createServer();
-  await new Promise(resolve => probe.listen(0, "127.0.0.1", resolve));
+  probe.listen(0, "127.0.0.1");
+  await once(probe, "listening");
   const port = probe.address().port;
   await new Promise(resolve => probe.close(resolve));
-  origin = "http://127.0.0.1:" + port;
-  address = origin + prefix + "/realtime-poc?bargein=off";
-  app = spawn(process.execPath, ["node_modules/next/dist/bin/next", "dev", "--webpack", "-H", "127.0.0.1", "-p", String(port)], {
+  const origin = "http://127.0.0.1:" + port;
+  const address = origin + prefix + "/realtime-poc?bargein=off";
+  // Keep the two open documents on a single build while API routes are exercised.
+  const next = "node_modules/next/dist/bin/next";
+  const env = { PATH: process.env.PATH, APP_ORIGIN: origin, NEXT_PUBLIC_SEJONG_BASE_PATH: prefix,
+    NEXT_TELEMETRY_DISABLED: "1", REALTIME_POC_ENABLED: "1" };
+  if (!development) await promisify(execFile)(process.execPath, [next, "build", "--webpack"], { cwd: directory, env, timeout: 120000 });
+  const mode = development ? ["dev", "--webpack"] : ["start"];
+  const app = spawn(process.execPath, [next, ...mode, "-H", "127.0.0.1", "-p", String(port)], {
     cwd: directory,
     detached: true,
     stdio: ["ignore", "pipe", "pipe"],
-    env: { PATH: process.env.PATH, APP_ORIGIN: origin, NEXT_PUBLIC_SEJONG_BASE_PATH: prefix, NEXT_TELEMETRY_DISABLED: "1", REALTIME_POC_ENABLED: "1" },
+    env: { ...env,
+      OLLAMA_BASE_URL: "http://127.0.0.1:" + model.address().port, OLLAMA_MODEL: "qwen3.5:4b-q4_K_M",
+      OLLAMA_MAX_ATTEMPTS: "1", USAGE_DB_PATH: join(directory, "usage.sqlite"),
+      USAGE_PROVIDER_PLANS: JSON.stringify({ "ollama:llm_generation": { mode: "free", maxCostMicros: 0 } }) },
   });
+  fixture.app = app;
   let log = "";
   for (const stream of [app.stdout, app.stderr]) stream.on("data", data => { log = (log + data).slice(-5000); });
   let ready = false;
@@ -44,6 +82,13 @@ before(async () => {
     if (!ready) await delay(250);
   }
   assert.ok(ready, log);
+  return { origin, address };
+}
+
+before(async () => {
+  model.listen(0, "127.0.0.1");
+  await once(model, "listening");
+  ({ origin, address } = await launchFixture());
   const chromium = await chromiumRuntime();
   const executablePath = process.env.SEJONG_BROWSER_EXECUTABLE_PATH;
   browser = await chromium.launch(executablePath ? { executablePath } : { channel: "chrome" });
@@ -52,13 +97,16 @@ before(async () => {
 after(async () => {
   try { await browser?.close(); }
   finally {
-    try {
-      if (app?.pid && app.exitCode === null && app.signalCode === null) {
-        const stopped = once(app, "exit");
-        process.kill(-app.pid, "SIGTERM");
-        await stopped;
-      }
-    } finally { if (directory) await rm(directory, { recursive: true, force: true }); }
+    for (const { app, directory } of fixtures) {
+      try {
+        if (app?.pid && app.exitCode === null && app.signalCode === null) {
+          const stopped = once(app, "exit");
+          process.kill(-app.pid, "SIGTERM");
+          await stopped;
+        }
+      } finally { await rm(directory, { recursive: true, force: true }); }
+    }
+    if (model.listening) await new Promise(resolve => model.close(resolve));
   }
 });
 
@@ -67,13 +115,13 @@ const chat = page => page.getByRole("region", {name:"세종대왕과 이야기�
 const visibleArchive = page => page.getByRole("dialog", {name:"이전 대화", exact:true});
 const isStart = reply => reply.url().endsWith(prefix + "/api/sessions") && reply.request().method() === "POST";
 const isPreparation = reply => reply.url().endsWith(prefix + "/api/sessions/prepare") && reply.request().method() === "POST";
-const api = (context, path, method="GET", {data, generation, sessionId}={}) => context.request.fetch(origin + prefix + path, {
+const api = (context, path, method="GET", {data, generation, sessionId, targetOrigin = origin}={}) => context.request.fetch(targetOrigin + prefix + path, {
   method, data,
-  headers: { "Origin": origin, ...(generation ? {"X-Sejong-Generation":generation} : {}), ...(sessionId ? {"X-Sejong-Session-Id":sessionId} : {}) }
+  headers: { "Origin": targetOrigin, ...(generation ? {"X-Sejong-Generation":generation} : {}), ...(sessionId ? {"X-Sejong-Session-Id":sessionId} : {}) }
 });
 
-async function open(page) {
-  await page.goto(address);
+async function open(page, url = address) {
+  await page.goto(url);
   await waitForHome(page);
 }
 async function waitForHome(page) {
@@ -98,20 +146,37 @@ async function list(page) {
   await button(page,"이전 대화").click();
   return visibleArchive(page);
 }
-async function withContext(fn) {
+async function withContext(fn, fixture = { origin, address }) {
   const context = await browser.newContext();
   context.setDefaultTimeout(9_000);
   await context.addInitScript(() => {
     Object.defineProperty(Navigator.prototype,"locks",{configurable:true,get:()=>undefined});
   });
-  try { await fn(context); }
+  try { await fn(context, fixture.address); }
   finally {
     try {
-      const state = await (await api(context,"/api/sessions/browser")).json();
-      if (state.session) await api(context,"/api/sessions/current","DELETE",{generation:state.generation,sessionId:state.session.sessionId});
+      const targetOrigin = fixture.origin;
+      const state = await (await api(context,"/api/sessions/browser","GET",{targetOrigin})).json();
+      if (state.session) await api(context,"/api/sessions/current","DELETE",{targetOrigin,generation:state.generation,sessionId:state.session.sessionId});
     } catch { /* Preserve the original test failure if a browser process stopped. */ }
     finally { await context.close().catch(() => {}); }
   }
+}
+
+// The application intentionally exposes sample=1 only in development.
+async function withSampleContext(fn) {
+  sampleFixture ??= launchFixture(true);
+  return withContext(fn, await sampleFixture);
+}
+
+async function readArchiveRows() {
+  const read = request => new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  const db = await read(indexedDB.open("sejong-preview:/sejong-review:sejong-chat-archive-v2"));
+  try { return await read(db.transaction("chats").objectStore("chats").getAll()); }
+  finally { db.close(); }
 }
 
 test("an outdated tab cannot expire a newer conversation or change archived records", async () => {
@@ -127,18 +192,14 @@ test("an outdated tab cannot expire a newer conversation or change archived reco
     await start(newer);
     await ask(newer);
     const before = await (await api(context, "/api/sessions/browser")).json();
-    const archivedRows = () => newer.evaluate(async () => {
-      const read = request => new Promise((resolve, reject) => {
-        request.onsuccess = () => resolve(request.result);
-        request.onerror = () => reject(request.error);
-      });
-      const db = await read(indexedDB.open("sejong-preview:/sejong-review:sejong-chat-archive-v2"));
-      try { return await read(db.transaction("chats").objectStore("chats").getAll()); }
-      finally { db.close(); }
-    });
-    const original = await archivedRows();
-    assert.equal(original.length, 1);
-    assert.equal(original[0].turns[0].question, "백성을 위해 어떤 일을 했나요?");
+    const questions = ["백성을 위해 어떤 일을 했나요?", "훈민정음은 왜 만들었나요?"];
+    const original = await newer.evaluate(readArchiveRows);
+    assert.deepEqual(original.map(row => row.turns.map(turn => turn.question)).sort(), questions.map(q => [q]).sort());
+    for (const row of original) {
+      const turn = row.turns[0];
+      assert.equal(turn.status, "answered");
+      assert.match(turn.answer.text, turn.question === questions[0] ? /^백성의 삶을 더 편안하게/ : /^우리말이 중국말과 달라/);
+    }
 
     const rejection = await older.evaluate(async ({ prefix, generation }) => {
       // Send the original tab's request format without a start-version header.
@@ -159,7 +220,7 @@ test("an outdated tab cannot expire a newer conversation or change archived reco
     const after = await (await api(context, "/api/sessions/browser")).json();
     assert.equal(after.generation, before.generation);
     assert.equal(after.session.sessionId, before.session.sessionId);
-    assert.deepEqual(await archivedRows(), original);
+    assert.deepEqual(await newer.evaluate(readArchiveRows), original);
     await ask(newer, "백성을 위해 어떤 일을 했나요?");
     await newer.getByText(/백성의 삶을 더 편안하게/).waitFor();
     await goHome(newer);
@@ -626,14 +687,23 @@ async function cleanupNoticeDoesNotRejectCurrentStart() {
       assert.equal((await (await api(context, "/api/sessions/browser")).json()).generation, active.generation);
       const committed = a.waitForResponse(isStart);
       await a.evaluate(() => window.releaseArchiveDelete());
-      assert.equal((await committed).status(), 201);
+      const response = await committed;
+      assert.equal(response.status(), 201);
+      const replacement = (await response.json()).sessionId;
+      assert.notEqual(replacement, active.session.sessionId);
       await chat(a).waitFor();
-      await ask(a, "백성을 위해 어떤 일을 했나요?");
+      const question = "백성을 위해 어떤 일을 했나요?";
+      await ask(a, question);
       await goHome(a);
       await start(a);
       const records = await list(a);
-      await records.getByRole("button").filter({ hasText: "백성을 위해 어떤 일을 했나요?" }).waitFor();
+      const matches = records.getByRole("button").filter({ hasText: question });
+      await matches.nth(1).waitFor();
+      assert.equal(await matches.count(), 2);
       assert.equal(await records.getByRole("button").filter({ hasText: "훈민정음은 왜 만들었나요?" }).count(), 0);
+      const rows = await a.evaluate(readArchiveRows);
+      assert.deepEqual(rows.map(row => row.id).sort(), [active.session.sessionId, replacement].sort());
+      for (const row of rows) assert.deepEqual(row.turns.map(t => [t.question, t.status]), [[question, "answered"]]);
     } finally { await a.evaluate(() => window.releaseArchiveDelete()); }
   });
 }
@@ -946,37 +1016,37 @@ async function clearReservedDuringCommitCannotEraseNewChat() {
     await open(a);
     await start(a);
     await ask(a);
+    const predecessor = (await (await api(context, "/api/sessions/browser")).json()).session.sessionId;
     const oldHistory = await list(a);
     await button(oldHistory, "모든 대화 기록 삭제").click();
     await open(b);
     const committing = Promise.withResolvers(), continueCommit = Promise.withResolvers();
     await b.route("**/api/sessions", async route => {
       committing.resolve();
-      await continueCommit.promise;
+      await withinPhase(continueCommit.promise, "release of B commit", 45000);
       await route.continue();
     }, { times: 1 });
     try {
       await button(b, "세종대왕 만나기").click();
-      await committing.promise;
-      await holdNextArchiveOpen(a);
-      await button(oldHistory, "모두 삭제하기").click();
-      await a.waitForFunction(() => window.archiveDeleteIsHeld === true);
+      await withinPhase(committing.promise, "B reaching commit before A reserves deletion");
+      await stallConfirmedDeletion(a, b, predecessor);
       continueCommit.resolve();
       await chat(b).waitFor();
-      await ask(b, "백성을 위해 어떤 일을 했나요?");
-      const newer = (await (await api(context, "/api/sessions/browser")).json()).session.sessionId;
-      const deleteResponse = a.waitForResponse(reply => reply.url().endsWith("/api/sessions/current"));
+      const current = await (await api(context, "/api/sessions/browser")).json();
+      const binding = { sessionId: current.session.sessionId, generation: current.generation };
+      const [, first, followup] = modelTurns;
+      await askModel(b, binding, first);
+      const deleteResponse = a.waitForResponse(reply => reply.url().endsWith("/api/sessions/current") && reply.request().method() === "DELETE");
       await a.evaluate(() => window.releaseArchiveDelete());
       assert.equal((await deleteResponse).status(), 409);
-      assert.equal((await (await api(context, "/api/sessions/browser")).json()).session.sessionId, newer);
-      await ask(b);
-      await goHome(b);
+      await a.getByText("모든 대화 기록을 삭제했어요.", { exact: true }).waitFor();
+      await assertCurrent(context, binding);
+      const prompt = await askModel(b, binding, followup);
+      assert.ok(prompt.includes(first.answer), "the model received the first approved answer on the same session");
       await b.reload();
-      await start(b);
-      const records = await list(b);
-      assert.equal(await records.getByRole("button", { name: /훈민정음은 왜 만들었나요/ }).count(), 0);
-      await records.getByRole("button", { name: /백성을 위해 어떤 일을 했나요/ }).click();
-      await records.getByText("훈민정음은 왜 만들었나요?", { exact: true }).waitFor();
+      await waitForHome(b);
+      await assertCurrent(context, binding);
+      await assertArchivedTurns(b, [first, followup]);
     } finally {
       continueCommit.resolve();
       await a.evaluate(() => window.releaseArchiveDelete?.());
@@ -1145,9 +1215,9 @@ async function restoreIdentityForDeletion(keepIdentity) {
 }
 
 test("confirming deletion stops voice before a stalled archive transaction fails", { timeout: 45_000 }, async () => {
-  await withContext(async context => {
+  await withSampleContext(async (context, sampleAddress) => {
     const page = await context.newPage();
-    await page.goto(address + "&sample=1");
+    await page.goto(sampleAddress + "&sample=1");
     await waitForHome(page);
     await start(page);
     await ask(page);
@@ -1403,3 +1473,421 @@ test("a previous-tab clear during the final status check preserves the recovered
 test("an outdated reset shows a reload action and retains the saved conversation", { timeout: 45_000 }, refreshOutdatedConversation);
 test("a missing cookie restores browser identity before retrying the same deletion target", { timeout: 45_000 }, () => restoreIdentityForDeletion(true));
 test("missing credentials keep the deletion pending instead of creating a replacement identity", { timeout: 45_000 }, () => restoreIdentityForDeletion(false));
+
+function withinPhase(promise, phase, ms = 12000) {
+  return Promise.race([promise, delay(ms, undefined, { ref: false }).then(() => {
+    throw new Error("Timed out during " + phase);
+  })]);
+}
+
+// Pause the application's completion callback of the *specific* committed click.
+// No IDB transaction or unrelated archive read is blocked while B proceeds.
+async function stallConfirmedDeletion(a, b, target) {
+  await a.evaluate(target => {
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function(value, key, ...args) {
+      const request = put.call(this, value, key, ...args);
+      const tx = this.transaction;
+      if (this.name !== "meta" || !tx.db.name.endsWith(":sejong-chat-archive-v2")) return request;
+      // v4 reserved only an order in a meta-only transaction. New clients
+      // write the target and unique deletion ID in the same durable reservation.
+      const legacy = tx.db.version === 4 && key === "operation-order" && tx.objectStoreNames.length === 1;
+      const entry = key === "delete-reservations" && value.findLast(e => e.target?.sessionId === target);
+      if (!legacy && !entry) return request;
+      IDBObjectStore.prototype.put = put;
+      const complete = tx.oncomplete;
+      tx.oncomplete = event => {
+        window.heldDelete = { position: legacy ? value : entry.position, id: entry?.id, version: tx.db.version };
+        window.releaseArchiveDelete = () => { window.releaseArchiveDelete = undefined; complete.call(tx, event); };
+      };
+      return request;
+    };
+  }, target);
+  const confirm = button(visibleArchive(a), "모두 삭제하기");
+  assert.ok(await confirm.isVisible(), "Predecessor lost its confirmation before the click: " + await a.locator("main").innerText());
+  await confirm.click();
+  await withinPhase(a.waitForFunction(() => !!window.heldDelete), "committing predecessor deletion reservation");
+  const { position, id, version } = await a.evaluate(() => window.heldDelete);
+  const durable = await b.evaluate(async ({ position, id }) => {
+    const read = req => new Promise((resolve, reject) => {
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    const db = await read(indexedDB.open("sejong-preview:/sejong-review:sejong-chat-archive-v2"));
+    try {
+      const meta = db.transaction("meta").objectStore("meta");
+      const [counter, reservations, cutoff] = await Promise.all([
+        read(meta.get("operation-order")), read(meta.get("delete-reservations")), read(meta.get("clear-cutoff")),
+      ]);
+      return { order: counter.order, instance: counter.instanceId,
+        reservation: reservations?.find(r => r.id === id), alreadyCleared: cutoff?.position.order >= position.order };
+    } finally { db.close(); }
+  }, { position, id });
+  assert.equal(durable.order, position.order);
+  assert.equal(durable.instance, position.instanceId);
+  assert.equal(durable.alreadyCleared, false);
+  if (version !== 4) {
+    assert.ok(id);
+    assert.equal(durable.reservation?.target?.sessionId, target);
+    assert.deepEqual(durable.reservation?.position, position);
+  }
+}
+
+// Lose the reply only after the real session POST has committed. Also lose the
+// automatic lookup so the next user action has to replay the original attempt.
+async function loseCommittedStart(page, beforeCommit = async () => {}) {
+  let lost = false;
+  const commits = [];
+  await page.route("**/api/sessions", async route => {
+    await beforeCommit();
+    const response = await route.fetch();
+    commits.push({ status: response.status(), body: await response.json(), headers: route.request().headers() });
+    lost = true;
+    await route.abort();
+  });
+  await page.route("**/api/sessions/prepare", async route => {
+    if (!lost) return route.continue();
+    lost = false;
+    await route.abort();
+  });
+  return commits;
+}
+
+async function recoverCommittedStart(page, commits) {
+  assert.equal(commits.length, 1);
+  const [commit] = commits;
+  assert.equal(commit.status, 201);
+  const receipt = page.waitForResponse(isPreparation);
+  await button(page, "세종대왕 만나기").click();
+  const response = await receipt;
+  assert.equal(response.status(), 200);
+  const body = await response.json();
+  assert.equal(body.status, "created");
+  assert.equal(body.sessionId, commit.body.sessionId);
+  assert.equal(body.generation, commit.body.generation);
+  const attemptId = commit.headers["x-sejong-start-id"];
+  assert.ok(attemptId);
+  assert.equal(response.request().headers()["x-sejong-start-id"], attemptId);
+  const rejected = page.getByRole("main").getByRole("alert").filter({ hasText: "다른 탭에서 대화 기록을 삭제했어요" });
+  await chat(page).or(rejected).waitFor();
+  assert.equal(await rejected.count(), 0, "UI rejected the same committed attempt after predecessor clear");
+  assert.equal(commits.length, 1);
+  return { sessionId: body.sessionId, generation: body.generation };
+}
+
+async function submitQuestion(page, question) {
+  await page.getByRole("textbox", { name: "이어서 궁금한 점을 물어보세요" }).fill(question);
+  await button(page, "질문 보내기").click();
+}
+
+const turnResponse = reply => reply.url() === origin + prefix + "/api/turns" && reply.request().method() === "POST";
+
+async function verifyModelReply(page, response, binding, turn, modelCallIndex) {
+  assert.equal(response.status(), 200);
+  const request = response.request();
+  assert.equal(request.postDataJSON().text, turn.question);
+  assert.equal(request.headers()["x-sejong-session-id"], binding.sessionId);
+  assert.equal(request.headers()["x-sejong-generation"], binding.generation);
+  const result = await response.json();
+  assert.equal(result.requestId, request.postDataJSON().requestId);
+  assert.equal(result.status, "approved");
+  assert.equal(result.answer.text, turn.answer);
+  assert.equal(modelPrompts.length, modelCallIndex + 1);
+  const prompt = modelPrompts[modelCallIndex];
+  assert.ok(prompt.includes("[사용자 질문]\n" + turn.question + "\n"));
+  await chat(page).locator(".conversation-turn").filter({ hasText: turn.question }).getByText(turn.answer, { exact: true }).waitFor();
+  return prompt;
+}
+
+async function askModel(page, binding, turn) {
+  const before = modelPrompts.length;
+  const [reply] = await Promise.all([page.waitForResponse(turnResponse), submitQuestion(page, turn.question)]);
+  return verifyModelReply(page, reply, binding, turn, before);
+}
+
+async function assertArchivedTurns(b, expected) {
+  const rows = await b.evaluate(readArchiveRows);
+  assert.deepEqual(rows.map(row => row.turns.map(t => ({ question: t.question, answer: t.answer?.text, status: t.status }))),
+    [expected.map(t => ({ ...t, status: "answered" }))]);
+  await start(b); // History is accessible from inside a chat after reload.
+  const archive = await list(b);
+  const entries = archive.locator(".saved-chat-list button");
+  await entries.getByText(expected[0].question, { exact: true }).waitFor();
+  assert.equal(await entries.count(), 1);
+  await entries.click();
+  const articles = archive.getByRole("article");
+  await articles.first().waitFor();
+  assert.deepEqual(await articles.evaluateAll(nodes => nodes.map(node =>
+    [...node.querySelectorAll(".history-message p")].map(p => p.textContent))),
+    expected.map(t => [t.question, t.answer]));
+}
+
+async function assertCurrent(context, binding) {
+  const response = await api(context, "/api/sessions/browser");
+  assert.equal(response.status(), 200);
+  const state = await response.json();
+  assert.equal(state.session?.sessionId, binding.sessionId);
+  assert.equal(state.generation, binding.generation);
+}
+
+test("inverted publication recovers the committed successor after the predecessor clears", { timeout: 60000 }, async () => {
+  await withContext(async context => {
+    const a = await context.newPage(), b = await context.newPage();
+    const allowConfirmation = Promise.withResolvers(), allowCommit = Promise.withResolvers();
+    const confirmHeld = Promise.withResolvers(), commitHeld = Promise.withResolvers();
+    let predecessor;
+    await a.route("**/api/sessions", async route => {
+      const response = await route.fetch();
+      predecessor = (await response.json()).sessionId;
+      await route.fulfill({ response });
+    }, { times: 1 });
+    await a.route("**/api/sessions/browser", async route => {
+      if (!predecessor) return route.continue();
+      const response = await route.fetch();
+      const state = await response.json();
+      if (state.session?.sessionId === predecessor) {
+        confirmHeld.resolve();
+        await withinPhase(allowConfirmation.promise, "release of A confirmation", 45000);
+      }
+      await route.fulfill({ response });
+    });
+    const commits = await loseCommittedStart(b, async () => {
+      commitHeld.resolve();
+      await withinPhase(allowCommit.promise, "release of B commit", 45000);
+    });
+    try {
+      await open(a);
+      await button(a, "세종대왕 만나기").click();
+      await withinPhase(confirmHeld.promise, "A waiting to publish", 12000);
+      assert.equal(await chat(a).isVisible(), false);
+      await open(b);
+      await button(b, "세종대왕 만나기").click();
+      await withinPhase(commitHeld.promise, "B prepared before A publishes", 12000); // B has reserved its start before A publishes.
+      allowConfirmation.resolve();
+      await chat(a).waitFor();
+      const drawer = await list(a);
+      await button(drawer, "모든 대화 기록 삭제").click();
+      allowCommit.resolve();
+      await b.getByRole("main").getByRole("alert").waitFor();
+      const deleted = a.waitForResponse(r => r.request().method() === "DELETE" && r.url().endsWith("/api/sessions/current"));
+      await button(drawer, "모두 삭제하기").click();
+      const rejected = await deleted;
+      assert.equal(rejected.request().headers()["x-sejong-session-id"], predecessor);
+      assert.equal(rejected.status(), 409);
+      await a.getByText("모든 대화 기록을 삭제했어요.", { exact: true }).waitFor();
+      const binding = await recoverCommittedStart(b, commits);
+      assert.notEqual(binding.sessionId, predecessor);
+      await assertCurrent(context, binding);
+      await askModel(b, binding, modelTurns[2]);
+    } finally {
+      allowCommit.resolve();
+      allowConfirmation.resolve();
+    }
+  });
+});
+
+for (const reloadDuringCleanup of [true, false]) test(
+  `direct reload ${reloadDuringCleanup ? "during stalled" : "after"} clear retains exactly the crossing reply and its real follow-up`,
+  { timeout: 60000 }, async () => withContext(async context => {
+    const a = await context.newPage(), b = await context.newPage();
+    await open(a);
+    await start(a);
+    // Seed an explicitly archived predecessor record on both the old and new clients.
+    await ask(a);
+    await goHome(a);
+    await start(a);
+    const predecessor = (await (await api(context, "/api/sessions/browser")).json()).session.sessionId;
+    const drawer = await list(a);
+    await drawer.getByRole("button", { name: /훈민정음은 왜 만들었나요/ }).waitFor();
+    await button(drawer, "모든 대화 기록 삭제").click();
+    await button(drawer, "모두 삭제하기").waitFor();
+    // Hold only the predecessor status lookup to model delayed session observation.
+    const releaseObservation = Promise.withResolvers();
+    await a.route("**/api/sessions/browser", async route => {
+      await withinPhase(releaseObservation.promise, "release of background tab observation", 45000);
+      await route.continue();
+    });
+    const releaseAnswer = Promise.withResolvers(), answerHeld = Promise.withResolvers();
+    try {
+      await open(b);
+      const commits = await loseCommittedStart(b);
+      await button(b, "세종대왕 만나기").click();
+      await b.getByRole("main").getByRole("alert").waitFor();
+      await b.reload();
+      await waitForHome(b);
+      const binding = await recoverCommittedStart(b, commits);
+      assert.notEqual(binding.sessionId, predecessor);
+      await assertCurrent(context, binding);
+      const [old, crossing, followup] = modelTurns;
+      await askModel(b, binding, old);
+      await b.route("**/api/turns", async route => {
+        const response = await route.fetch();
+        answerHeld.resolve();
+        await withinPhase(releaseAnswer.promise, "delivery of held Q2 response", 45000);
+        await route.fulfill({ response });
+      }, { times: 1 });
+      const before = modelPrompts.length;
+      await submitQuestion(b, crossing.question);
+      await withinPhase(answerHeld.promise, "real Q2 server response before delivery", 12000);
+      await stallConfirmedDeletion(a, b, predecessor);
+      const finishClear = async () => {
+        const deleted = a.waitForResponse(r => r.request().method() === "DELETE" && r.url().endsWith("/api/sessions/current"));
+        await a.evaluate(() => window.releaseArchiveDelete());
+        const rejected = await deleted;
+        assert.equal(rejected.status(), 409);
+        assert.equal(rejected.request().headers()["x-sejong-session-id"], predecessor);
+        await a.getByText("모든 대화 기록을 삭제했어요.", { exact: true }).waitFor();
+      };
+      if (!reloadDuringCleanup) {
+        await finishClear();
+        await chat(b).getByText(old.question, { exact: true }).waitFor({ state: "detached" });
+      }
+      const reply = b.waitForResponse(turnResponse);
+      releaseAnswer.resolve(); // Q2's first answer reaches the UI after the delete click.
+      await verifyModelReply(b, await reply, binding, crossing, before);
+      const prompt = await askModel(b, binding, followup);
+      assert.ok(prompt.includes(crossing.question) && prompt.includes(crossing.answer), "Q3 model prompt must contain the approved Q2 exchange");
+      await b.reload(); // No Home, save, reset, or archive drawer action in the successor.
+      await waitForHome(b);
+      if (reloadDuringCleanup) await finishClear();
+      await assertCurrent(context, binding);
+      await b.unroute("**/api/sessions");
+      await assertArchivedTurns(b, [crossing, followup]);
+    } finally {
+      releaseAnswer.resolve();
+      releaseObservation.resolve();
+      await a.evaluate(() => window.releaseArchiveDelete?.());
+    }
+  })
+);
+
+test("direct reload retains a retryable transport failure as a failed archive turn", async () => {
+  await withContext(async context => {
+    const page = await context.newPage();
+    await open(page);
+    await start(page);
+    const { question } = modelTurns[1];
+    await page.route("**/api/turns", route => route.abort("connectionreset"), { times: 1 });
+    await submitQuestion(page, question);
+    const failure = chat(page).locator(".conversation-turn").filter({ hasText: question }).getByRole("alert");
+    const message = "답변을 가져오지 못했어요. 다시 시도해 주세요.";
+    await failure.getByText(message, { exact: true }).waitFor();
+    assert.ok(await button(failure, "다시 시도").isEnabled());
+    await page.reload();
+    await waitForHome(page);
+    const rows = await page.evaluate(readArchiveRows);
+    assert.deepEqual(rows.map(row => row.turns.map(t => [t.question, t.status, t.error?.retryable, t.answer])),
+      [[[question, "failed", true, null]]]);
+    await start(page);
+    const archive = await list(page);
+    await archive.getByRole("button").filter({ hasText: question }).click();
+    await archive.getByRole("article").getByText(message, { exact: true }).waitFor();
+  });
+});
+
+test("a sample chat accepts a new question after a live predecessor clears its old turns", async () => {
+  await withSampleContext(async (context, sampleAddress) => {
+    const live = await context.newPage(), sample = await context.newPage();
+    await Promise.all([open(live, sampleAddress), open(sample, sampleAddress + "&sample=1")]);
+    await Promise.all([live.waitForLoadState("networkidle"), sample.waitForLoadState("networkidle")]);
+    await start(live);
+    await ask(live);
+    await start(sample);
+    await chat(sample).getByText("예시 대화", { exact: true }).waitFor();
+    const oldQuestion = "백성을 위해 어떤 일을 했나요?";
+    await ask(sample, oldQuestion);
+    const drawer = await list(live);
+    await button(drawer, "모든 대화 기록 삭제").click();
+    await button(drawer, "모두 삭제하기").click();
+    await live.getByText("모든 대화 기록을 삭제했어요.", { exact: true }).waitFor();
+    await chat(sample).getByText(oldQuestion, { exact: true }).waitFor({ state: "detached" });
+    assert.equal(await sample.getByRole("dialog", { name: "대화 시간이 만료되었어요" }).count(), 0);
+    const question = "한글은 왜 만들었나요?";
+    await submitQuestion(sample, question);
+    await chat(sample).locator(".conversation-turn").filter({ hasText: question }).getByText(/^우리말이 중국말과 달라/).waitFor();
+    assert.equal(await chat(sample).getByText(oldQuestion, { exact: true }).count(), 0);
+  });
+});
+
+test("a hard reload offers an explicit retry of the original aborted delete without clearing the successor", { timeout: 45000 }, async () => {
+  await withContext(async context => {
+    const a = await context.newPage(), b = await context.newPage();
+    const deletes = [];
+    context.on("request", r => {
+      if (r.method() === "DELETE" && r.url() === origin + prefix + "/api/sessions/current") {
+        deletes.push([r.headers()["x-sejong-session-id"], r.headers()["x-sejong-generation"]]);
+      }
+    });
+    const readDelete = () => a.evaluate(async () => {
+      const read = req => new Promise((resolve, reject) => {
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      const db = await read(indexedDB.open("sejong-preview:/sejong-review:sejong-chat-archive-v2"));
+      try {
+        const meta = db.transaction("meta").objectStore("meta");
+        const [reservations, cutoff] = await Promise.all([read(meta.get("delete-reservations")), read(meta.get("clear-cutoff"))]);
+        return { reservations: reservations ?? [], cutoff };
+      } finally { db.close(); }
+    });
+    await open(a);
+    await start(a);
+    const oldSession = await (await api(context, "/api/sessions/browser")).json();
+    const target = { sessionId: oldSession.session.sessionId, generation: oldSession.generation };
+    await ask(a);
+    await open(b);
+    const drawer = await list(a);
+    await button(drawer, "모든 대화 기록 삭제").click();
+    // Abort the records transaction itself as it writes the scoped cutoff.
+    // The prior reservation transaction has already committed on a separate connection.
+    await a.evaluate(() => {
+      const put = IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put = function(value, key, ...args) {
+        const request = put.call(this, value, key, ...args);
+        if (key === "clear-cutoff" && this.name === "meta" && this.transaction.db.name.endsWith(":sejong-chat-archive-v2")) {
+          IDBObjectStore.prototype.put = put;
+          window.abortedReservation = value.completedReservation;
+          this.transaction.abort();
+        }
+        return request;
+      };
+    });
+    await button(drawer, "모두 삭제하기").click();
+    await drawer.getByRole("alert").filter({ hasText: "삭제를 완료하지 못했어요" }).waitFor();
+    const aborted = await a.evaluate(() => window.abortedReservation);
+    assert.ok(aborted.id);
+    assert.equal(aborted.position.deletionId, aborted.id);
+    assert.deepEqual(aborted.target, target);
+    assert.deepEqual(await readDelete(), { reservations: [aborted], cutoff: undefined });
+    await start(b);
+    const next = await (await api(context, "/api/sessions/browser")).json();
+    const binding = { sessionId: next.session.sessionId, generation: next.generation };
+    assert.notEqual(binding.sessionId, target.sessionId);
+    await askModel(b, binding, modelTurns[1]);
+
+    const cdp = await context.newCDPSession(a);
+    try {
+      await Promise.all([a.waitForNavigation({ waitUntil: "domcontentloaded" }), cdp.send("Page.reload", { ignoreCache: true })]);
+    } finally { await cdp.detach(); }
+    await waitForHome(a);
+    const retry = button(a, "삭제 마무리");
+    await retry.waitFor();
+    assert.deepEqual(deletes, []);
+    assert.deepEqual(await readDelete(), { reservations: [aborted], cutoff: undefined });
+    assert.deepEqual((await a.evaluate(readArchiveRows)).map(row => row.id).sort(), [target.sessionId, binding.sessionId].sort());
+    const response = a.waitForResponse(r => r.request().method() === "DELETE" && r.url() === origin + prefix + "/api/sessions/current");
+    await retry.click();
+    assert.equal((await response).status(), 409);
+    await retry.waitFor({ state: "detached" });
+    assert.deepEqual(deletes, [[target.sessionId, target.generation]]);
+    const confirmed = await readDelete();
+    assert.deepEqual(confirmed.reservations, []);
+    assert.deepEqual(confirmed.cutoff.completedReservation, aborted);
+    assert.deepEqual(confirmed.cutoff.position, aborted.position);
+    assert.equal(confirmed.cutoff.targetSessionId, target.sessionId);
+    await assertCurrent(context, binding);
+    await b.reload();
+    await waitForHome(b);
+    await assertArchivedTurns(b, [modelTurns[1]]);
+  });
+});

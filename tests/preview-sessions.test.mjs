@@ -299,7 +299,7 @@ test("outdated start requests cannot replace an active preview session with the 
   const { cookie, generation } = await bootstrap(h);
   const active = await (await h.start(cookie, generation)).json();
   const handle = h.auth(cookie, active.generation, active.sessionId);
-  for (const version of [null, "1", "2"].filter(value => value !== PREVIEW_START_VERSION)) {
+  for (const version of [null, "1", "2", "3"].filter(value => value !== PREVIEW_START_VERSION)) {
     const attempt = randomUUID();
     const responses = [
       await h.prepare(cookie, active.generation, attempt, {}, version),

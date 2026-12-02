@@ -28,8 +28,31 @@ export function sessionHeaders(binding?: SessionBinding | null): Record<string, 
   return binding ? { "X-Sejong-Session-Id": binding.sessionId, "X-Sejong-Generation": binding.generation } : {};
 }
 
-export function notifyPreview(kind: "archive" | "session") {
-  try { window.localStorage.setItem(kind === "archive" ? archiveChangeKey : APP_SESSION_CHANGE_KEY, browserUuid()); }
+// The target and click boundary live in IndexedDB. This tab only remembers which confirmed action to resume.
+const deletionKey = appStorageKey("unfinished-archive-delete");
+
+export function readDeletionPointer(): string | null {
+  const entry = window.history.state?.[deletionKey];
+  if (typeof entry === "string") return entry;
+  try { return window.sessionStorage.getItem(deletionKey); } catch { return null; }
+}
+
+export function storeDeletionPointer(id: string, finished = false) {
+  try {
+    if (!finished) window.sessionStorage.setItem(deletionKey, id);
+    else if (window.sessionStorage.getItem(deletionKey) === id) window.sessionStorage.removeItem(deletionKey);
+  } catch { /* The navigation entry can still retain the action. */ }
+  try {
+    const state = { ...window.history.state };
+    if (!finished) state[deletionKey] = id;
+    else if (state[deletionKey] === id) delete state[deletionKey];
+    else return;
+    window.history.replaceState(state, "");
+  } catch { /* Session storage can still retain the action. */ }
+}
+
+export function notifyPreview(kind: "archive" | "session" | "turn") {
+  try { window.localStorage.setItem(kind === "session" ? APP_SESSION_CHANGE_KEY : archiveChangeKey, `${kind}:${browserUuid()}`); }
   catch { /* Tab notifications can also use BroadcastChannel. */ }
   if (typeof BroadcastChannel === "undefined") return;
   try {
