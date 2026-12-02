@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { loadTs } from "./helpers/load-ts.mjs";
-const { readSavedChats, saveChat, clearSavedChats, clearAllSavedChats, mergeConversationTurns, CHAT_HISTORY_KEY, CHAT_ITEM_PREFIX, CHAT_CLEAR_EVENT_KEY } = loadTs("src/features/chat/chat-history.ts");
+const { readSavedChats, saveChat, clearSavedChats, clearAllSavedChats, mergeConversationTurns, CHAT_HISTORY_KEY, CHAT_ITEM_PREFIX, CHAT_CLEAR_EVENT_KEY, MAX_SAVED_CHATS } = loadTs("src/features/chat/chat-history.ts");
 function storage() {
   const values = new Map();
   return {
@@ -40,6 +40,65 @@ test("archives keep newest thirty chats and skip empty conversations", () => {
   assert.equal(readSavedChats(disk)[0].id, "30");
   saveChat(disk, { ...chat("empty"), turns: [] });
   assert.equal(readSavedChats(disk)[0].id, "30");
+});
+
+test("mixed writers in the same v2 generation physically retain only the newest thirty items", () => {
+  const disk = storage();
+  const clearToken = clearAllSavedChats(disk, "mixed");
+  for (let i = 0; i < MAX_SAVED_CHATS; i++) {
+    const saved = { ...legacyChat(`old-${i}`), clearToken };
+    disk.setItem(`${CHAT_ITEM_PREFIX}${saved.id}`, JSON.stringify(saved));
+  }
+  for (let i = 0; i < MAX_SAVED_CHATS; i++) {
+    saveChat(disk, { ...chat(`new-${i}`), savedAt: "2026-10-08T00:00:00Z" }, { expectedClearToken: clearToken });
+  }
+
+  const storedKeys = Array.from({ length: disk.length }, (_, i) => disk.key(i))
+    .filter((key) => key.startsWith(CHAT_ITEM_PREFIX));
+  assert.equal(storedKeys.length, MAX_SAVED_CHATS);
+  assert.deepEqual(readSavedChats(disk).map((item) => item.id),
+    Array.from({ length: MAX_SAVED_CHATS }, (_, i) => `new-${MAX_SAVED_CHATS - 1 - i}`));
+});
+
+test("retention removes all copies of evicted IDs and keeps the newest copy of a retained ID", () => {
+  const disk = storage();
+  const clearToken = clearAllSavedChats(disk, "duplicates");
+  saveChat(disk, chat("evicted"));
+  saveChat(disk, { ...chat("retained"), title: "older copy" });
+  disk.setItem(`${CHAT_ITEM_PREFIX}evicted`, JSON.stringify({ ...legacyChat("evicted"), clearToken }));
+  const newest = { ...legacyChat("retained"), title: "newest copy", savedAt: "2026-10-10T00:00:00Z", clearToken };
+  disk.setItem(`${CHAT_ITEM_PREFIX}retained`, JSON.stringify(newest));
+  for (let i = 0; i < MAX_SAVED_CHATS + 3; i++) {
+    const saved = { ...legacyChat(`overflow-${i}`), savedAt: "2026-10-08T00:00:00Z", clearToken };
+    disk.setItem(`${CHAT_ITEM_PREFIX}${saved.id}`, JSON.stringify(saved));
+  }
+
+  const result = saveChat(disk, { ...chat("new"), savedAt: "2026-10-09T00:00:00Z" });
+  assert.equal(disk.length, MAX_SAVED_CHATS + 1); // Includes the clear marker.
+  assert.deepEqual(result[0], newest);
+  assert.deepEqual(readSavedChats(disk), result);
+  assert.equal(disk.getItem(`${CHAT_ITEM_PREFIX}evicted`), null);
+  assert.equal(disk.getItem(`${CHAT_ITEM_PREFIX}retained`), JSON.stringify(newest));
+});
+
+test("retention counts a compatible write made while the current tab is saving", () => {
+  const disk = storage();
+  const clearToken = clearAllSavedChats(disk, "concurrent");
+  for (let i = 0; i < MAX_SAVED_CHATS; i++) saveChat(disk, chat(`existing-${i}`));
+  const concurrent = { ...legacyChat("other-tab"), savedAt: "2026-10-08T00:00:00Z", clearToken };
+  const racing = {
+    ...disk,
+    get length() { return disk.length; },
+    setItem(key, value) {
+      disk.setItem(`${CHAT_ITEM_PREFIX}${concurrent.id}`, JSON.stringify(concurrent));
+      disk.setItem(key, value);
+    },
+  };
+
+  const result = saveChat(racing, { ...chat("current-tab"), savedAt: "2026-10-09T00:00:00Z" });
+  assert.equal(disk.length, MAX_SAVED_CHATS + 1);
+  assert.deepEqual(result.slice(0, 2).map((item) => item.id), ["current-tab", "other-tab"]);
+  assert.deepEqual(readSavedChats(disk), result);
 });
 test("corrupted or unavailable storage fails without overwriting existing records", () => {
   const disk = storage();
