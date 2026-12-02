@@ -1,9 +1,12 @@
 import { appPath } from "../../lib/app-scope";
-import type { CreateSessionResponse, TurnRequest, TurnResponse } from "@/contracts";
+import type { CreateSessionResponse, SessionId, TurnRequest, TurnResponse } from "@/contracts";
 
-async function send(url: string, method: string, body?: unknown, signal?: AbortSignal) {
+async function send(url: string, method: string, { body, signal, headers }: {
+  body?: unknown; signal?: AbortSignal; headers?: Record<string, string>;
+} = {}) {
   const response = await fetch(appPath(url), { method, credentials: "same-origin", cache: "no-store", signal,
-    ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
+    headers: body === undefined ? headers : { "Content-Type": "application/json", ...headers },
+    body: body === undefined ? undefined : JSON.stringify(body),
   });
   const result = await response.json();
   if (!result || typeof result.status !== "string") throw new Error("Invalid API response");
@@ -12,16 +15,18 @@ async function send(url: string, method: string, body?: unknown, signal?: AbortS
 }
 
 export async function createChatSession(): Promise<CreateSessionResponse> {
-  const result = await send("/api/sessions", "POST", { characterId: "sejong" });
+  const result = await send("/api/sessions", "POST", { body: { characterId: "sejong" } });
   if (result.status !== "created") throw new Error(result.message ?? "대화를 시작하지 못했어요.");
   return result;
 }
-export async function deleteChatSession() {
-  const result = await send("/api/sessions/current", "DELETE");
+export async function deleteChatSession(sessionId: SessionId) {
+  const result = await send("/api/sessions/current", "DELETE", {
+    headers: { "x-sejong-session-id": sessionId },
+  });
   if (result.status !== "deleted") throw new Error(result.message ?? "대화를 초기화하지 못했어요.");
 }
 export async function requestTurn(request: TurnRequest, signal: AbortSignal): Promise<TurnResponse> {
-  const result = await send("/api/turns", "POST", request, signal);
+  const result = await send("/api/turns", "POST", { body: request, signal });
   // Authentication may fail before the server can read a request ID.
   if (result.status === "failed" && result.requestId === null) result.requestId = request.requestId;
   if (result.requestId !== request.requestId || !["approved", "failed", "cancelled"].includes(result.status)) throw new Error("Invalid turn response");

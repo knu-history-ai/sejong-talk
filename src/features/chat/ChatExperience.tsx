@@ -45,6 +45,7 @@ function makeFixedTurn(question: string): Conversation | null {
 export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = false }: { voiceModeEnabled?: boolean; voiceConfigured?: boolean } = {}) {
   const [starting, setStarting] = useState(false);
   const startingRef = useRef(false);
+  const sessionIdRef = useRef<string | null>(null);
   const [intro, setIntro] = useState(welcome);
   const [recommended, setRecommended] = useState(suggestions);
   const requestIdRef = useRef<string | null>(null);
@@ -320,16 +321,15 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     setStarting(true);
     setDeleting(true);
     setArchiveError("");
+    const sessionToDelete = sessionIdRef.current;
     const sessionMarkerBeforeDelete = readSessionChangeMarker();
     try {
       stopFixedAnswerSpeech();
       await voiceStop.current?.();
       // Marker + records are removed together; if storage is full the marker is retried after space is freed.
-      const clearToken = crypto.randomUUID();
       let storageCleared = false;
       try {
-        clearAllSavedChats(window.localStorage, clearToken);
-        chatClearToken.current = clearToken;
+        chatClearToken.current = clearAllSavedChats(window.localStorage, crypto.randomUUID());
         storageCleared = true;
       } catch {
         // Even if localStorage is full, still revoke the server session below.
@@ -357,10 +357,11 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       setAutoListen(false);
       setSpeed(1);
       setNotice("");
-      // Skip revoking if another tab already created a replacement session while deleteAllChats was in progress.
+      // The marker skips a known replacement. The server also checks the ID if
+      // the new cookie arrived before the replacement tab could write its marker.
       const sessionChanged = readSessionChangeMarker() !== sessionMarkerBeforeDelete;
-      if (!sessionChanged) {
-        try { await deleteChatSession(); }
+      if (sessionToDelete && !sessionChanged) {
+        try { await deleteChatSession(sessionToDelete); }
         catch {
           setArchiveError(storageCleared
             ? "브라우저 기록은 삭제했지만 서버 세션 정리에 실패했어요. 전체 삭제를 다시 시도해 주세요."
@@ -372,6 +373,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
         setArchiveError("기록을 삭제하지 못했어요. 브라우저 저장 공간 설정을 확인하고 다시 시도해 주세요.");
         return;
       }
+      sessionIdRef.current = null;
       setDeleteConfirm(false);
       setHistoryOpen(false);
       setStarted(false);
@@ -391,6 +393,14 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     catch { /* Local storage may be unavailable; the active API session still works. */ }
   }
 
+  async function startServerSession() {
+    const session = await createChatSession();
+    sessionIdRef.current = session.sessionId;
+    setIntro(session.intro);
+    setRecommended(session.suggestedQuestions);
+    notifySessionChange();
+  }
+
   async function reset() {
     if (startingRef.current) return;
     const generation = clearGeneration.current;
@@ -403,13 +413,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     setStarting(true);
     cancelAnswer();
     try {
-      if (!showSamples) {
-        await deleteChatSession();
-        notifySessionChange();
-        const session = await createChatSession();
-        setIntro(session.intro);
-        setRecommended(session.suggestedQuestions);
-      }
+      if (!showSamples) await startServerSession();
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "새 대화를 시작하지 못했어요.");
       setResetOpen(false);
@@ -435,8 +439,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     startingRef.current = true; setStarting(true); setNotice("");
     const sample = process.env.NODE_ENV === "development" && new URLSearchParams(window.location.search).get("sample") === "1";
     try {
-      if (!sample) { const session = await createChatSession(); setIntro(session.intro); setRecommended(session.suggestedQuestions); }
-      if (!sample) notifySessionChange();
+      if (!sample) await startServerSession();
       setHistoryState([]);
       voiceLinesRef.current = []; nextOrder.current = 0;
       setVoiceLines([]);

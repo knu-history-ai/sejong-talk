@@ -38,7 +38,7 @@ function network() {
   }
   async function fetch(url, options) {
     const call = {
-      url, method: options.method, signal: options.signal,
+      url, method: options.method, signal: options.signal, headers: options.headers,
       body: options.body === undefined ? undefined : JSON.parse(options.body),
     };
     calls.push(call);

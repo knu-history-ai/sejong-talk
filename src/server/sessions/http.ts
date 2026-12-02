@@ -138,7 +138,7 @@ export async function createSessionResponse(
       try {
         previousSession = store.authenticate(previousToken, false);
       } catch (error) {
-        // A cookie that was already expired at arrival may start a fresh session.
+        // The store decides if an inactive cookie can start a fresh session.
         if (!isSessionError(error) || error.code !== "SESSION_EXPIRED") throw error;
       }
     }
@@ -165,12 +165,17 @@ export function deleteSessionResponse(
 ): NextResponse<DeleteSessionResponse | ErrorResponse> {
   try {
     checkSessionOrigin(request, config);
-    // Idempotent reset: missing/expired cookies are already deleted.
-    store.revoke(readToken(request, config));
+    const target = request.headers.get("x-sejong-session-id");
+    if (target !== null && !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(target)) {
+      throw new SessionError("INVALID_INPUT", 400, "삭제할 대화의 식별자를 확인해 주세요.");
+    }
+    // Missing/expired cookies and scoped requests for a different session are no-ops.
+    store.revoke(readToken(request, config), target ?? undefined);
     const response = NextResponse.json<DeleteSessionResponse>(
       { status: "deleted" }, { headers: { "Cache-Control": "no-store" } },
     );
-    setCookie(response, config, "", true);
+    // A scoped response may arrive after a newer tab has installed its cookie.
+    if (target === null) setCookie(response, config, "", true);
     return response;
   } catch (error) {
     return sessionErrorResponse(error);
