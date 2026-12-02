@@ -21,6 +21,7 @@ import { canStartVoice, createVoiceCloseScope, VOICE_ERROR_MESSAGES, type VoiceC
 type IconName = "arrow" | "clock" | "plus" | "close" | "mic" | "send" | "speaker" | "document" | "chevron" | "info";
 
 const suggestions = ["한글은 왜 만들었나요?", "백성을 위해 어떤 일을 했나요?", "장영실은 어떤 사람인가요?"];
+const archiveAlreadyCleared = "다른 탭에서 기록을 삭제했어요. 현재 목록을 확인한 뒤 다시 선택해 주세요.";
 type DeleteIntent = { id: string; archiveGeneration: string; target: SessionBinding | null; targetStart?: ArchivePosition; confirmation?: ArchivePosition };
 
 const welcome = "만나서 반갑구나. 내게 궁금한 것이 있느냐? 한글부터 조선의 일상까지, 함께 이야기해 보자꾸나.";
@@ -505,6 +506,16 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     setSavedChats(candidate.chats);
     setDeletionsPending(candidate.pendingDeletions.length > 0);
     setSelectedChat(selected => selected && candidate.chats.find(chat => chat.id === selected.id) || null);
+    const intent = deleteIntent.current;
+    if (intent && intent.archiveGeneration !== candidate.generation) {
+      deleteIntent.current = null;
+      setDeleteConfirm(false);
+      forgetDeleteClick(intent.id);
+      if (!candidate.pendingDeletions.some(deletion => deletion.id === intent.id)) {
+        setSelectedChat(null);
+        setArchiveError(archiveAlreadyCleared);
+      }
+    }
     const active = previewTranscript.current;
     if (active) {
       const access = archiveSessionBoundary(candidate, active.archiveGeneration, active.start, active.id, active.previousSessionId);
@@ -658,14 +669,27 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       stopFixedAnswerSpeech();
       if (questionMode === "voice") void voiceStop.current?.();
       storeDeletionPointer(intent.id);
-      intent.confirmation ??= await reserveArchiveDeletion(intent.archiveGeneration, intent.target, intent.id, intent.targetStart);
+      const confirmation = intent.confirmation ?? await reserveArchiveDeletion(intent.archiveGeneration, intent.target, intent.id, intent.targetStart);
+      if (!confirmation) {
+        // A background tab may miss the notification until it confirms the stale dialog.
+        forgetDeleteClick(intent.id);
+        deleteIntent.current = null;
+        setDeleteConfirm(false);
+        setSelectedChat(null);
+        setArchiveError(archiveAlreadyCleared);
+        try { applyArchiveSnapshot(await readArchive()); }
+        catch { setArchiveError("다른 탭에서 기록을 삭제했어요. 현재 목록을 불러오려면 다시 열어 주세요."); }
+        return;
+      }
+      intent.confirmation = confirmation;
       const result = await beginArchiveDeletion(intent.archiveGeneration, intent.target, intent.id, intent.confirmation, intent.targetStart);
-      applyArchiveSnapshot(result);
       forgetDeleteClick(intent.id);
       deleteIntent.current = null;
       setDeleteConfirm(false);
+      applyArchiveSnapshot(result);
       if (!result.deletion) {
-        setArchiveError("다른 탭에서 기록을 삭제했어요. 현재 목록을 확인한 뒤 다시 선택해 주세요.");
+        setSelectedChat(null);
+        setArchiveError(archiveAlreadyCleared);
         return;
       }
       recordsDeleted = true;
@@ -682,7 +706,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       else setNotice(completion === "done" ? "모든 대화 기록을 삭제했어요." : "기록을 삭제했어요. 남은 정리는 ‘삭제 마무리’에서 다시 시도할 수 있어요.");
     } catch {
       if (recordsDeleted) setNotice("기록을 삭제했어요. 남은 정리는 ‘삭제 마무리’에서 다시 시도할 수 있어요.");
-      else {
+      else if (deleteIntent.current === intent) {
         if (intent.confirmation) setUnfinishedClick(intent.id);
         setArchiveError("삭제를 완료하지 못했어요. 저장 상태를 확인하고 다시 시도해 주세요.");
       }

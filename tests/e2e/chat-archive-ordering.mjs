@@ -1891,3 +1891,158 @@ test("a hard reload offers an explicit retry of the original aborted delete with
     await assertArchivedTurns(b, [modelTurns[1]]);
   });
 });
+
+async function startWithBinding(page) {
+  const [response] = await Promise.all([page.waitForResponse(isStart), start(page)]);
+  assert.equal(response.status(), 201);
+  const { sessionId, generation } = await response.json();
+  assert.ok(sessionId && generation);
+  return { sessionId, generation };
+}
+
+async function assertSavedExchanges(page, expected) {
+  const rows = await page.evaluate(readArchiveRows);
+  const actual = rows.map(row => [row.id, row.turns.map(t => [t.question, t.answer?.text, t.status])]);
+  const wanted = expected.map(([binding, turn]) => [binding.sessionId, [[turn.question, turn.answer, "answered"]]]);
+  const byId = ([left], [right]) => left.localeCompare(right);
+  assert.deepEqual(actual.sort(byId), wanted.sort(byId));
+}
+
+const isSessionDelete = request => request.method() === "DELETE" && request.url() === origin + prefix + "/api/sessions/current";
+
+async function finishPredecessorClear(page, binding, confirm) {
+  const [response] = await Promise.all([page.waitForResponse(r => isSessionDelete(r.request())), confirm()]);
+  const headers = response.request().headers();
+  assert.equal(headers["x-sejong-session-id"], binding.sessionId);
+  assert.equal(headers["x-sejong-generation"], binding.generation);
+  assert.equal(response.status(), 409);
+  await page.getByText("모든 대화 기록을 삭제했어요.", { exact: true }).waitFor();
+}
+
+test("a confirmed clear retains the answered session after 32 empty starts evict its start receipt", { timeout: 90000 }, () => withContext(async context => {
+  const a = await context.newPage(), b = await context.newPage();
+  const [old, saved, followup] = modelTurns;
+  await open(a);
+  const target = await startWithBinding(a);
+  await askModel(a, target, old);
+  const drawer = await list(a);
+  await button(drawer, "모든 대화 기록 삭제").click();
+  await open(b);
+  try {
+    await stallConfirmedDeletion(a, b, target.sessionId);
+    const answered = await startWithBinding(b);
+    await askModel(b, answered, saved);
+    await goHome(b);
+    const emptyStarts = [];
+    for (let i = 0; i < 32; i++) {
+      emptyStarts.push(await startWithBinding(b));
+      if (i < 31) await goHome(b);
+    }
+    const latest = emptyStarts.at(-1);
+    const emptyIds = emptyStarts.map(start => start.sessionId);
+    assert.equal(new Set([target.sessionId, answered.sessionId, ...emptyIds]).size, 34);
+    const retainedIds = await b.evaluate(async () => {
+      const read = req => new Promise((resolve, reject) => {
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      const db = await read(indexedDB.open("sejong-preview:/sejong-review:sejong-chat-archive-v2"));
+      try {
+        const positions = await read(db.transaction("meta").objectStore("meta").get("accepted-start-positions"));
+        return positions.map(entry => entry.sessionId);
+      } finally { db.close(); }
+    });
+    assert.deepEqual(retainedIds.toSorted(), emptyIds.toSorted(), "only the 32 empty starts remain in the receipt cache");
+    await assertSavedExchanges(b, [[target, old], [answered, saved]]);
+    await finishPredecessorClear(a, target, () => a.evaluate(() => window.releaseArchiveDelete()));
+    await assertCurrent(context, latest);
+    await assertSavedExchanges(b, [[answered, saved]]);
+    await askModel(b, latest, followup);
+    await b.reload();
+    await waitForHome(b);
+    await assertCurrent(context, latest);
+    await assertSavedExchanges(b, [[answered, saved], [latest, followup]]);
+    await start(b);
+    const archive = await list(b);
+    for (const turn of [saved, followup]) {
+      await archive.getByRole("button").filter({ hasText: turn.question }).click();
+      const article = archive.getByRole("article");
+      await article.getByText(turn.answer, { exact: true }).waitFor();
+      assert.equal(await article.count(), 1);
+      assert.equal(await article.getByText(turn.question, { exact: true }).count(), 1);
+      await button(archive, "목록으로").click();
+    }
+    assert.equal(await archive.locator(".saved-chat-list button").count(), 2);
+  } finally { await a.evaluate(() => window.releaseArchiveDelete?.()); }
+}));
+
+for (const withheld of [false, true]) test(
+  `overlapping clear confirmations: ${withheld ? "a stale confirm click refreshes the drawer" : "the incoming snapshot dismisses the second confirmation"}`,
+  { timeout: 45000 }, () => withContext(async context => {
+    const a = await context.newPage(), b = await context.newPage();
+    const [old, before, followup] = modelTurns;
+    const deletes = [];
+    context.on("request", req => {
+      if (isSessionDelete(req)) deletes.push([req.headers()["x-sejong-session-id"], req.headers()["x-sejong-generation"]]);
+    });
+    if (withheld) await b.addInitScript(() => {
+      // Use the app's storage-event fallback and hold notification/resume reads only
+      // while the background tab still displays its original confirmation.
+      Object.defineProperty(window, "BroadcastChannel", { configurable: true, value: undefined });
+      window.addEventListener("storage", event => {
+        if (window.holdClearNotice && event.key?.endsWith(":sejong-archive-change")) {
+          if (event.newValue?.startsWith("archive:")) window.sawWithheldClear = true;
+          event.stopImmediatePropagation();
+        }
+      }, true);
+      window.addEventListener("focus", event => {
+        if (window.holdClearNotice) event.stopImmediatePropagation();
+      }, true);
+    });
+    await open(a);
+    const target = await startWithBinding(a);
+    await askModel(a, target, old);
+    const first = await list(a);
+    await button(first, "모든 대화 기록 삭제").click();
+    await button(first, "모두 삭제하기").waitFor();
+
+    const resume = Promise.withResolvers();
+    await a.route("**/api/sessions/browser", async route => {
+      await withinPhase(resume.promise, "release predecessor session observation", 35000);
+      await route.continue().catch(() => {});
+    });
+    try {
+      await open(b);
+      const active = await startWithBinding(b);
+      assert.notEqual(active.sessionId, target.sessionId);
+      await askModel(b, active, before);
+      const second = await list(b);
+      for (const turn of [old, before]) await second.getByRole("button").filter({ hasText: turn.question }).waitFor();
+      await button(second, "모든 대화 기록 삭제").click();
+      const confirm = button(second, "모두 삭제하기");
+      await confirm.waitFor();
+      if (withheld) await b.evaluate(() => { window.holdClearNotice = true; });
+      await finishPredecessorClear(a, target, () => button(first, "모두 삭제하기").click());
+      if (withheld) {
+        await b.waitForFunction(() => window.sawWithheldClear);
+        assert.ok(await confirm.isVisible());
+        assert.equal(await second.locator(".saved-chat-list button").count(), 2);
+        await confirm.click();
+      }
+      await second.getByText("보관된 대화가 없어요", { exact: true }).waitFor();
+      await confirm.waitFor({ state: "detached" });
+      await second.getByRole("alert").filter({ hasText: /다른 (탭|화면).*삭제|이미.*삭제/ }).waitFor();
+      assert.ok(await button(second, "모든 대화 기록 삭제").isEnabled());
+      assert.equal(await second.locator(".saved-chat-list button").count(), 0);
+      if (withheld) await b.evaluate(() => { window.holdClearNotice = false; });
+      await assertCurrent(context, active);
+      await button(second, "닫기").click();
+      await askModel(b, active, followup);
+      await b.reload();
+      await waitForHome(b);
+      await assertCurrent(context, active);
+      await assertArchivedTurns(b, [followup]);
+      assert.deepEqual(deletes, [[target.sessionId, target.generation]]);
+    } finally { resume.resolve(); }
+  })
+);

@@ -952,3 +952,46 @@ test("an authentic v4 cutoff recovers the server-confirmed direct successor but 
     assert.deepEqual(result.recovered.position, result.replay.position);
   } finally { await page.close(); }
 });
+
+test("an archived successor evicted from the start cache retains only post-click turns", async () => {
+  const page = await openTab();
+  try {
+    const result = await page.evaluate(async () => {
+      const starts = await archive.prepareArchiveForStart();
+      try {
+        async function publish(sessionId, previousSessionId) {
+          await starts.reserve(sessionId);
+          return starts.finalize(sessionId, previousSessionId);
+        }
+        const target = await publish("A");
+        await publish("middle", "A");
+        const saved = await publish("saved", "middle");
+        const originalGeneration = saved.archiveGeneration;
+        const binding = { sessionId: "A", generation: "server-A" };
+        const click = await archive.reserveArchiveDeletion(originalGeneration, binding, "click", target.position);
+        function turn(question, order) {
+          return { question, turnId: question, observedArchiveOrder: order, status: "answered",
+            answer: { text: question + " answer", sources: [] } };
+        }
+        const turns = [turn("before", saved.position.order), turn("after", click.order)];
+        const row = { ...chat("saved"), title: "before", previousSessionId: "middle", turns };
+        await archive.saveArchive(row, originalGeneration, saved.position);
+        let parent = "saved";
+        for (let index = 0; index < 32; index++) {
+          const id = "empty-" + index;
+          await publish(id, parent);
+          parent = id;
+        }
+        const evicted = await starts.existing("saved");
+        const cleared = await archive.beginArchiveDeletion(originalGeneration, binding, "click", click, target.position);
+        // Preserving an already saved row must not authorize new writes from its retired owner.
+        const replay = await archive.saveArchive({ ...row, turns: [...turns, turn("late", click.order)] },
+          originalGeneration, saved.position);
+        return { evicted, cleared: cleared.chats, replay: replay.chats };
+      } finally { starts.close(); }
+    });
+    assert.equal(result.evicted, null);
+    assert.deepEqual(result.cleared.map(row => [row.title, row.turns.map(turn => turn.question)]), [["after", ["after"]]]);
+    assert.deepEqual(result.replay, result.cleared);
+  } finally { await page.close(); }
+});

@@ -168,14 +168,17 @@ export function turnSurvives(observedOrder: number | undefined, cutoff: number):
   return observedOrder !== undefined && Number.isSafeInteger(observedOrder) && observedOrder >= cutoff;
 }
 
-function retainedChat(chat: ArchivedChat, cutoff: ClearCutoff, newSave = false): ArchivedChat | undefined {
+function retainedChat(chat: ArchivedChat, cutoff: ClearCutoff): ArchivedChat | undefined {
   const sessionId = chat.archiveStart?.sessionId ?? chat.id;
   if (sessionId === cutoff.targetSessionId || chat.id === cutoff.targetSessionId) return;
   const afterClick = isNewerThanClear(chat.archiveStart, cutoff.position);
   if (chat.archiveStart?.sessionId && cutoff.survivingStarts) {
-    // The row was read inside the clear transaction, or its incoming owner was checked before this call.
-    if (chat.id !== sessionId || chat.archiveStart.instanceId !== cutoff.position.instanceId ||
-        (!(newSave && afterClick) && !cutoff.survivingStarts.some(entry => entry.sessionId === sessionId && entry.order === chat.archiveStart?.order))) return;
+    const start = chat.archiveStart;
+    if (chat.id !== sessionId || start.instanceId !== cutoff.position.instanceId) return;
+    // Saved rows outlive the bounded start cache. Their published start and lineage
+    // still establish succession. Incoming writes have their owner checked separately.
+    if (!afterClick && !laterInLineage(start, cutoff) &&
+        !cutoff.survivingStarts.some(entry => entry.sessionId === sessionId && entry.order === start.order)) return;
   } else if (!afterClick && successorCutoff(cutoffSnapshot(cutoff), chat.archiveStart, chat.previousSessionId, sessionId) === undefined) return;
   // Recovery can publish a new start for the same row. Its old turns keep their original receipts.
   const turns = chat.turns.filter(turn => (afterClick && !turn.turnId) ||
@@ -355,7 +358,7 @@ function sameTarget(left: DeleteIntent, right: Omit<DeleteIntent, "id">): boolea
 
 /** Pin the confirmed click before the potentially delayed archive open. Reads and failed writes leave it retryable. */
 export async function reserveArchiveDeletion(expectedGeneration: string, target: ArchiveDeletion["target"], id: string,
-  targetStart?: ArchivePosition): Promise<ArchivePosition> {
+  targetStart?: ArchivePosition): Promise<ArchivePosition | null> {
   const intent = { expectedGeneration, target: target && { ...target }, id, targetStart };
   const database = await openOrderDatabase();
   return runArchive(({ metaStore }, read, done) => {
@@ -372,8 +375,13 @@ export async function reserveArchiveDeletion(expectedGeneration: string, target:
         done(existing.position);
         return;
       }
-      if (!generation || expectedGeneration !== generation || !id ||
-          (targetStart && targetStart.instanceId !== counter?.instanceId)) throw new Error("Stale deletion intent");
+      if (!generation || !id || (targetStart && targetStart.instanceId !== counter?.instanceId)) {
+        throw new Error("Invalid deletion intent");
+      }
+      if (expectedGeneration !== generation) {
+        done(null);
+        return;
+      }
       const next = nextArchivePosition(counter);
       const position = { ...next, deletionId: id };
       metaStore.put(next, ARCHIVE_ORDER);
@@ -693,7 +701,7 @@ function archiveSnapshot(operation?: ArchiveWrite, database?: IDBDatabase): Prom
           const access = archiveSessionBoundary({ ...boundary, survivingStarts: currentCutoff.survivingStarts },
             operation.generation, operation.start, chat.id, chat.previousSessionId);
           if (access.kind !== "expired") {
-            writable = retainedChat(chat, currentCutoff, true);
+            writable = retainedChat(chat, currentCutoff);
           }
         } else if (archiveAccepts(boundary, operation.generation, operation.start) &&
             chat.id !== currentCutoff?.targetSessionId) writable = chat;
