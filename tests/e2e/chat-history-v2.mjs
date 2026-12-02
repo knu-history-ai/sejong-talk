@@ -453,3 +453,34 @@ test("new clears supersede older mirror work and preserve records under an inter
     assert.equal(result.preserved, true);
   } finally { await page.close(); }
 });
+
+for (const marker of [null, "v2:unverified-legacy-clear"]) test(`a recovered legacy mirror with an unknown clear marker stays intact (${marker})`, async () => {
+  const page = await openTab();
+  try {
+    const result = await page.evaluate(async (marker) => {
+      const before = await archive.readArchive();
+      const key = legacy.CHAT_ITEM_PREFIX + "unverified";
+      const raw = JSON.stringify({ ...chat("unverified"), clearToken: marker });
+      if (marker !== null) localStorage.setItem(legacy.CHAT_CLEAR_EVENT_KEY, marker);
+      localStorage.setItem(key, raw);
+      const read = Storage.prototype.getItem;
+      let cleared;
+      try {
+        Storage.prototype.getItem = function (key) {
+          if (key === legacy.CHAT_CLEAR_EVENT_KEY) throw new Error("storage blocked");
+          return read.call(this, key);
+        };
+        cleared = await archive.beginArchiveDeletion(before.generation, null, "clear");
+      } finally { Storage.prototype.getItem = read; }
+      const deferred = await archive.finishArchiveLegacyDeletion("clear").then(() => false,
+        error => error instanceof archive.LegacyArchiveMarkerUnverifiedError);
+      return {
+        cleared, deferred, current: await archive.readArchive(),
+        preserved: localStorage.getItem(legacy.CHAT_CLEAR_EVENT_KEY) === marker && localStorage.getItem(key) === raw,
+      };
+    }, marker);
+    assert.equal(result.deferred, true);
+    assert.equal(result.preserved, true);
+    assert.deepEqual(result.current.pendingDeletions, [result.cleared.deletion]);
+  } finally { await page.close(); }
+});

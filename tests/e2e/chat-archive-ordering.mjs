@@ -1,0 +1,427 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { cp, mkdtemp, rm, symlink } from "node:fs/promises";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { chromiumRuntime } from "../helpers/browser-audio.mjs";
+
+const prefix = "/sejong-review";
+let app;
+let browser;
+let origin;
+let address;
+let directory;
+
+before(async () => {
+  const root = fileURLToPath(new URL("../../", import.meta.url));
+  directory = await mkdtemp(join(tmpdir(), "sejong-archive-ordering-"));
+  for (const name of ["src", "data", "public", "package.json", "tsconfig.json", "next.config.ts", "postcss.config.mjs"]) {
+    await cp(join(root, name), join(directory, name), { recursive: true });
+  }
+  await symlink(join(root, "node_modules"), join(directory, "node_modules"), "dir");
+  const probe = createServer();
+  await new Promise(resolve => probe.listen(0, "127.0.0.1", resolve));
+  const port = probe.address().port;
+  await new Promise(resolve => probe.close(resolve));
+  origin = "http://127.0.0.1:" + port;
+  address = origin + prefix + "/realtime-poc?bargein=off";
+  app = spawn(process.execPath, ["node_modules/next/dist/bin/next", "dev", "--webpack", "-H", "127.0.0.1", "-p", String(port)], {
+    cwd: directory,
+    detached: true,
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { PATH: process.env.PATH, APP_ORIGIN: origin, NEXT_PUBLIC_SEJONG_BASE_PATH: prefix, NEXT_TELEMETRY_DISABLED: "1", REALTIME_POC_ENABLED: "1" },
+  });
+  let log = "";
+  for (const stream of [app.stdout, app.stderr]) stream.on("data", data => { log = (log + data).slice(-5000); });
+  let ready = false;
+  for (let attempt = 0; !ready && attempt < 85 && app.exitCode === null; attempt++) {
+    try { ready = (await fetch(address, { signal: AbortSignal.timeout(950) })).ok; } catch { /* Still starting. */ }
+    if (!ready) await delay(250);
+  }
+  assert.ok(ready, log);
+  const chromium = await chromiumRuntime();
+  const executablePath = process.env.SEJONG_BROWSER_EXECUTABLE_PATH;
+  browser = await chromium.launch(executablePath ? { executablePath } : { channel: "chrome" });
+});
+
+after(async () => {
+  try { await browser?.close(); }
+  finally {
+    try {
+      if (app?.pid && app.exitCode === null && app.signalCode === null) {
+        const stopped = once(app, "exit");
+        process.kill(-app.pid, "SIGTERM");
+        await stopped;
+      }
+    } finally { if (directory) await rm(directory, { recursive: true, force: true }); }
+  }
+});
+
+const button = (root, name) => root.getByRole("button", {name, exact:true});
+const chat = page => page.getByRole("region", {name:"세종대왕과 이야기하기"});
+const visibleArchive = page => page.getByRole("dialog", {name:"이전 대화", exact:true});
+const isStart = reply => reply.url().endsWith(prefix + "/api/sessions") && reply.request().method() === "POST";
+const api = (context, path, method="GET", {data, generation, sessionId}={}) => context.request.fetch(origin + prefix + path, {
+  method, data,
+  headers: { "Origin": origin, ...(generation ? {"X-Sejong-Generation":generation} : {}), ...(sessionId ? {"X-Sejong-Session-Id":sessionId} : {}) }
+});
+
+async function open(page) {
+  await page.goto(address);
+  await waitForHome(page);
+}
+async function waitForHome(page) {
+  await page.waitForFunction(() => Array.from(document.querySelectorAll("button")).some(b =>
+    b.textContent.trim() === "세종대왕 만나기" && Object.keys(b).some(k => k.startsWith("__reactProps$"))));
+}
+async function start(page) {
+  await button(page,"세종대왕 만나기").click();
+  await chat(page).waitFor();
+}
+async function ask(page, text="훈민정음은 왜 만들었나요?") {
+  await page.getByRole("textbox", {name:"이어서 궁금한 점을 물어보세요"}).fill(text);
+  await button(page,"질문 보내기").click();
+  await page.getByText(/우리말이 중국말과 달라|백성의 삶을 더 편안하게/).first().waitFor();
+}
+async function goHome(page) {
+  await button(page,"세종톡 소개 화면").click();
+  await button(page,"보관하고 돌아가기").click();
+  await button(page,"세종대왕 만나기").waitFor();
+}
+async function list(page) {
+  await button(page,"이전 대화").click();
+  return visibleArchive(page);
+}
+async function withContext(fn) {
+  const context = await browser.newContext();
+  context.setDefaultTimeout(9_000);
+  await context.addInitScript(() => {
+    Object.defineProperty(Navigator.prototype,"locks",{configurable:true,get:()=>undefined});
+  });
+  try { await fn(context); }
+  finally {
+    try {
+      const state = await (await api(context,"/api/sessions/browser")).json();
+      if (state.session) await api(context,"/api/sessions/current","DELETE",{generation:state.generation,sessionId:state.session.sessionId});
+    } catch { /* Preserve the original test failure if a browser process stopped. */ }
+    finally { await context.close().catch(() => {}); }
+  }
+}
+
+async function overlapStartDelete(startFirst) {
+  await withContext(async context => {
+    const older = await context.newPage(), newer = await context.newPage();
+    await Promise.all([open(older),open(newer)]);
+    await start(older);
+    await ask(older);
+    await goHome(older);
+    await start(older);
+    const archive = await list(older);
+    await archive.getByRole("button").filter({hasText:"훈민정음은 왜 만들었나요?"}).waitFor();
+    await button(archive,"모든 대화 기록 삭제").click();
+    const atServer = Promise.withResolvers(), releaseServer = Promise.withResolvers();
+    const hold = async route => {
+      atServer.resolve();
+      await releaseServer.promise;
+      await route.continue();
+    };
+    const stateBefore = await (await api(context,"/api/sessions/browser")).json();
+    try {
+      if (startFirst) {
+        // B has captured A's generation but its request reaches the server after A deletes it.
+        await newer.route("**/api/sessions",hold,{times:1});
+        const result = newer.waitForResponse(isStart);
+        await button(newer,"세종대왕 만나기").click();
+        await atServer.promise;
+        await button(archive,"모두 삭제하기").click();
+        await button(older,"세종대왕 만나기").waitFor();
+        const empty = await (await api(context,"/api/sessions/browser")).json();
+        assert.equal(empty.session,null);
+        assert.notEqual(empty.generation,stateBefore.generation);
+        releaseServer.resolve();
+        assert.equal((await result).status(),409);
+        await button(newer,"세종대왕 만나기").waitFor();
+        await start(newer);
+      } else {
+        // A deleted local storage, but its old server DELETE arrives after B's valid new start.
+        await older.route("**/api/sessions/current",hold,{times:1});
+        await button(archive,"모두 삭제하기").click();
+        await atServer.promise;
+        await start(newer);
+        const replacement = (await (await api(context,"/api/sessions/browser")).json()).session;
+        assert.notEqual(replacement.sessionId,stateBefore.session.sessionId);
+        const deletion = older.waitForResponse(response=>response.url().endsWith("/api/sessions/current") && response.request().method()==="DELETE");
+        releaseServer.resolve();
+        assert.equal((await deletion).status(),409);
+        await button(older,"세종대왕 만나기").waitFor();
+        const current = await (await api(context,"/api/sessions/browser")).json();
+        assert.equal(current.session.sessionId,replacement.sessionId);
+      }
+      await ask(newer,"백성을 위해 어떤 일을 했나요?");
+      await goHome(newer);
+      await start(newer);
+      const history = await list(newer);
+      await history.getByRole("button").filter({hasText:"백성을 위해 어떤 일을 했나요?"}).waitFor();
+      assert.equal(await history.getByRole("button").filter({hasText:"훈민정음은 왜 만들었나요?"}).count(),0);
+    } finally {
+      releaseServer.resolve();
+    }
+  });
+}
+
+async function delayedArchiveNotice() {
+  await withContext(async context => {
+    const a=await context.newPage(), b=await context.newPage();
+    await b.addInitScript(() => {
+      window.holdAuditArchiveNotice = true;
+      window.auditArchiveNotice = null;
+      Object.defineProperty(window,"BroadcastChannel",{value:undefined,configurable:true});
+      window.addEventListener("storage", event => {
+        if (window.holdAuditArchiveNotice && event.key?.endsWith(":sejong-archive-change")) {
+          window.auditArchiveNotice = {key:event.key,newValue:event.newValue};
+          event.stopImmediatePropagation();
+        }
+      },true);
+      window.addEventListener("focus", event => {
+        if (window.holdAuditArchiveNotice) event.stopImmediatePropagation();
+      },true);
+    });
+    await Promise.all([open(a),open(b)]);
+    await start(a);
+    await ask(a);
+    const oldDrawer = await list(a);
+    await button(oldDrawer,"모든 대화 기록 삭제").click();
+    const startHeld=Promise.withResolvers(), startGo=Promise.withResolvers();
+    const deleteHeld=Promise.withResolvers(), deleteGo=Promise.withResolvers();
+    await b.route("**/api/sessions",async route=>{startHeld.resolve();await startGo.promise;await route.continue();},{times:1});
+    await a.route("**/api/sessions/current",async route=>{deleteHeld.resolve();await deleteGo.promise;await route.continue();},{times:1});
+    try {
+      await button(b,"세종대왕 만나기").click();
+      await startHeld.promise;
+      await button(oldDrawer,"모두 삭제하기").click();
+      await deleteHeld.promise;
+      await b.waitForFunction(()=>window.auditArchiveNotice!==null);
+      startGo.resolve();
+      await chat(b).waitFor();
+      const newer = await (await api(context,"/api/sessions/browser")).json();
+      const lateDelete = a.waitForResponse(response=>response.url().endsWith("/api/sessions/current"));
+      deleteGo.resolve();
+      assert.equal((await lateDelete).status(),409);
+      await ask(b,"백성을 위해 어떤 일을 했나요?");
+      const question = chat(b).getByText("백성을 위해 어떤 일을 했나요?",{exact:true});
+      assert.equal(await question.count(),1);
+      await b.evaluate(()=>{
+        window.holdAuditArchiveNotice=false;
+        window.dispatchEvent(new StorageEvent("storage",window.auditArchiveNotice));
+      });
+      const current = await (await api(context,"/api/sessions/browser")).json();
+      assert.equal(current.session.sessionId,newer.session.sessionId);
+      await goHome(b);
+      await start(b);
+      const records = await list(b);
+      await records.getByRole("button", { name: /백성을 위해 어떤 일을 했나요/ }).waitFor();
+      assert.equal(await records.getByRole("button", { name: /훈민정음은 왜 만들었나요/ }).count(), 0);
+    } finally {
+      startGo.resolve();
+      deleteGo.resolve();
+    }
+  });
+}
+
+async function retryArchiveDelete() {
+  await withContext(async context => {
+    const a=await context.newPage(), b=await context.newPage();
+    await a.addInitScript(() => {
+      Object.defineProperty(window,"BroadcastChannel",{value:undefined,configurable:true});
+      window.addEventListener("storage", event => {
+        if (event.key?.endsWith(":sejong-session-change")) event.stopImmediatePropagation();
+      },true);
+      window.addEventListener("focus", event => event.stopImmediatePropagation(),true);
+    });
+    await Promise.all([open(a),open(b)]);
+    await start(a);
+    await ask(a);
+    const drawer = await list(a);
+    await button(drawer,"모든 대화 기록 삭제").click();
+    await a.route("**/api/sessions/current", async route => {
+      assert.equal((await route.fetch()).status(), 200);
+      await route.abort();
+    }, { times: 1 });
+    await button(drawer,"모두 삭제하기").click();
+    await a.getByRole("alert").filter({ hasText: "남은 정리" }).waitFor();
+    await a.reload();
+    await waitForHome(a);
+    await button(a, "삭제 마무리").waitFor();
+
+    await start(b);
+    await ask(b,"백성을 위해 어떤 일을 했나요?");
+    await goHome(b);
+    await start(b);
+    const latest = await (await api(context,"/api/sessions/browser")).json();
+    const history = await list(b);
+    const record = history.getByRole("button").filter({hasText:"백성을 위해 어떤 일을 했나요?"});
+    await record.waitFor();
+    const retry = a.waitForResponse(response=>response.url().endsWith("/api/sessions/current")&&response.request().method()==="DELETE");
+    await button(a, "삭제 마무리").click();
+    assert.equal((await retry).status(),409);
+    await button(a, "삭제 마무리").waitFor({ state: "hidden" });
+    await button(a,"세종대왕 만나기").waitFor();
+    const current = await (await api(context,"/api/sessions/browser")).json();
+    assert.equal(current.session.sessionId,latest.session.sessionId);
+    await open(b);
+    await start(b);
+    const records = await list(b);
+    await records.getByRole("button", { name: /백성을 위해 어떤 일을 했나요/ }).waitFor();
+    assert.equal(await records.getByRole("button", { name: /훈민정음은 왜 만들었나요/ }).count(), 0);
+  });
+}
+
+async function obsoleteArchiveDoesNotReturn() {
+  await withContext(async context => {
+    const a = await context.newPage(), b = await context.newPage();
+    await a.addInitScript(() => {
+      Object.defineProperty(window, "BroadcastChannel", { value: undefined, configurable: true });
+      window.addEventListener("storage", event => event.stopImmediatePropagation(), true);
+      window.addEventListener("focus", event => event.stopImmediatePropagation(), true);
+    });
+    await Promise.all([open(a), open(b)]);
+    await start(a);
+    await ask(a);
+    await start(b);
+
+    const held = Promise.withResolvers(), release = Promise.withResolvers();
+    await a.route("**/api/sessions", async route => {
+      held.resolve();
+      await release.promise;
+      await route.continue();
+    }, { times: 1 });
+
+    try {
+      await button(a, "새 대화").click();
+      const staleStart = a.waitForResponse(isStart);
+      await button(a, "새로 시작하기").click();
+      await held.promise;
+
+      const drawer = await list(b);
+      await drawer.getByRole("button", { name: /훈민정음은 왜 만들었나요/ }).waitFor();
+      await button(drawer, "모든 대화 기록 삭제").click();
+      await button(drawer, "모두 삭제하기").click();
+      await b.getByRole("alert").filter({ hasText: "모든 대화 기록을 삭제했어요" }).waitFor();
+      release.resolve();
+      assert.equal((await staleStart).status(), 409);
+      const expired = a.getByRole("dialog", { name: "대화 시간이 만료되었어요" });
+      await expired.waitFor();
+      // Retry with both tab notifications suppressed. The archive must reject the old transcript itself.
+      await button(expired, "새 대화 시작하기").click();
+      await chat(a).getByText("훈민정음은 왜 만들었나요?", { exact: true }).waitFor({ state: "hidden" });
+      await a.getByRole("textbox", { name: "이어서 궁금한 점을 물어보세요" }).waitFor();
+      await ask(a, "백성을 위해 어떤 일을 했나요?");
+      await goHome(a);
+      await start(a);
+      const records = await list(a);
+      await records.getByRole("button", { name: /백성을 위해 어떤 일을 했나요/ }).waitFor();
+      assert.equal(await records.getByRole("button", { name: /훈민정음은 왜 만들었나요/ }).count(), 0);
+    } finally { release.resolve(); }
+  });
+}
+
+async function resumeAcceptedStart() {
+  await withContext(async context => {
+    const page = await context.newPage();
+    await open(page);
+    await start(page);
+    await ask(page);
+    await goHome(page);
+
+    const created = Promise.withResolvers();
+    await page.route("**/api/sessions", async route => {
+      const response = await route.fetch();
+      await page.evaluate(() => {
+        const nativeOpen = IDBFactory.prototype.open;
+        IDBFactory.prototype.open = function (name, ...args) {
+          if (name.endsWith(":sejong-chat-archive-v2")) {
+            IDBFactory.prototype.open = nativeOpen;
+            throw new Error("injected archive read failure");
+          }
+          return nativeOpen.call(this, name, ...args);
+        };
+      });
+      created.resolve(await response.json());
+      await route.fulfill({ response });
+    }, { times: 1 });
+    await button(page, "세종대왕 만나기").click();
+    const first = await created.promise;
+    assert.equal(first.status, "created");
+    await page.getByRole("alert").filter({ hasText: "대화 기록을 읽지 못했어요" }).waitFor();
+    await page.reload();
+    await waitForHome(page);
+    const repeated = page.waitForResponse(isStart);
+    await start(page);
+    const adopted = await (await repeated).json();
+    assert.equal(adopted.sessionId, first.sessionId);
+    assert.equal(adopted.generation, first.generation);
+    await (await list(page)).getByRole("button", { name: /훈민정음은 왜 만들었나요/ }).waitFor();
+  });
+}
+
+async function restoreIdentityForDeletion(keepIdentity) {
+  await withContext(async context => {
+    const page = await context.newPage();
+    await open(page);
+    await start(page);
+    await ask(page);
+    const target = await (await api(context, "/api/sessions/browser")).json();
+    const drawer = await list(page);
+    await button(drawer, "모든 대화 기록 삭제").click();
+    const originalCookies = await context.cookies(address);
+    await context.clearCookies({ name: "sejong_preview_session" });
+    if (!keepIdentity) await page.evaluate(() => new Promise((resolve, reject) => {
+      const request = indexedDB.deleteDatabase("sejong-preview:/sejong-review:sejong-browser-identity");
+      request.onsuccess = () => resolve();
+      request.onerror = () => reject(request.error);
+      request.onblocked = () => reject(new Error("test identity database is still in use"));
+    }));
+    const deletions = [];
+    const bootstraps = [];
+    page.on("response", response => {
+      if (response.url().endsWith("/api/sessions/browser") && response.request().method() === "POST") {
+        bootstraps.push(response.status());
+      }
+      if (!response.url().endsWith("/api/sessions/current") || response.request().method() !== "DELETE") return;
+      deletions.push({
+        status: response.status(),
+        target: response.request().headers()["x-sejong-session-id"],
+      });
+    });
+    await button(drawer, "모두 삭제하기").click();
+    if (keepIdentity) {
+      await page.getByRole("alert").filter({ hasText: "모든 대화 기록을 삭제했어요" }).waitFor();
+      assert.deepEqual(bootstraps, [200]);
+    } else {
+      await page.getByRole("alert").filter({ hasText: "남은 정리" }).waitFor();
+      assert.deepEqual(bootstraps, []);
+      assert.deepEqual(deletions.map(({ status }) => status), [401]);
+      await context.addCookies(originalCookies);
+      await button(page, "삭제 마무리").click();
+      await page.getByRole("alert").filter({ hasText: "대화 기록 삭제를 마쳤어요" }).waitFor();
+      assert.deepEqual(bootstraps, []);
+    }
+    assert.deepEqual(deletions, [401, 200].map(status => ({ status, target: target.session.sessionId })));
+    const current = await (await api(context, "/api/sessions/browser")).json();
+    assert.equal(current.session, null);
+  });
+}
+
+test("a stale archive notification preserves the replacement transcript", { timeout: 45_000 }, delayedArchiveNotice);
+test("retry after a lost server delete response preserves new history across reload", { timeout: 45_000 }, retryArchiveDelete);
+test("retrying a stale reset cannot rearchive deleted content", { timeout: 45_000 }, obsoleteArchiveDoesNotReturn);
+test("a stale start after a clear can be retried without reviving old history", { timeout: 45_000 }, () => overlapStartDelete(true));
+test("a scoped delete arriving after a replacement start leaves its session and history intact", { timeout: 45_000 }, () => overlapStartDelete(false));
+test("a reload after an archive read failure adopts the accepted start only once", { timeout: 45_000 }, resumeAcceptedStart);
+test("a missing cookie restores browser identity before retrying the same deletion target", { timeout: 45_000 }, () => restoreIdentityForDeletion(true));
+test("missing credentials keep the deletion pending instead of creating a replacement identity", { timeout: 45_000 }, () => restoreIdentityForDeletion(false));

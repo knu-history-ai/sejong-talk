@@ -25,7 +25,7 @@ export function RealtimeVoiceTest() {
   const starter = useRef<ReturnType<typeof createPreviewStarter> | null>(null);
   const prepare = useCallback(async (signal: AbortSignal) => {
     const current = starter.current ??= createPreviewStarter();
-    const binding = await current.start(current.capture(), undefined, undefined, signal);
+    const binding = await current.start(current.capture(), { signal });
     notifyPreview("session");
     return binding;
   }, []);

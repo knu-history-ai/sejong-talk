@@ -6,6 +6,7 @@ import {
 } from "./chat-history";
 
 const DATABASE = appStorageKey("sejong-chat-archive-v2");
+// Version 1 would overwrite both the deletion journal and the record generation on retry.
 const DATABASE_VERSION = 2;
 const CHATS = "chats";
 const META = "meta";
@@ -38,6 +39,8 @@ type ArchiveRecord = { chat: SavedChat; content: string };
 type ArchiveResult = ArchiveSnapshot & { deletion: ArchiveDeletion | null };
 type ArchiveTransactionResult = { snapshot: ArchiveSnapshot; deletion: ArchiveDeletion | null };
 type RequestHandler = <T>(request: IDBRequest<T>, handle: (value: T) => void) => void;
+
+export class LegacyArchiveMarkerUnverifiedError extends Error {}
 
 function newestFirst(a: SavedChat, b: SavedChat): number {
   return Date.parse(b.savedAt) - Date.parse(a.savedAt);
@@ -288,10 +291,10 @@ function finishArchiveDeletion(id: string, obligation: "serverPending" | "legacy
           const storage = window.localStorage;
           const marker = storage.getItem(CHAT_CLEAR_EVENT_KEY);
           const ownMarker = `v2:${receipt.generation}`;
-          if (meta.legacyMarker === undefined && marker !== null && marker !== ownMarker) {
-            throw new Error("Cannot verify the rollback mirror generation");
+          if (meta.legacyMarker === undefined && marker !== ownMarker) {
+            throw new LegacyArchiveMarkerUnverifiedError("Cannot verify the rollback mirror generation");
           }
-          if (marker === ownMarker || marker === (meta.legacyMarker ?? null)) {
+          if (marker === ownMarker || marker === meta.legacyMarker) {
             clearAllSavedChats(storage, receipt.generation);
           }
           // A different marker represents another clear in a legacy build. Keep its new archives.
