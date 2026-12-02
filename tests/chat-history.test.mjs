@@ -213,3 +213,16 @@ test("a list opened between a stale write and its cleanup never shows the delete
   assert.deepEqual(readSavedChats(disk).map((item) => item.id), ["newer"]);
   assert.equal(disk.getItem(`${CHAT_ITEM_PREFIX}stale`), null);
 });
+
+test("an item saved without a clearToken by an older-version tab is hidden once a clear marker exists", () => {
+  const disk = storage();
+  saveChat(disk, chat("from-old-tab"));
+  assert.deepEqual(readSavedChats(disk).map((item) => item.id), ["from-old-tab"]);
+
+  disk.setItem(CHAT_CLEAR_EVENT_KEY, "clear-1");
+  assert.deepEqual(readSavedChats(disk), []);
+
+  // Older tab writes a new item without clearToken while a newer tab already cleared.
+  saveChat(disk, chat("late-from-old-tab"));
+  assert.deepEqual(readSavedChats(disk), []);
+});

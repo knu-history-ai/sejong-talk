@@ -85,7 +85,8 @@ export function clearAllSavedChats(storage: Pick<Storage, "setItem" | "removeIte
 
 // A chat written by a tab whose clear marker is no longer current belongs to a conversation that was deleted.
 function belongsToCurrentEpoch(chat: SavedChat, currentMarker: string | null): boolean {
-  return !("clearToken" in chat) || (chat.clearToken ?? null) === currentMarker;
+  if (currentMarker === null) return !("clearToken" in chat) || chat.clearToken === null;
+  return chat.clearToken === currentMarker;
 }
 
 export function readSavedChats(storage: StorageLike): SavedChat[] {

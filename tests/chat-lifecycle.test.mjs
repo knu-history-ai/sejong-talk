@@ -236,3 +236,40 @@ for (const action of ["home", "reset"]) {
     assert.deepEqual(app.savedChats(), []);
   });
 }
+
+test("deleteAllChats skips revoking the server session if another tab already created a replacement session", async (t) => {
+  const app = mountChat({ voiceModeEnabled: true, voiceConfigured: true });
+  t.after(() => app.dispose());
+  await start(app);
+
+  // Simulate Tab A creating a replacement session while Tab B's voiceStop is in progress before deleteChatSession.
+  let releaseStop;
+  const stopPromise = new Promise((resolve) => { releaseStop = resolve; });
+  await app.click("말로 질문");
+  app.voice.setStop(() => stopPromise);
+
+  app.click("이전 대화");
+  app.click("모든 대화 기록 삭제");
+  const deleting = app.click("모두 삭제하기");
+  await app.settle();
+
+  app.otherTabStorage("sejong-session-change", "new-session-from-tab-a");
+  releaseStop();
+  await deleting;
+  await app.settle();
+
+  assert.equal(app.api.count("DELETE", "/api/sessions/current"), 0, "must not revoke a replacement session started in another tab");
+});
+
+test("deleteAllChats still revokes the server session when localStorage is full and clear marker write fails", async (t) => {
+  const app = setup(t);
+  await start(app);
+  app.storage.failedWrites.add("sejong-chat-clear");
+
+  app.click("이전 대화");
+  app.click("모든 대화 기록 삭제");
+  await app.click("모두 삭제하기");
+  await app.settle();
+
+  assert.equal(app.api.count("DELETE", "/api/sessions/current"), 1, "server session revocation must still run when clear marker hits QuotaExceededError");
+});

@@ -309,19 +309,30 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     setHistoryOpen(true);
   }
 
+  function readSessionChangeMarker(): string | null {
+    try { return window.localStorage.getItem("sejong-session-change"); } catch { return null; }
+  }
+
   async function deleteAllChats() {
     if (startingRef.current) return;
     startingRef.current = true;
     setStarting(true);
     setDeleting(true);
     setArchiveError("");
+    const sessionMarkerBeforeDelete = readSessionChangeMarker();
     try {
       stopFixedAnswerSpeech();
       await voiceStop.current?.();
       // Marker + records are removed together; if storage is full the marker is retried after space is freed.
       const clearToken = crypto.randomUUID();
-      clearAllSavedChats(window.localStorage, clearToken);
-      chatClearToken.current = clearToken;
+      let storageCleared = false;
+      try {
+        clearAllSavedChats(window.localStorage, clearToken);
+        chatClearToken.current = clearToken;
+        storageCleared = true;
+      } catch {
+        // Even if localStorage is full, still revoke the server session below.
+      }
       cancelAudio.current?.();
       const controller = activeRequest.current;
       activeRequest.current = null;
@@ -345,10 +356,19 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       setAutoListen(false);
       setSpeed(1);
       setNotice("");
-      // Revoking the session also aborts its server requests and removes answers.
-      try { await deleteChatSession(); }
-      catch {
-        setArchiveError("브라우저 기록은 삭제했지만 서버 세션 정리에 실패했어요. 전체 삭제를 다시 시도해 주세요.");
+      // Skip revoking if another tab already created a replacement session while deleteAllChats was in progress.
+      const sessionChanged = readSessionChangeMarker() !== sessionMarkerBeforeDelete;
+      if (!sessionChanged) {
+        try { await deleteChatSession(); }
+        catch {
+          setArchiveError(storageCleared
+            ? "브라우저 기록은 삭제했지만 서버 세션 정리에 실패했어요. 전체 삭제를 다시 시도해 주세요."
+            : "기록을 삭제하지 못했어요. 브라우저 저장 공간 설정을 확인하고 다시 시도해 주세요.");
+          return;
+        }
+      }
+      if (!storageCleared) {
+        setArchiveError("기록을 삭제하지 못했어요. 브라우저 저장 공간 설정을 확인하고 다시 시도해 주세요.");
         return;
       }
       setDeleteConfirm(false);
