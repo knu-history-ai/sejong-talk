@@ -15,6 +15,10 @@ class SessionApiError extends Error {
   constructor(message: string, readonly status: number) { super(message); }
 }
 
+export function isPreviewSessionExpired(error: unknown): boolean {
+  return error instanceof SessionApiError && error.status === 401;
+}
+
 export function sessionHeaders(binding?: SessionBinding | null): Record<string, string> {
   return binding ? { "X-Sejong-Session-Id": binding.sessionId, "X-Sejong-Generation": binding.generation } : {};
 }
@@ -42,24 +46,25 @@ function openBrowserIdentity(): Promise<IDBDatabase> {
   });
 }
 
-async function browserBootstrapId(): Promise<string> {
+async function browserBootstrapId(create: boolean): Promise<string> {
   const db = await openBrowserIdentity();
   try {
     return await new Promise((resolve, reject) => {
       // A single read/write transaction makes simultaneous first tabs use the same bootstrap.
-      const transaction = db.transaction("identity", "readwrite");
+      const transaction = db.transaction("identity", create ? "readwrite" : "readonly");
       const store = transaction.objectStore("identity");
       const request = store.get("bootstrap");
-      let id: string;
+      let id: string | undefined;
       request.onsuccess = () => {
         if (typeof request.result === "string" && /^[a-f0-9]{64}$/.test(request.result)) {
           id = request.result;
           return;
         }
+        if (!create) return;
         id = Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, "0")).join("");
         store.put(id, "bootstrap");
       };
-      transaction.oncomplete = () => resolve(id);
+      transaction.oncomplete = () => id ? resolve(id) : reject(new Error("기존 브라우저 인증을 복구하지 못했어요."));
       transaction.onabort = () => reject(transaction.error);
     });
   } finally {
@@ -91,14 +96,14 @@ function isSession(value: unknown): value is CreateSessionResponse {
     Array.isArray(session.suggestedQuestions) && session.suggestedQuestions.every(question => typeof question === "string");
 }
 
-async function prepareBrowser(): Promise<BrowserStatus> {
+async function prepareBrowser(create = true): Promise<BrowserStatus> {
   try {
     return await readPreviewSession();
   } catch (error) {
     if (!(error instanceof SessionApiError) || error.status !== 401) throw error;
   }
   let bootstrapId: string;
-  try { bootstrapId = await browserBootstrapId(); }
+  try { bootstrapId = await browserBootstrapId(create); }
   catch { throw new Error("브라우저 저장 공간을 사용할 수 없어요. 설정을 확인한 뒤 다시 시작해 주세요."); }
   await callSession("/api/sessions/browser", {
     method: "POST",
@@ -142,7 +147,15 @@ export function createPreviewStarter() {
     if (entry !== expected) throw new Error("이 화면에서 새 대화를 다시 시작해 주세요.");
   }
 
-  async function start(entryAtStart: number, expected?: string, notification = () => 0, signal?: AbortSignal): Promise<StartedSession> {
+  function settle(entryAtStart: number) {
+    assertEntry(entryAtStart);
+    if (pending) updatePending(null, pending.id);
+    pending = null;
+  }
+
+  async function start(entryAtStart: number, {
+    expected, notification = () => 0, signal, awaitArchive = false,
+  }: { expected?: string; notification?: () => number; signal?: AbortSignal; awaitArchive?: boolean } = {}): Promise<StartedSession> {
     assertEntry(entryAtStart);
     signal?.throwIfAborted();
     const observed = await prepareBrowser();
@@ -162,10 +175,7 @@ export function createPreviewStarter() {
       });
     } catch (error) {
       if (!(error instanceof SessionApiError) || ![400, 401, 409].includes(error.status)) throw error;
-      if (entry === entryAtStart) {
-        pending = null;
-        updatePending(null, attempt.id);
-      }
+      if (entry === entryAtStart) settle(entryAtStart);
       throw error;
     }
     // Recheck after receipt, so an older response cannot publish a newer tab's generation.
@@ -177,27 +187,33 @@ export function createPreviewStarter() {
       const latest = await readPreviewSession();
       assertEntry(entryAtStart);
       if (latest.generation !== result.generation || latest.session?.sessionId !== result.sessionId) {
-        pending = null;
-        updatePending(null, attempt.id);
+        settle(entryAtStart);
         break;
       }
       if (notification() === before) {
-        pending = null;
-        updatePending(null, attempt.id);
+        if (!awaitArchive) settle(entryAtStart);
         return result;
       }
     }
     throw new Error("다른 탭에서 대화가 바뀌었어요. 이 탭에서 시작하려면 다시 눌러 주세요.");
   }
 
-  return { start, restore, move, capture: () => entry, assertEntry };
+  return { start, restore, move, capture: () => entry, assertEntry, settle };
 }
 
 export async function deletePreviewSession(binding: SessionBinding): Promise<void> {
+  const remove = () => callSession("/api/sessions/current", { method: "DELETE", headers: sessionHeaders(binding) });
   try {
-    await callSession("/api/sessions/current", { method: "DELETE", headers: sessionHeaders(binding) });
+    await remove();
   } catch (error) {
-    // A replacement has already removed the targeted session. Keep the newer one.
-    if (!(error instanceof SessionApiError) || error.status !== 409) throw error;
+    if (error instanceof SessionApiError && error.status === 409) return;
+    if (!isPreviewSessionExpired(error)) throw error;
+    // A missing cookie does not prove the old session is gone. Restore browser identity
+    // and let the server compare the original target again.
+    await prepareBrowser(false);
+    try { await remove(); }
+    catch (retryError) {
+      if (!(retryError instanceof SessionApiError) || retryError.status !== 409) throw retryError;
+    }
   }
 }

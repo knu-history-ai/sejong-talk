@@ -150,7 +150,7 @@ test("upsert ignores time and synthetic voice ID changes, saves real edits, and 
       let writes = 0;
       const put = IDBObjectStore.prototype.put;
       IDBObjectStore.prototype.put = function (...args) {
-        writes += 1;
+        if (this.name === "chats") writes += 1;
         return put.apply(this, args);
       };
       try {
@@ -178,12 +178,14 @@ test("upsert ignores time and synthetic voice ID changes, saves real edits, and 
     assert.deepEqual(result.unchanged, result.first);
     assert.equal(result.unchangedWrites, 0);
     assert.equal(result.updateWrites, 1);
+    assert.equal(result.changed.revision, result.first.revision + 1);
     assert.equal(result.changed.chats[0].id, "one");
     assert.equal(result.changed.chats[0].turns[0].answer.text, "real update");
     assert.match(result.invalidError, /invalid browser archive chat/);
     assert.deepEqual(result.afterInvalid, result.changed);
     assert.equal(result.newest.skipped, 2);
     assert.equal(result.newest.chats.length, 30);
+    assert.equal(result.newest.revision, result.changed.revision + 30);
     assert.equal(result.physicalRows, 32); // Thirty healthy rows plus the independently corrupt rows.
     assert.equal(result.newest.chats[0].id, "fresh-30");
     assert.ok(result.newest.chats.every(({ id }) => id.startsWith("fresh-")));
@@ -256,10 +258,11 @@ test("clear reports its committed result and lets the caller retry failed legacy
       const retried = await archive.clearArchive();
       return { before, partial, reread, rawPreserved, delayed, retried, legacyRaw: localStorage.getItem(legacy.CHAT_HISTORY_KEY) };
     });
-    assert.equal(result.partial.legacyCleanupPending, true);
     assert.deepEqual(result.partial.chats, []);
     assert.notEqual(result.partial.generation, result.before.generation);
-    assert.deepEqual(result.reread, { chats: [], generation: result.partial.generation, skipped: 0 });
+    const { legacyCleanupPending, ...committed } = result.partial;
+    assert.equal(legacyCleanupPending, true);
+    assert.deepEqual(result.reread, committed);
     assert.deepEqual(result.delayed, result.reread);
     assert.equal(result.rawPreserved, true);
     assert.equal(result.retried.legacyCleanupPending, undefined);
@@ -292,5 +295,259 @@ test("a failed IndexedDB clear keeps both the archived chats and the legacy roll
     assert.equal(result.failure, "forced clear failure");
     assert.deepEqual(result.after, result.before);
     assert.equal(result.preserved, true);
+  } finally { await page.close(); }
+});
+
+for (const version of [1, 2]) test(`upgrading a populated v${version} database preserves rows and fences old opens`, async () => {
+  const page = await openTab();
+  try {
+    const result = await page.evaluate(async version => {
+      let priorConnectionClosed = false;
+      await new Promise((resolve, reject) => {
+        const open = indexedDB.open(dbName, version);
+        open.onerror = () => reject(open.error);
+        open.onupgradeneeded = () => {
+          open.result.createObjectStore("chats", { keyPath: "id" }).put(chat("already-archived"));
+          open.result.createObjectStore("meta").put({ generation: "existing-generation", migrationSkipped: 0 }, "archive");
+        };
+        open.onsuccess = () => {
+          const db = open.result;
+          db.onversionchange = () => {
+            db.close();
+            priorConnectionClosed = true;
+          };
+          resolve();
+        };
+      });
+      localStorage.setItem(legacy.CHAT_HISTORY_KEY, JSON.stringify([chat("do-not-import")]));
+      const before = await archive.readArchive();
+      const rejectedOld = await new Promise((resolve) => {
+        const open = indexedDB.open(dbName, version);
+        open.onerror = () => resolve(open.error.name);
+        open.onsuccess = () => { open.result.close(); resolve(null); };
+      });
+      const unchanged = await archive.saveArchive(chat("already-archived", "2026-10-11T00:00:00Z"), before.generation);
+      const changed = await archive.saveArchive({ ...chat("already-archived"), title: "changed" }, before.generation);
+      const stale = await archive.saveArchive(chat("old-tab"), "wrong-generation");
+      const missingExpectedGeneration = await archive.beginArchiveDeletion(undefined, null, "missing-generation");
+      return { before, unchanged, changed, stale, missingExpectedGeneration, rejectedOld, priorConnectionClosed };
+    }, version);
+    assert.equal(result.priorConnectionClosed, true);
+    assert.equal(result.rejectedOld, "VersionError");
+    assert.equal(result.before.generation, "existing-generation");
+    assert.equal(result.before.revision, 0);
+    assert.deepEqual(result.before.pendingDeletions, []);
+    assert.deepEqual(result.before.chats.map(({ id }) => id), ["already-archived"]);
+    assert.deepEqual(result.unchanged, result.before);
+    assert.equal(result.changed.revision, 1);
+    assert.equal(result.changed.chats[0].title, "changed");
+    assert.deepEqual(result.stale, result.changed);
+    assert.deepEqual(result.missingExpectedGeneration, { ...result.changed, deletion: null });
+  } finally { await page.close(); }
+});
+
+test("a delayed clear keeps only generations started after its confirmation", async () => {
+  const page = await openTab();
+  const other = await openTab(page.url());
+  try {
+    const original = await page.evaluate(async () => {
+      const { generation } = await archive.readArchive();
+      const before = await archive.reserveArchiveOrder();
+      await archive.saveArchive(chat("unstamped", "2099-01-01T00:00:00Z"), generation);
+      await archive.saveArchive(chat("earlier"), generation, before);
+      return { generation, before, first: await archive.reserveArchiveOrder() };
+    });
+    const during = await other.evaluate(async ({ generation }) => {
+      const order = await archive.reserveArchiveOrder();
+      await archive.saveArchive(chat("saved-during-delay"), generation, order);
+      return order;
+    }, original);
+    const cleared = await page.evaluate(({ generation, first }) => archive.beginArchiveDeletion(generation, null, "first", first), original);
+    assert.equal(original.first.instanceId, during.instanceId);
+    assert.ok(original.before.order < original.first.order && original.first.order < during.order);
+    assert.equal(cleared.clearedThrough, original.first.order);
+    assert.deepEqual(cleared.chats.map(({ id }) => id), ["saved-during-delay"]);
+    const saved = await other.evaluate(async ({ generation, before, first }) => {
+      await archive.saveArchive(chat("stale"), generation, before);
+      await archive.saveArchive(chat("at-cutoff"), generation, first);
+      return await archive.saveArchive(chat("live-during-delay"), generation, await archive.reserveArchiveOrder());
+    }, original);
+    assert.deepEqual(saved.chats.map(({ id }) => id).sort(), ["live-during-delay", "saved-during-delay"]);
+    await page.evaluate(() => archive.finishArchiveLegacyDeletion("first"));
+    const after = await other.evaluate(async ({ generation, during }) => {
+      const current = await archive.readArchive();
+      await archive.beginArchiveDeletion(current.generation, null, "second", await archive.reserveArchiveOrder());
+      return await archive.saveArchive(chat("delayed-repeat"), generation, during);
+    }, { ...original, during });
+    assert.ok(after.clearedThrough > during.order);
+    assert.deepEqual(after.chats, []);
+  } finally { await Promise.all([page.close(), other.close()]); }
+});
+
+test("a surviving tab cannot save an old transcript after browser database recreation", async () => {
+  const page = await openTab();
+  const other = await openTab(page.url());
+  try {
+    const old = await page.evaluate(async () => {
+      const { generation } = await archive.readArchive();
+      let start;
+      for (let index = 0; index < 5; index++) start = await archive.reserveArchiveOrder();
+      return { generation, start };
+    });
+    const replacement = await other.evaluate(async () => {
+      await new Promise((resolve, reject) => {
+        const request = indexedDB.deleteDatabase(dbName);
+        request.onsuccess = resolve;
+        request.onerror = () => reject(request.error);
+      });
+      const { generation } = await archive.readArchive();
+      const position = await archive.reserveArchiveOrder();
+      await archive.beginArchiveDeletion(generation, null, "after-reset", position);
+      return position;
+    });
+    assert.notEqual(replacement.instanceId, old.start.instanceId);
+    assert.ok(old.start.order > replacement.order);
+    const after = await page.evaluate(({ generation, start }) => archive.saveArchive(chat("old-open-tab"), generation, start), old);
+    assert.deepEqual(after.chats, []);
+    assert.equal(after.instanceId, replacement.instanceId);
+  } finally { await Promise.all([page.close(), other.close()]); }
+});
+
+test("same-generation CAS commits one clear and tab reload resumes the same deletion intent", async () => {
+  const page = await openTab();
+  const other = await openTab(page.url());
+  try {
+    const before = await page.evaluate(async () => {
+      localStorage.setItem(legacy.CHAT_HISTORY_KEY, JSON.stringify([chat("old")]));
+      return archive.readArchive();
+    });
+    const attempt = (tab, id) => tab.evaluate(({ generation, id }) =>
+      archive.beginArchiveDeletion(generation, { sessionId: id, generation: "server-generation" }, id),
+    { generation: before.generation, id });
+    const results = await Promise.all([attempt(page, "intent-a"), attempt(other, "intent-b")]);
+    const winner = results.find(({ deletion }) => deletion !== null);
+    const loser = results.find(({ deletion }) => deletion === null);
+    assert.ok(winner && loser);
+    assert.equal(winner.revision, before.revision + 1);
+    assert.equal(loser.revision, winner.revision);
+    assert.equal(loser.generation, winner.generation);
+    assert.deepEqual(winner.chats, []);
+    assert.deepEqual(winner.pendingDeletions, [winner.deletion]);
+    assert.deepEqual(loser.pendingDeletions, winner.pendingDeletions);
+    assert.equal(winner.deletion.target.sessionId, winner.deletion.id);
+    assert.equal(winner.deletion.target.generation, "server-generation");
+    assert.equal(winner.deletion.generation, winner.generation);
+    assert.equal(winner.deletion.serverPending, true);
+    assert.equal(winner.deletion.legacyPending, true);
+
+    await other.reload();
+    await other.addScriptTag({ content: fixture });
+    const resumed = await other.evaluate(async ({ generation, id, previousGeneration }) => {
+      const resumed = await archive.readArchive();
+      const oldRaw = localStorage.getItem(legacy.CHAT_HISTORY_KEY) !== null;
+      const stale = await archive.saveArchive(chat("stale"), previousGeneration);
+      const saved = await archive.saveArchive(chat("fresh"), generation);
+      const reused = await archive.beginArchiveDeletion(previousGeneration, null, id);
+      const remove = Storage.prototype.removeItem;
+      let failed = false;
+      try {
+        Storage.prototype.removeItem = function () { throw new Error("mirror unavailable"); };
+        await archive.finishArchiveLegacyDeletion(id);
+      } catch { failed = true; }
+      finally { Storage.prototype.removeItem = remove; }
+      return { oldRaw, resumed, stale, saved, reused, failed, afterFailure: await archive.readArchive() };
+    }, { generation: winner.generation, id: winner.deletion.id, previousGeneration: before.generation });
+    assert.equal(resumed.oldRaw, true);
+    assert.deepEqual(resumed.resumed.pendingDeletions, [winner.deletion]);
+    assert.deepEqual(resumed.stale, resumed.resumed);
+    assert.deepEqual(resumed.reused.deletion, winner.deletion);
+    assert.equal(resumed.reused.revision, resumed.saved.revision);
+    assert.equal(resumed.failed, true);
+    assert.deepEqual(resumed.afterFailure, resumed.saved);
+
+    const id = winner.deletion.id;
+    const finishServer = (tab) => tab.evaluate((id) => archive.finishArchiveServerDeletion(id), id);
+    await Promise.all([finishServer(page), finishServer(other)]);
+    const serverFinished = await other.evaluate(() => archive.readArchive());
+    assert.equal(serverFinished.revision, resumed.saved.revision + 1);
+    assert.deepEqual(serverFinished.pendingDeletions, [{ ...winner.deletion, serverPending: false }]);
+    const finishLegacy = (tab) => tab.evaluate((id) => archive.finishArchiveLegacyDeletion(id), id);
+    await Promise.all([finishLegacy(page), finishLegacy(other)]);
+    const final = await page.evaluate(async ({ id, generation }) => ({
+      state: await archive.readArchive(),
+      retry: await archive.beginArchiveDeletion(generation, null, id),
+      raw: localStorage.getItem(legacy.CHAT_HISTORY_KEY),
+    }), { id, generation: before.generation });
+    assert.deepEqual(final.state.pendingDeletions, []);
+    assert.equal(final.state.revision, serverFinished.revision + 1);
+    assert.equal(final.state.generation, winner.generation);
+    assert.deepEqual(final.state.chats.map(({ id }) => id), ["fresh"]);
+    assert.deepEqual(final.retry, { ...final.state, deletion: null });
+    assert.equal(final.raw, null);
+  } finally { await Promise.all([page.close(), other.close()]); }
+});
+
+test("new clears supersede older mirror work and preserve records under an intervening legacy marker", async () => {
+  const page = await openTab();
+  try {
+    const result = await page.evaluate(async () => {
+      const before = await archive.readArchive();
+      const first = await archive.beginArchiveDeletion(before.generation, { sessionId: "server", generation: "bound" }, "first");
+      const latest = await archive.beginArchiveDeletion(first.generation, null, "latest");
+      const marker = "v2:external-legacy-clear";
+      const key = legacy.CHAT_ITEM_PREFIX + "revision/revived";
+      localStorage.setItem(legacy.CHAT_CLEAR_EVENT_KEY, marker);
+      const raw = JSON.stringify({ ...chat("revived"), clearToken: marker });
+      localStorage.setItem(key, raw);
+      const saved = await archive.saveArchive(chat("current"), latest.generation);
+      await archive.finishArchiveLegacyDeletion("first");
+      const unchanged = await archive.readArchive();
+      await archive.finishArchiveLegacyDeletion("latest");
+      return {
+        first, latest, saved, unchanged, after: await archive.readArchive(),
+        marker: localStorage.getItem(legacy.CHAT_CLEAR_EVENT_KEY),
+        preserved: localStorage.getItem(key) === raw,
+      };
+    });
+    const serverOnly = { ...result.first.deletion, legacyPending: false };
+    assert.deepEqual(result.latest.pendingDeletions, [serverOnly, result.latest.deletion]);
+    assert.equal(result.latest.deletion.serverPending, false);
+    assert.deepEqual(result.unchanged, result.saved);
+    assert.deepEqual(result.after.pendingDeletions, [serverOnly]);
+    assert.deepEqual(result.after.chats.map(({ id }) => id), ["current"]);
+    assert.equal(result.after.revision, result.saved.revision + 1);
+    assert.equal(result.marker, "v2:external-legacy-clear");
+    assert.equal(result.preserved, true);
+  } finally { await page.close(); }
+});
+
+for (const marker of [null, "v2:unverified-legacy-clear"]) test(`a recovered legacy mirror with an unknown clear marker stays intact (${marker})`, async () => {
+  const page = await openTab();
+  try {
+    const result = await page.evaluate(async (marker) => {
+      const before = await archive.readArchive();
+      const key = legacy.CHAT_ITEM_PREFIX + "unverified";
+      const raw = JSON.stringify({ ...chat("unverified"), clearToken: marker });
+      if (marker !== null) localStorage.setItem(legacy.CHAT_CLEAR_EVENT_KEY, marker);
+      localStorage.setItem(key, raw);
+      const read = Storage.prototype.getItem;
+      let cleared;
+      try {
+        Storage.prototype.getItem = function (key) {
+          if (key === legacy.CHAT_CLEAR_EVENT_KEY) throw new Error("storage blocked");
+          return read.call(this, key);
+        };
+        cleared = await archive.beginArchiveDeletion(before.generation, null, "clear");
+      } finally { Storage.prototype.getItem = read; }
+      const deferred = await archive.finishArchiveLegacyDeletion("clear").then(() => false,
+        error => error instanceof archive.LegacyArchiveMarkerUnverifiedError);
+      return {
+        cleared, deferred, current: await archive.readArchive(),
+        preserved: localStorage.getItem(legacy.CHAT_CLEAR_EVENT_KEY) === marker && localStorage.getItem(key) === raw,
+      };
+    }, marker);
+    assert.equal(result.deferred, true);
+    assert.equal(result.preserved, true);
+    assert.deepEqual(result.current.pendingDeletions, [result.cleared.deletion]);
   } finally { await page.close(); }
 });

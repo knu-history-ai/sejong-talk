@@ -13,6 +13,16 @@ export type VoicePhase =
   | "ended" // 정상 종료
   | "error";
 
+export function createVoiceCloseScope() {
+  let pending = Promise.resolve();
+  return {
+    wait: () => pending,
+    track: (closing: Promise<void>) => { pending = closing; },
+  };
+}
+
+export type VoiceCloseScope = ReturnType<typeof createVoiceCloseScope>;
+
 export type VoiceErrorCode =
   | "micDenied"
   | "micUnavailable"
