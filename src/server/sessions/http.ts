@@ -6,6 +6,7 @@ import { SessionError, isSessionError, type SessionStore, type SessionHandle } f
 export interface SessionHttpConfig {
   origin: string;
   cookieName: string;
+  cookiePath?: string;
   secure: boolean;
 }
 
@@ -42,11 +43,15 @@ export function getSessionHttpConfig(request: Request): SessionHttpConfig {
   } catch {
     throw new SessionError("UNAVAILABLE", 503, "서버의 접속 주소 설정을 확인하고 있습니다. 잠시 후 다시 시도해 주세요.");
   }
-  const cookieBase = process.env.NEXT_PUBLIC_SEJONG_BASE_PATH ? "sejong_preview_session" : "sejong_session";
+  const previewPath = process.env.NEXT_PUBLIC_SEJONG_BASE_PATH;
+  const cookieName = previewPath
+    ? (url.protocol === "https:" ? "__Secure-sejong_preview_session" : "sejong_preview_session")
+    : (url.protocol === "https:" ? "__Host-sejong_session" : "sejong_session");
   return {
     origin: url.origin,
     secure: url.protocol === "https:",
-    cookieName: url.protocol === "https:" ? "__Host-" + cookieBase : cookieBase,
+    cookieName,
+    ...(previewPath ? { cookiePath: previewPath } : {}),
   };
 }
 
@@ -86,7 +91,7 @@ function setCookie(
   response: NextResponse, config: SessionHttpConfig, token: string, clear = false,
 ): void {
   response.cookies.set(config.cookieName, token, {
-    httpOnly: true, secure: config.secure, sameSite: "strict", path: "/",
+    httpOnly: true, secure: config.secure, sameSite: "strict", path: config.cookiePath ?? "/",
     ...(clear ? { maxAge: 0, expires: new Date(0) } : {}),
   });
 }
