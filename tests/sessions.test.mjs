@@ -138,6 +138,23 @@ test("excessive rotation preserves replay protection and recovers after retentio
   assert.ok(h.create());
 });
 
+test("scoped delete and restart stop at the retired token cap", t => {
+  const h = harness(t, { maxSessions: 1 });
+  const first = h.create();
+  let current = first;
+  for (let i = 0; i < 1000; i++) {
+    if (i > 0) current = h.create(current.token);
+    h.store.revoke(current.token, current.session.sessionId);
+  }
+  for (let i = 0; i < 3; i++) {
+    assert.throws(() => h.create(current.token), { code: "UNAVAILABLE" });
+    assert.throws(() => h.store.recover(current.token), { code: "UNAVAILABLE" });
+  }
+  assert.throws(() => h.create(first.token), expired, "the oldest tombstone is retained");
+  h.advance(ABSOLUTE_TIMEOUT_MS);
+  assert.ok(h.create(current.token));
+});
+
 test("a fresh store after restart rejects previously issued credentials", t => {
   const h = harness(t); const { token } = h.create();
   const restarted = new SessionStore();

@@ -1,4 +1,4 @@
-import type { CreateSessionResponse, SessionId, TurnRequest, TurnResponse } from "@/contracts";
+import type { CreateSessionResponse, ReusedSessionResponse, SessionId, TurnRequest, TurnResponse } from "@/contracts";
 
 async function send(url: string, method: string, { body, signal, headers }: {
   body?: unknown; signal?: AbortSignal; headers?: Record<string, string>;
@@ -13,8 +13,14 @@ async function send(url: string, method: string, { body, signal, headers }: {
   return result;
 }
 
-export async function createChatSession(): Promise<CreateSessionResponse> {
-  const result = await send("/api/sessions", "POST", { body: { characterId: "sejong" } });
+export async function createChatSession(): Promise<CreateSessionResponse | ReusedSessionResponse> {
+  const body = { characterId: "sejong" };
+  let result = await send("/api/sessions", "POST", { body });
+  if (result.status === "failed" && result.code === "SESSION_EXPIRED") {
+    // Send the browser's current cookie again without rotating it if it is now active.
+    result = await send("/api/sessions", "POST", { body, headers: { "x-sejong-session-recovery": "1" } });
+    if (result.status === "reused") return result;
+  }
   if (result.status !== "created") throw new Error(result.message ?? "대화를 시작하지 못했어요.");
   return result;
 }

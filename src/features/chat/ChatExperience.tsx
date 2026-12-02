@@ -397,7 +397,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     sessionIdRef.current = session.sessionId;
     setIntro(session.intro);
     setRecommended(session.suggestedQuestions);
-    notifySessionChange();
+    if (session.status === "created") notifySessionChange();
   }
 
   async function reset() {
