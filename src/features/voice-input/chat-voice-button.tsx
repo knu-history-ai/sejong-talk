@@ -2,7 +2,8 @@
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { MAX_RECORDING_MS, VoiceRecorder, type Snapshot } from "./recorder";
-import { serverTranscribe } from "./transcription";
+import { serverTranscribe, transcribeForSession } from "./transcription";
+import type { SessionBinding } from "../chat/session-v2";
 
 type Props = {
   /** Disable while an answer is loading or the session has expired. Disabling cancels work in progress. */
@@ -15,6 +16,7 @@ type Props = {
   onBusyChange?: (busy: boolean) => void;
   /** Called when the server reports SESSION_EXPIRED. */
   onSessionExpired?: () => void;
+  binding?: SessionBinding | null;
   /** Stop TTS playback here before the microphone opens. */
   onBeforeRecording?: () => void;
   icon?: ReactNode;
@@ -23,7 +25,7 @@ type Props = {
 const BUSY = ["permission", "recording", "stopping", "transcribing"];
 
 /** Compact chat-composer voice control. Mount with key={sessionId} so a reset invalidates late results. */
-export function ChatVoiceButton({ disabled = false, draft, onTranscript, onBusyChange, onSessionExpired, onBeforeRecording, icon }: Props) {
+export function ChatVoiceButton({ disabled = false, draft, onTranscript, onBusyChange, onSessionExpired, onBeforeRecording, binding, icon }: Props) {
   const [state, setState] = useState<Snapshot>({ phase: "idle", elapsedMs: 0, message: "" });
   const [confirmReplace, setConfirmReplace] = useState(false);
   const recorder = useRef<VoiceRecorder | null>(null);
@@ -34,7 +36,7 @@ export function ChatVoiceButton({ disabled = false, draft, onTranscript, onBusyC
     const controller = new VoiceRecorder((next) => {
       setState(next);
       if (next.phase === "error" && next.code === "SESSION_EXPIRED") callbacks.current.onSessionExpired?.();
-    }, (text) => callbacks.current.onTranscript(text), serverTranscribe);
+    }, (text) => callbacks.current.onTranscript(text), binding ? (recording, signal) => transcribeForSession(recording, signal, binding) : serverTranscribe);
     recorder.current = controller;
     const leave = () => controller.cancel();
     const visibility = () => { if (document.hidden) controller.cancel(); };
@@ -46,7 +48,7 @@ export function ChatVoiceButton({ disabled = false, draft, onTranscript, onBusyC
       window.removeEventListener("pagehide", leave);
       document.removeEventListener("visibilitychange", visibility);
     };
-  }, []);
+  }, [binding]);
 
   const busy = BUSY.includes(state.phase);
   useEffect(() => { onBusyChange?.(busy); }, [busy, onBusyChange]);

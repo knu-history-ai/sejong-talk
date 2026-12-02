@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useReducer, useRef } from "react";
+import type { SessionBinding } from "../chat/session-v2";
 import { startSpeechEngineVoice, type StartSession, type VoiceController } from "./speech-engine-client";
 import { canStartVoice, initialVoiceState, voiceReducer } from "./voice-state";
 
@@ -14,7 +15,7 @@ const loadStartSession: () => Promise<StartSession> = async () => {
  * 실시간 음성 PoC 화면(#93/PR #94)에서 쓰는 훅.
  * state.phase로 '듣는 중'·'답변 준비 중'·'답변 중'을, state.error로 오류 안내를 고른다.
  */
-export function useSpeechEngineVoice() {
+export function useSpeechEngineVoice(binding?: SessionBinding | null, prepareBinding?: () => Promise<SessionBinding>) {
   const [state, dispatch] = useReducer(voiceReducer, initialVoiceState);
   const controller = useRef<VoiceController | null>(null);
   const pendingClose = useRef<Promise<void>>(Promise.resolve());
@@ -33,6 +34,15 @@ export function useSpeechEngineVoice() {
       // 새 마이크·토큰·SDK 연결을 시작하지 않는다.
       await pendingClose.current;
       if (disposed.current || epoch.current !== attempt) return;
+      let expected = binding;
+      if (prepareBinding) {
+        try { expected = await prepareBinding(); }
+        catch {
+          if (!disposed.current && epoch.current === attempt) dispatch({ type: "fail", code: "sessionExpired" });
+          return;
+        }
+      }
+      if (disposed.current || epoch.current !== attempt) return;
       const startSession = await loadStartSession().catch(() => undefined);
       if (disposed.current || epoch.current !== attempt) return;
       controller.current = startSpeechEngineVoice((event) => {
@@ -41,13 +51,14 @@ export function useSpeechEngineVoice() {
         getUserMedia: navigator.mediaDevices?.getUserMedia?.bind(navigator.mediaDevices),
         isSecureContext: window.isSecureContext,
         fetchImpl: fetch.bind(window),
+        binding: expected,
         startSession,
       });
     } finally {
       // 취소된 이전 import가 새 시작의 잠금을 풀지 않게 한다.
       if (epoch.current === attempt) starting.current = false;
     }
-  }, [state.phase]);
+  }, [binding, prepareBinding, state.phase]);
 
   const stop = useCallback(async () => {
     const stopping = ++epoch.current;

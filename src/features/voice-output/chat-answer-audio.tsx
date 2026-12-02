@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from "react";
 import { browserUuid } from "../../lib/browser-uuid";
+import type { SessionBinding } from "../chat/session-v2";
 import { fetchApprovedSpeech, SpeechPlaybackError } from "./speech-client";
 import { useVoicePlayback } from "./use-voice-playback";
 
@@ -15,11 +16,12 @@ type Props = {
   /** Cancel downloads and release audio before a session change or microphone opens. */
   cancelRef?: Ref<() => void>;
   onSessionExpired?: () => void;
+  binding?: SessionBinding | null;
   icon?: ReactNode;
 };
 
 /** Chat-styled wrapper around the W03-05 approved-answer playback. Mount with key={answerId}. */
-export function ChatAnswerAudio({ answerId, speed, autoPlay = false, disabled = false, cancelRef, onSessionExpired, icon }: Props) {
+export function ChatAnswerAudio({ answerId, speed, autoPlay = false, disabled = false, cancelRef, onSessionExpired, binding, icon }: Props) {
   const { status, play, stop: stopPlayback, replay, setSpeed, reset } = useVoicePlayback();
   const pending = useRef<AbortController | null>(null);
   const [loading, setLoading] = useState(false);
@@ -48,18 +50,18 @@ export function ChatAnswerAudio({ answerId, speed, autoPlay = false, disabled = 
       if (pending.current === controller) setLoading(false);
     }, { once: true });
     try {
-      const blob = await fetchApprovedSpeech({ requestId: browserUuid(), answerId }, controller.signal);
+      const blob = await fetchApprovedSpeech({ requestId: browserUuid(), answerId }, controller.signal, undefined, binding);
       if (pending.current !== controller || controller.signal.aborted) return;
       setLoading(false);
       await play(blob);
     } catch (cause) {
       if (pending.current !== controller || controller.signal.aborted) return;
-      if (cause instanceof SpeechPlaybackError && cause.code === "SESSION_EXPIRED") expiredRef.current?.();
+      if (cause instanceof SpeechPlaybackError && (cause.code === "SESSION_EXPIRED" || (binding && cause.code === "REQUEST_CONFLICT"))) expiredRef.current?.();
       setError(cause instanceof SpeechPlaybackError ? cause.message : "음성을 재생하지 못했어요. 다시 눌러 주세요.");
     } finally {
       if (pending.current === controller) { pending.current = null; setLoading(false); }
     }
-  }, [answerId, disabled, play, reset]);
+  }, [answerId, binding, disabled, play, reset]);
 
   const stop = useCallback((release = false) => {
     pending.current?.abort();

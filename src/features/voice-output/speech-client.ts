@@ -1,4 +1,5 @@
 import { appPath } from "../../lib/app-scope";
+import { sessionHeaders, type SessionBinding } from "../chat/session-v2";
 import type { SpeechRequest, SpeechResponse } from "../../contracts";
 
 export class SpeechPlaybackError extends Error {
@@ -29,11 +30,12 @@ export async function fetchApprovedSpeech(
   input: SpeechRequest,
   signal: AbortSignal,
   fetchImpl: typeof fetch = fetch,
+  binding?: SessionBinding | null,
 ): Promise<Blob> {
   signal.throwIfAborted();
   const response = await fetchImpl(appPath("/api/speech"), {
     method: "POST", credentials: "same-origin", cache: "no-store", signal,
-    headers: { "Content-Type": "application/json" }, body: JSON.stringify(input),
+    headers: { "Content-Type": "application/json", ...sessionHeaders(binding) }, body: JSON.stringify(input),
   });
   if (!response.ok) return throwApiError(response);
   const result = await readJson(response);
@@ -46,6 +48,7 @@ export async function fetchApprovedSpeech(
   }
   const audio = await fetchImpl(appPath(result.audio.url), {
     credentials: "same-origin", cache: "no-store", signal,
+    ...(binding ? { headers: sessionHeaders(binding) } : {}),
   });
   if (!audio.ok) return throwApiError(audio);
   if (audio.headers.get("content-type")?.split(";")[0].trim() !== result.audio.mimeType) {

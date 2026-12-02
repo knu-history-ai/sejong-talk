@@ -1,5 +1,7 @@
 "use client";
 
+import { useCallback, useEffect, useRef } from "react";
+import { createPreviewStarter, previewSessions } from "../chat/session-v2";
 import { useSpeechEngineVoice } from "./use-speech-engine-voice";
 import { VOICE_ERROR_MESSAGES, canStartVoice, type VoicePhase } from "./voice-state";
 
@@ -20,7 +22,20 @@ const PHASE_LABEL: Record<VoicePhase, string> = {
  * 이 화면은 Speech Engine 연결·마이크·끼어들기만 확인하려고 둔다.
  */
 export function RealtimeVoiceTest() {
-  const { state, start, stop } = useSpeechEngineVoice();
+  const starter = useRef<ReturnType<typeof createPreviewStarter> | null>(null);
+  const prepare = useCallback(async () => {
+    const current = starter.current ??= createPreviewStarter();
+    return current.start(current.capture());
+  }, []);
+  useEffect(() => {
+    if (!previewSessions) return;
+    const current = starter.current ??= createPreviewStarter();
+    current.restore();
+    const leave = () => current.move();
+    window.addEventListener("pagehide", leave);
+    return () => { window.removeEventListener("pagehide", leave); leave(); };
+  }, []);
+  const { state, start, stop } = useSpeechEngineVoice(undefined, previewSessions ? prepare : undefined);
   const error = state.error ? VOICE_ERROR_MESSAGES[state.error] : null;
   const canStart = canStartVoice(state.phase);
   const t = state.timing;

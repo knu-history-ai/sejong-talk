@@ -18,6 +18,7 @@ export type VoiceErrorCode =
   | "micUnavailable"
   | "insecureContext"
   | "pocDisabled"
+  | "sessionExpired"
   | "tokenFailed"
   | "connectFailed"
   | "disconnected";
@@ -38,6 +39,10 @@ export const VOICE_ERROR_MESSAGES: Record<VoiceErrorCode, { title: string; messa
   pocDisabled: {
     title: "음성 대화 시험이 꺼져 있어요",
     message: "서버의 실시간 음성 시험 설정(켜기·키·Speech Engine ID)이 끝나지 않았어요. 담당자에게 알려 주세요.",
+  },
+  sessionExpired: {
+    title: "대화가 만료됐어요",
+    message: "새 대화를 시작한 뒤 다시 말해 주세요.",
   },
   tokenFailed: {
     title: "음성 대화를 시작하지 못했어요",

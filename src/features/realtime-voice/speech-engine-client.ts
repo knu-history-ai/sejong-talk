@@ -1,4 +1,5 @@
 import { appPath } from "../../lib/app-scope";
+import { sessionHeaders, type SessionBinding } from "../chat/session-v2";
 import { createLocalBargeIn, readLocalBargeInOptions, type LocalBargeIn, type LocalBargeInConfig } from "./local-barge-in";
 import type { VoiceErrorCode, VoiceEvent } from "./voice-state";
 
@@ -45,6 +46,7 @@ export type SpeechEngineDeps = {
   isSecureContext?: boolean;
   fetchImpl?: typeof fetch;
   startSession?: StartSession;
+  binding?: SessionBinding | null;
   now?: () => number;
   /** 준비 신호가 오지 않을 때 '듣는 중'으로 넘어가기까지 기다리는 시간(ms). 테스트에서 줄인다. */
   readyFallbackMs?: number;
@@ -86,7 +88,7 @@ export async function checkMicrophone(deps: SpeechEngineDeps): Promise<void> {
   for (const track of stream.getTracks()) track.stop();
 }
 
-export async function fetchConversationToken(fetchImpl: typeof fetch, signal?: AbortSignal): Promise<string> {
+export async function fetchConversationToken(fetchImpl: typeof fetch, signal?: AbortSignal, binding?: SessionBinding | null): Promise<string> {
   let response: Response;
   try {
     response = await fetchImpl(appPath(TOKEN_ENDPOINT), {
@@ -94,11 +96,13 @@ export async function fetchConversationToken(fetchImpl: typeof fetch, signal?: A
       credentials: "same-origin",
       cache: "no-store",
       signal,
+      ...(binding ? { headers: sessionHeaders(binding) } : {}),
     });
   } catch (error) {
     if (signal?.aborted) throw error;
     throw new VoiceStartError("tokenFailed");
   }
+  if (binding && (response.status === 401 || response.status === 409)) throw new VoiceStartError("sessionExpired");
   if (response.status === 404 || response.status === 503) {
     const body = await response.json().catch(() => null);
     if (body?.code === "REALTIME_POC_DISABLED" || body?.code === "REALTIME_POC_NOT_CONFIGURED") throw new VoiceStartError("pocDisabled");
@@ -185,7 +189,7 @@ export function startSpeechEngineVoice(onEvent: (event: VoiceEvent) => void, dep
       if (stopped) return;
       dispatch({ type: "micGranted" });
       if (!deps.fetchImpl || !deps.startSession) throw new VoiceStartError("connectFailed");
-      const token = await fetchConversationToken(deps.fetchImpl, abort.signal);
+      const token = await fetchConversationToken(deps.fetchImpl, abort.signal, deps.binding);
       if (stopped) return;
       let started: VoiceSessionHandle;
       try {

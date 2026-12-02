@@ -1,11 +1,13 @@
 "use client";
 
 import Image from "next/image";
-import { appPath, APP_SESSION_CHANGE_KEY } from "../../lib/app-scope";
+import { appPath, appStorageKey, APP_SESSION_CHANGE_KEY } from "../../lib/app-scope";
 import { browserUuid } from "../../lib/browser-uuid";
 import { requestSampleTurn } from "./sample-turn";
 import { CHAT_CLEAR_EVENT_KEY, CHAT_HISTORY_KEY, clearAllSavedChats, mergeConversationTurns, readSavedChats, saveChat, type Conversation, type OrderedVoiceLine, type SavedChat } from "./chat-history";
 import { ChatVoiceButton } from "../voice-input/chat-voice-button";
+import { clearArchive, readArchive, saveArchive } from "./chat-history-v2";
+import { createPreviewStarter, deletePreviewSession, previewSessions, readPreviewSession, type SessionBinding } from "./session-v2";
 import { ChatAnswerAudio } from "../voice-output/chat-answer-audio";
 import { ChatTransportError, createChatSession, deleteChatSession, newChatStartAttempt, restorePendingChatStart, storePendingChatStart, requestTurn, cancelTurn } from "./api";
 import { FormEvent, KeyboardEvent, ReactNode, useEffect, useRef, useState } from "react";
@@ -15,6 +17,8 @@ import { canStartVoice, VOICE_ERROR_MESSAGES, type VoiceLine, type VoicePhase } 
 type IconName = "arrow" | "clock" | "plus" | "close" | "mic" | "send" | "speaker" | "document" | "chevron" | "info";
 
 const suggestions = ["한글은 왜 만들었나요?", "백성을 위해 어떤 일을 했나요?", "장영실은 어떤 사람인가요?"];
+const archiveChangeKey = appStorageKey("sejong-archive-change");
+const previewChannel = appStorageKey("sejong-lifecycle");
 const welcome = "만나서 반갑구나. 내게 궁금한 것이 있느냐? 한글부터 조선의 일상까지, 함께 이야기해 보자꾸나.";
 const FIXED_ANSWERS: Record<string, { text: string; sources: { id: string; title: string; institution: string; url: string }[] }> = {
   "한글은왜만들었나요?": {
@@ -47,6 +51,12 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   const [starting, setStarting] = useState(false);
   const startingRef = useRef(false);
   const sessionIdRef = useRef<string | null>(null);
+  const binding = useRef<SessionBinding | null>(null);
+  const starter = useRef<ReturnType<typeof createPreviewStarter> | null>(null);
+  const sessionNotice = useRef(0);
+  const archiveGeneration = useRef<string | null>(null);
+  const archiveReads = useRef(0);
+  const lastArchive = useRef<{ id: string; history: Conversation[]; voice: OrderedVoiceLine[] } | null>(null);
   const startAttempt = useRef<ReturnType<typeof newChatStartAttempt> | null>(null);
   const [intro, setIntro] = useState(welcome);
   const [recommended, setRecommended] = useState(suggestions);
@@ -108,8 +118,12 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   }
 
   useEffect(() => {
-    startAttempt.current ??= restorePendingChatStart();
+    if (previewSessions) {
+      starter.current ??= createPreviewStarter();
+      starter.current.restore();
+    } else startAttempt.current ??= restorePendingChatStart();
     return () => {
+      starter.current?.move();
       activeRequest.current?.abort();
       if (fixedSpeech.current) window.speechSynthesis?.cancel();
     };
@@ -121,6 +135,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     input.current?.focus();
   }, [voiceBusy]);
   useEffect(() => {
+    if (previewSessions) return;
     try { chatClearToken.current = window.localStorage.getItem(CHAT_CLEAR_EVENT_KEY); } catch { /* Storage may be unavailable. */ }
     const changed = (event: StorageEvent) => {
       if ((event.key === CHAT_HISTORY_KEY && event.newValue === null) || event.key === CHAT_CLEAR_EVENT_KEY) {
@@ -167,6 +182,82 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     };
     window.addEventListener("storage", changed);
     return () => window.removeEventListener("storage", changed);
+  }, [started, showSamples]);
+  useEffect(() => {
+    if (!previewSessions) return;
+    let disposed = false;
+    let channel: BroadcastChannel | undefined;
+    try { if (typeof BroadcastChannel !== "undefined") channel = new BroadcastChannel(previewChannel); }
+    catch { /* Storage and focus still notify this tab. */ }
+
+    const verifySession = () => {
+      const target = binding.current;
+      if (!target || !started || showSamples) return;
+      void readPreviewSession().then(current => {
+        if (disposed || binding.current !== target || !started) return;
+        if (current.generation === target.generation && current.session?.sessionId === target.sessionId) return;
+        void voiceStop.current?.();
+        expireSession();
+      }).catch(() => { /* A temporary network failure does not prove replacement. */ });
+    };
+    const verifyArchive = () => {
+      const reading = ++archiveReads.current;
+      void readArchive().then(state => {
+        if (disposed || reading !== archiveReads.current) return;
+        setSavedChats(state.chats);
+        if (!archiveGeneration.current || archiveGeneration.current === state.generation) return;
+        setSelectedChat(null);
+        archiveGeneration.current = state.generation;
+        clearGeneration.current += 1;
+        cancelAnswer();
+        stopFixedAnswerSpeech();
+        void voiceStop.current?.();
+        setHistoryState([]);
+        voiceLinesRef.current = [];
+        setVoiceLines([]);
+        setVoiceRevision(value => value + 1);
+        archiveId.current = null;
+        lastArchive.current = null;
+        nextOrder.current = 0;
+        setQuestion("");
+        setHistoryOpen(false);
+        setHomeConfirm(false);
+        setResetOpen(false);
+      }).catch(() => { /* The next explicit archive action reports a storage error. */ });
+    };
+
+    const notify = (kind: unknown) => {
+      if (kind === "session") {
+        sessionNotice.current += 1;
+        verifySession();
+      }
+      if (kind === "archive") verifyArchive();
+    };
+    const storage = (event: StorageEvent) => {
+      if (event.key === APP_SESSION_CHANGE_KEY) notify("session");
+      if (event.key === archiveChangeKey) notify("archive");
+    };
+    const message = (event: MessageEvent) => notify(event.data);
+    const resume = () => { verifyArchive(); verifySession(); };
+    const move = () => starter.current?.move();
+    window.addEventListener("storage", storage);
+    window.addEventListener("focus", resume);
+    window.addEventListener("pageshow", resume);
+    window.addEventListener("popstate", move);
+    window.addEventListener("pagehide", move);
+    channel?.addEventListener("message", message);
+    verifySession();
+    return () => {
+      disposed = true;
+      channel?.close();
+      window.removeEventListener("storage", storage);
+      window.removeEventListener("focus", resume);
+      window.removeEventListener("pageshow", resume);
+      window.removeEventListener("popstate", move);
+      window.removeEventListener("pagehide", move);
+    };
+  // The active session snapshot is read from refs so late notifications can't act on a newer binding.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [started, showSamples]);
   useEffect(() => {
     const container = dialogue.current;
@@ -217,13 +308,13 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     try {
       const response = showSamples
         ? await requestSampleTurn({ requestId, text }, { signal: controller.signal, fail })
-        : await requestTurn({ requestId, text }, controller.signal);
+        : await requestTurn({ requestId, text }, controller.signal, binding.current);
       if (activeRequest.current !== controller || controller.signal.aborted) return;
       if (response.status === "approved") {
         setHistoryState((items) => items.map((item, position) => position === index ? { ...item, answer: response.answer, status: "answered" } : item));
       } else if (response.status === "failed") {
         setHistoryState((items) => items.map((item, position) => position === index ? { ...item, error: response, status: "failed" } : item));
-        if (response.code === "SESSION_EXPIRED") expireSession();
+        if (response.code === "SESSION_EXPIRED" || (previewSessions && response.code === "REQUEST_CONFLICT")) expireSession();
       } else if (response.status === "cancelled") {
         setHistoryState((items) => items.map((item, position) => position === index ? { ...item, status: "cancelled" } : item));
       }
@@ -241,11 +332,12 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   function cancelAnswer() {
     cancelAudio.current?.();
     const controller = activeRequest.current;
-    if (controller && requestIdRef.current && !showSamples) void cancelTurn(requestIdRef.current).catch(() => setNotice("취소 확인에 실패했어요. 새 대화로 초기화할 수 있어요."));
+    if (controller && requestIdRef.current && !showSamples) void cancelTurn(requestIdRef.current, binding.current).catch(() => setNotice("취소 확인에 실패했어요. 새 대화로 초기화할 수 있어요."));
     activeRequest.current = null;
     controller?.abort();
     setLoading(false);
-    setHistoryState((items) => items.map((item) => item.status === "loading" ? { ...item, status: "cancelled" } : item));
+    setHistoryState(items => items.some(item => item.status === "loading")
+      ? items.map(item => item.status === "loading" ? { ...item, status: "cancelled" } : item) : items);
   }
 
   function retry(index: number) {
@@ -305,10 +397,56 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     }
   }
 
+  async function archivePreviewChat(): Promise<boolean> {
+    const currentHistory = historyRef.current;
+    const currentVoice = voiceLinesRef.current;
+    if (!currentHistory.length && !currentVoice.length) return true;
+    try {
+      const generation = archiveGeneration.current ?? (await readArchive()).generation;
+      const id = archiveId.current ??= browserUuid();
+      const previous = lastArchive.current;
+      if (previous?.id === id && previous.history === currentHistory && previous.voice === currentVoice) return true;
+      const turns = mergeConversationTurns(currentHistory, currentVoice);
+      const state = await saveArchive({ id, title: turns[0]?.question.slice(0, 40) ?? "음성 대화", savedAt: new Date().toISOString(), sample: showSamples, turns }, generation);
+      setSavedChats(state.chats);
+      if (state.generation !== generation) {
+        archiveGeneration.current = state.generation;
+        clearGeneration.current += 1;
+        setHistoryState([]);
+        voiceLinesRef.current = [];
+        setVoiceLines([]);
+        archiveId.current = null;
+        lastArchive.current = null;
+        nextOrder.current = 0;
+        return false;
+      }
+      lastArchive.current = { id, history: currentHistory, voice: currentVoice };
+      setArchiveError("");
+      return true;
+    } catch {
+      const message = "대화를 보관하지 못했어요. 브라우저 저장 공간과 설정을 확인해 주세요. 현재 대화는 유지됩니다.";
+      setArchiveError(message);
+      setNotice(message);
+      return false;
+    }
+  }
+
   function openSavedChats() {
     setDeleteConfirm(false);
     setSelectedChat(null);
     setArchiveError("");
+    if (previewSessions) {
+      const reading = ++archiveReads.current;
+      setHistoryOpen(true);
+      void readArchive().then(state => {
+        if (reading !== archiveReads.current) return;
+        setSavedChats(state.chats);
+        if (state.skipped) setArchiveError("읽을 수 없는 기록을 제외하고 표시했어요.");
+      }).catch(() => {
+        if (reading === archiveReads.current) setArchiveError("이 브라우저의 이전 대화를 읽지 못했어요.");
+      });
+      return;
+    }
     try { setSavedChats(readSavedChats(window.localStorage)); }
     catch { setSavedChats([]); setArchiveError("이 브라우저의 이전 대화를 읽지 못했어요."); }
     setHistoryOpen(true);
@@ -318,6 +456,16 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     try { return window.localStorage.getItem(APP_SESSION_CHANGE_KEY); } catch { return null; }
   }
 
+  function notifyPreview(kind: "archive" | "session") {
+    try { window.localStorage.setItem(kind === "archive" ? archiveChangeKey : APP_SESSION_CHANGE_KEY, browserUuid()); }
+    catch { /* Tab notifications can also use BroadcastChannel. */ }
+    if (typeof BroadcastChannel === "undefined") return;
+    try {
+      const channel = new BroadcastChannel(previewChannel);
+      try { channel.postMessage(kind); } finally { channel.close(); }
+    } catch { /* The server and archive transactions still enforce current generations. */ }
+  }
+
   async function deleteAllChats() {
     if (startingRef.current) return;
     startingRef.current = true;
@@ -325,17 +473,36 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     setDeleting(true);
     setArchiveError("");
     const sessionToDelete = sessionIdRef.current;
+    const bindingToDelete = binding.current;
     const sessionMarkerBeforeDelete = readSessionChangeMarker();
     try {
       stopFixedAnswerSpeech();
       await voiceStop.current?.();
       // Marker + records are removed together; if storage is full the marker is retried after space is freed.
       let storageCleared = false;
+      let legacyCleanupPending = false;
       try {
-        chatClearToken.current = clearAllSavedChats(window.localStorage, browserUuid());
+        if (previewSessions) {
+          archiveReads.current += 1;
+          const result = await clearArchive();
+          legacyCleanupPending = result.legacyCleanupPending === true;
+          archiveGeneration.current = result.generation;
+          notifyPreview("archive");
+        } else chatClearToken.current = clearAllSavedChats(window.localStorage, browserUuid());
         storageCleared = true;
       } catch {
         // Even if localStorage is full, still revoke the server session below.
+      }
+      if (previewSessions && !storageCleared) {
+        cancelAnswer();
+        if (bindingToDelete) {
+          try {
+            await deletePreviewSession(bindingToDelete);
+            notifyPreview("session");
+          } catch { /* Preserve the transcript and let the user retry. */ }
+        }
+        setArchiveError("기록을 삭제하지 못했어요. 브라우저 저장 공간 설정을 확인하고 다시 시도해 주세요.");
+        return;
       }
       cancelAudio.current?.();
       const controller = activeRequest.current;
@@ -363,8 +530,13 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       // The marker skips a known replacement. The server also checks the ID if
       // the new cookie arrived before the replacement tab could write its marker.
       const sessionChanged = readSessionChangeMarker() !== sessionMarkerBeforeDelete;
-      if (sessionToDelete && !sessionChanged) {
-        try { await deleteChatSession(sessionToDelete); }
+      if ((previewSessions && bindingToDelete) || (!previewSessions && sessionToDelete && !sessionChanged)) {
+        try {
+          if (bindingToDelete) {
+            await deletePreviewSession(bindingToDelete);
+            notifyPreview("session");
+          } else if (sessionToDelete) await deleteChatSession(sessionToDelete);
+        }
         catch {
           setArchiveError(storageCleared
             ? "브라우저 기록은 삭제했지만 서버 세션 정리에 실패했어요. 전체 삭제를 다시 시도해 주세요."
@@ -377,10 +549,14 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
         return;
       }
       sessionIdRef.current = null;
+      binding.current = null;
+      lastArchive.current = null;
       setDeleteConfirm(false);
       setHistoryOpen(false);
       setStarted(false);
-      setNotice("모든 대화 기록을 삭제했어요.");
+      setNotice(legacyCleanupPending
+        ? "현재 대화 기록은 삭제했어요. 구버전 기록 정리를 완료하려면 다시 시도해 주세요."
+        : "모든 대화 기록을 삭제했어요.");
     } catch {
       setArchiveError("기록을 삭제하지 못했어요. 브라우저 저장 공간 설정을 확인하고 다시 시도해 주세요.");
     } finally {
@@ -396,7 +572,22 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     catch { /* Local storage may be unavailable; the active API session still works. */ }
   }
 
-  async function startServerSession() {
+  async function startServerSession(entry?: number, expectedGeneration?: string) {
+    if (previewSessions) {
+      const activeStarter = starter.current ??= createPreviewStarter();
+      const requestEntry = entry ?? activeStarter.capture();
+      const state = await readArchive();
+      activeStarter.assertEntry(requestEntry);
+      archiveGeneration.current = state.generation;
+      const next = await activeStarter.start(requestEntry, expectedGeneration, () => sessionNotice.current);
+      activeStarter.assertEntry(requestEntry);
+      binding.current = { generation: next.generation, sessionId: next.sessionId };
+      sessionIdRef.current = next.sessionId;
+      setIntro(next.intro);
+      setRecommended(next.suggestedQuestions);
+      notifyPreview("session");
+      return;
+    }
     const attempt = startAttempt.current ??= newChatStartAttempt();
     storePendingChatStart(attempt);
     const session = await createChatSession(attempt).catch(error => {
@@ -415,6 +606,10 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   }
 
   async function reset() {
+    if (previewSessions) {
+      await transitionPreview("reset");
+      return;
+    }
     if (startingRef.current) return;
     const generation = clearGeneration.current;
     const expectedClearToken = chatClearToken.current;
@@ -450,15 +645,18 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     if (startingRef.current) return;
     // Returning home already archives the conversation before showing this button.
     startingRef.current = true; setStarting(true); setNotice("");
+    const entry = previewSessions ? (starter.current ??= createPreviewStarter()).capture() : undefined;
     const sample = process.env.NODE_ENV === "development" && new URLSearchParams(window.location.search).get("sample") === "1";
     try {
-      if (!sample) await startServerSession();
+      if (previewSessions && sample) archiveGeneration.current = (await readArchive()).generation;
+      if (!sample) await startServerSession(entry);
       setHistoryState([]);
       voiceLinesRef.current = []; nextOrder.current = 0;
       setVoiceLines([]);
       setQuestionMode("text");
       setVoiceRevision((value) => value + 1);
       archiveId.current = null;
+      lastArchive.current = null;
       setQuestion("");
       setSessionExpired(false);
       setSourceOpen(false);
@@ -473,7 +671,63 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     else void returnHome();
   }
 
+  async function transitionPreview(destination: "home" | "reset") {
+    if (startingRef.current) return;
+    startingRef.current = true;
+    setStarting(true);
+    const activeStarter = starter.current ??= createPreviewStarter();
+    const entry = activeStarter.capture();
+    const expected = sessionExpired ? undefined : binding.current?.generation;
+    const generation = clearGeneration.current;
+    try {
+      stopFixedAnswerSpeech();
+      await voiceStop.current?.();
+      activeStarter.assertEntry(entry);
+      if (generation !== clearGeneration.current) return;
+      cancelAnswer();
+      if (!await archivePreviewChat() || generation !== clearGeneration.current) return;
+      activeStarter.assertEntry(entry);
+      if (destination === "reset" && !showSamples) await startServerSession(entry, expected);
+      activeStarter.assertEntry(entry);
+
+      if (destination === "home") {
+        setHomeConfirm(false);
+        setStarted(false);
+      }
+      setHistoryState([]);
+      voiceLinesRef.current = [];
+      setVoiceLines([]);
+      setVoiceRevision(value => value + 1);
+      setQuestionMode("text");
+      nextOrder.current = 0;
+      archiveId.current = null;
+      lastArchive.current = null;
+      setQuestion("");
+      setSourceOpen(false);
+      setResetOpen(false);
+      setHistoryOpen(false);
+      setSessionExpired(false);
+      setNotice("");
+      setFailNextAnswer(false);
+      setAutoListen(false);
+      setSpeed(1);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "새 대화를 시작하지 못했어요.");
+      if (destination === "reset") {
+        setResetOpen(false);
+        setSessionExpired(true);
+      }
+    } finally {
+      startingRef.current = false;
+      setStarting(false);
+    }
+  }
+
   async function returnHome() {
+    if (previewSessions) {
+      await transitionPreview("home");
+      return;
+    }
     const generation = clearGeneration.current;
     const expectedClearToken = chatClearToken.current;
     stopFixedAnswerSpeech();
@@ -603,7 +857,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
                 {item.status === "failed" && <div className="answer-bubble error-bubble" role="alert"><p>{item.error?.message ?? "답변을 가져오지 못했어요. 다시 시도해 주세요."}</p><div className="recovery-actions"><button className="primary-button" disabled={loading || starting || sessionExpired || item.error?.retryable === false} onClick={() => retry(index)}>다시 시도</button><button className="outline-button" disabled={loading || starting || sessionExpired} onClick={() => selectQuestion(item.question)}>질문 수정하기</button></div></div>}
                 {item.status === "cancelled" && <div className="answer-bubble cancelled-bubble"><p>답변 준비를 멈췄어요.</p></div>}
                 {item.status === "answered" && index === history.length - 1 && !loading && !sessionExpired && <>
-                {!item.fixed && <div className="answer-actions">{!showSamples && item.answer?.answerId ? <ChatAnswerAudio key={item.answer.answerId} answerId={item.answer.answerId} speed={speed} autoPlay={autoListen} disabled={voiceBusy || starting || sessionExpired || (voiceModeEnabled && questionMode === "voice")} cancelRef={cancelAudio} onSessionExpired={expireSession} icon={<Icon name="speaker" />} /> : <button className="primary-button listen-button" onClick={() => setNotice("예시 대화에서는 답변 듣기를 사용할 수 없어요.")}><Icon name="speaker" />답변 듣기</button>}<div className="speed-control"><span id="speed-label">재생 속도</span><div role="group" aria-labelledby="speed-label">{[0.8, 1, 1.2].map((value) => <button key={value} aria-pressed={speed === value} onClick={() => setSpeed(value)}>{value}배</button>)}</div></div></div>}
+                {!item.fixed && <div className="answer-actions">{!showSamples && item.answer?.answerId ? <ChatAnswerAudio key={item.answer.answerId} answerId={item.answer.answerId} binding={binding.current} speed={speed} autoPlay={autoListen} disabled={voiceBusy || starting || sessionExpired || (voiceModeEnabled && questionMode === "voice")} cancelRef={cancelAudio} onSessionExpired={expireSession} icon={<Icon name="speaker" />} /> : <button className="primary-button listen-button" onClick={() => setNotice("예시 대화에서는 답변 듣기를 사용할 수 없어요.")}><Icon name="speaker" />답변 듣기</button>}<div className="speed-control"><span id="speed-label">재생 속도</span><div role="group" aria-labelledby="speed-label">{[0.8, 1, 1.2].map((value) => <button key={value} aria-pressed={speed === value} onClick={() => setSpeed(value)}>{value}배</button>)}</div></div></div>}
                 <div className="source-card" ref={sourceCard}><button className="source-toggle" aria-expanded={sourceOpen} aria-controls="answer-sources" onClick={() => setSourceOpen(!sourceOpen)}><Icon name="document" /><span>이 이야기의 출처 보기</span><Icon name="chevron" /></button>{sourceOpen && <div id="answer-sources">{item.answer?.sources.length ? <ul>{item.answer.sources.map((source) => <li key={source.id}><strong>{source.title}</strong><p>{source.institution}</p>{/^https?:\/\//i.test(source.url) && <a href={source.url} target="_blank" rel="noopener noreferrer">원문 보기</a>}</li>)}</ul> : <p>이 답변에는 연결된 출처가 없어요.</p>}</div>}</div>
                 </>}
               </div></div>
@@ -621,9 +875,9 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
           </div>}
           <form className="composer" onSubmit={ask} hidden={questionMode === "voice"}>
             <div className="composer-label"><label htmlFor="question">이어서 궁금한 점을 물어보세요</label><small>{question.length} / 500</small></div>
-            <div className={`composer-controls ${voiceModeEnabled ? "text-mode-controls" : ""}`}><textarea ref={input} id="question" value={question} onChange={(event) => setQuestion(event.target.value)} onKeyDown={handleQuestionKeyDown} maxLength={500} rows={2} placeholder={sessionExpired ? "새 대화를 시작해 주세요." : "세종대왕에게 궁금한 것을 물어보세요."} disabled={loading || starting || sessionExpired || voiceBusy} />{!voiceModeEnabled && (showSamples ? <button type="button" className="outline-button mic-button" disabled={loading || starting || sessionExpired} onClick={() => setNotice("예시 대화에서는 음성 질문을 사용할 수 없어요. 글로 입력해 주세요.")}><Icon name="mic" /><span>말로 질문</span></button> : <ChatVoiceButton icon={<Icon name="mic" />} draft={question} disabled={loading || starting || sessionExpired} onBeforeRecording={() => cancelAudio.current?.()} onBusyChange={setVoiceBusy} onSessionExpired={expireSession} onTranscript={(text) => { setQuestion(text.slice(0, 500)); focusAfterVoice.current = true; }} />)}<button className="primary-button send-button" disabled={!question.trim() || loading || starting || sessionExpired || voiceBusy}><Icon name="send" /><span>{loading ? "답변 준비 중" : "질문 보내기"}</span></button></div>
+            <div className={`composer-controls ${voiceModeEnabled ? "text-mode-controls" : ""}`}><textarea ref={input} id="question" value={question} onChange={(event) => setQuestion(event.target.value)} onKeyDown={handleQuestionKeyDown} maxLength={500} rows={2} placeholder={sessionExpired ? "새 대화를 시작해 주세요." : "세종대왕에게 궁금한 것을 물어보세요."} disabled={loading || starting || sessionExpired || voiceBusy} />{!voiceModeEnabled && (showSamples ? <button type="button" className="outline-button mic-button" disabled={loading || starting || sessionExpired} onClick={() => setNotice("예시 대화에서는 음성 질문을 사용할 수 없어요. 글로 입력해 주세요.")}><Icon name="mic" /><span>말로 질문</span></button> : <ChatVoiceButton icon={<Icon name="mic" />} binding={binding.current} draft={question} disabled={loading || starting || sessionExpired} onBeforeRecording={() => cancelAudio.current?.()} onBusyChange={setVoiceBusy} onSessionExpired={expireSession} onTranscript={(text) => { setQuestion(text.slice(0, 500)); focusAfterVoice.current = true; }} />)}<button className="primary-button send-button" disabled={!question.trim() || loading || starting || sessionExpired || voiceBusy}><Icon name="send" /><span>{loading ? "답변 준비 중" : "질문 보내기"}</span></button></div>
           </form>
-          {voiceModeEnabled && started && <VoiceQuestionMode key={voiceRevision} active={questionMode === "voice" && !sessionExpired} configured={voiceConfigured} mockEnabled={showSamples} stopRef={voiceStop} onLinesChange={receiveVoiceLines} />}
+          {voiceModeEnabled && started && <VoiceQuestionMode key={voiceRevision} binding={binding.current} active={questionMode === "voice" && !sessionExpired} configured={voiceConfigured} mockEnabled={showSamples} stopRef={voiceStop} onLinesChange={receiveVoiceLines} onSessionExpired={expireSession} />}
           {showSamples && <details className="sample-controls"><summary>예시 상태 확인</summary><p>실제 서비스 연결 전, 오류와 만료 상황을 확인하는 개발용 메뉴예요.</p><label><input type="checkbox" checked={failNextAnswer} disabled={loading || sessionExpired} onChange={(event) => setFailNextAnswer(event.target.checked)} /> 다음 질문에서 답변 오류 보기</label><button className="outline-button" disabled={sessionExpired} onClick={expireSession}>세션 만료 보기</button></details>}
         </section>
         <p className="chat-footer">역사 자료를 바탕으로 재구성한 AI예요. 실제 세종대왕이 남긴 말과는 다를 수 있어요.</p>
@@ -676,8 +930,11 @@ const VOICE_HINT: Record<VoicePhase, string> = {
   error: "대화를 시작하면 세종대왕과 음성으로 이야기할 수 있어요.",
 };
 
-function VoiceQuestionMode({ active, configured, mockEnabled = false, stopRef, onLinesChange }: { active: boolean; configured: boolean; mockEnabled?: boolean; stopRef: { current: (() => Promise<void>) | null }; onLinesChange: (lines: VoiceLine[]) => void }) {
-  const { state, start, stop } = useSpeechEngineVoice();
+function VoiceQuestionMode({ active, binding, configured, mockEnabled = false, stopRef, onLinesChange, onSessionExpired }: {
+  binding?: SessionBinding | null; active: boolean; configured: boolean; mockEnabled?: boolean;
+  stopRef: { current: (() => Promise<void>) | null }; onLinesChange: (lines: VoiceLine[]) => void; onSessionExpired: () => void;
+}) {
+  const { state, start, stop } = useSpeechEngineVoice(binding);
   const [mockPhase, setMockPhase] = useState<VoicePhase>("idle");
   const [mockLines, setMockLines] = useState<VoiceLine[]>([]);
   const [delayStop, setDelayStop] = useState(false);
@@ -747,6 +1004,7 @@ function VoiceQuestionMode({ active, configured, mockEnabled = false, stopRef, o
     return () => { if (stopRef.current === activeStop) stopRef.current = null; };
   });
   useEffect(() => { onLinesChange(lines); }, [lines, onLinesChange]);
+  useEffect(() => { if (active && !mockEnabled && state.error === "sessionExpired") onSessionExpired(); }, [active, mockEnabled, onSessionExpired, state.error]);
   useEffect(() => { if (!active && !["idle", "ended", "ending"].includes(phase)) void activeStop(); }, [active, phase]);
   return <section className="poc-control-card voice-mode-panel" aria-label="음성 대화" hidden={!active}>
     <div className="poc-status-row"><span className={`poc-status-dot voice-phase-${phase}`} aria-hidden="true" /><div><span className="poc-status-label">대화 상태</span><p className="poc-status-value" role="status">{effectiveConfigured ? VOICE_STATUS[phase] : "음성 대화를 사용할 수 없어요"}</p></div></div>
