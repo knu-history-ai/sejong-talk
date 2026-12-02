@@ -100,6 +100,58 @@ test("retention counts a compatible write made while the current tab is saving",
   assert.deepEqual(result.slice(0, 2).map((item) => item.id), ["current-tab", "other-tab"]);
   assert.deepEqual(readSavedChats(disk), result);
 });
+
+test("v2 saves can replace a record from the previous per-ID layout", () => {
+  const disk = storage();
+  const clearToken = clearAllSavedChats(disk, "previous-layout");
+  const previous = { ...legacyChat("shared-id"), clearToken };
+  const previousKey = `${CHAT_ITEM_PREFIX}${encodeURIComponent(clearToken)}/${previous.id}`;
+  disk.setItem(previousKey, JSON.stringify(previous));
+  assert.deepEqual(readSavedChats(disk), [previous]);
+
+  saveChat(disk, { ...chat(previous.id), title: "updated", savedAt: "2026-10-08T00:00:00Z" });
+
+  assert.equal(disk.getItem(previousKey), null);
+  assert.equal(disk.length, 2); // The marker and one revision.
+  assert.deepEqual(readSavedChats(disk).map(({ id, title }) => [id, title]), [[previous.id, "updated"]]);
+});
+
+test("v2 eviction cannot remove an updated revision saved immediately before removeItem", () => {
+  const disk = storage();
+  const clearToken = clearAllSavedChats(disk, "eviction-race");
+  saveChat(disk, chat("shared-id"), { expectedClearToken: clearToken });
+  const previousKey = Array.from({ length: disk.length }, (_, i) => disk.key(i))
+    .find((key) => key.startsWith(CHAT_ITEM_PREFIX));
+  assert.ok(previousKey);
+  for (let i = 0; i < MAX_SAVED_CHATS - 1; i++) {
+    saveChat(disk, { ...chat(`existing-${i}`), savedAt: "2026-10-08T00:00:00Z" });
+  }
+  const update = { ...chat("shared-id"), title: "saved by the other tab", savedAt: "2026-10-10T00:00:00Z" };
+  let interleaved = false;
+  const racing = {
+    ...disk,
+    get length() { return disk.length; },
+    removeItem(key) {
+      if (key === previousKey) {
+        interleaved = true;
+        // Tab A has checked the old value. Tab B updates the same chat before A deletes that key.
+        assert.equal(saveChat(disk, update, { expectedClearToken: clearToken })[0].title, update.title);
+      }
+      disk.removeItem(key);
+    },
+  };
+
+  saveChat(racing, { ...chat("current-tab"), savedAt: "2026-10-09T00:00:00Z" });
+
+  assert.equal(interleaved, true);
+  assert.equal(disk.getItem(previousKey), null);
+  const saved = readSavedChats(disk);
+  assert.deepEqual(saved.slice(0, 2).map(({ id, title }) => [id, title]),
+    [[update.id, update.title], ["current-tab", chat("current-tab").title]]);
+  assert.equal(saved.length, MAX_SAVED_CHATS);
+  assert.equal(disk.length, MAX_SAVED_CHATS + 1);
+});
+
 test("corrupted or unavailable storage fails without overwriting existing records", () => {
   const disk = storage();
   disk.setItem(CHAT_HISTORY_KEY, "broken-json");
