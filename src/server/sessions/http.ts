@@ -194,11 +194,13 @@ export async function createSessionResponse(
     const id = request.headers.get("x-sejong-start-id");
     const previousToken = readToken(request, config);
     if (config.cookiePath) {
+      const generation = request.headers.get("x-sejong-generation");
+      if (!generation) throw new SessionError("REQUEST_CONFLICT", 409, "테스트 버전이 업데이트됐어요. 이 탭을 새로고침해 주세요.");
       store.browserStatus(previousToken);
       if (!id || !previewStartUuid.test(id)) throw new SessionError("INVALID_INPUT", 400, creationError);
       await readCreationBody(request);
-      const { generation, session } = store.startBrowserSession(previousToken, request.headers.get("x-sejong-generation"), id.toLowerCase());
-      return NextResponse.json<BrowserStartResponse>({ ...describeSession(session), generation }, {
+      const started = store.startBrowserSession(previousToken, generation, id.toLowerCase());
+      return NextResponse.json<BrowserStartResponse>({ ...describeSession(started.session), generation: started.generation }, {
         status: 201, headers: { "Cache-Control": "no-store" },
       });
     }

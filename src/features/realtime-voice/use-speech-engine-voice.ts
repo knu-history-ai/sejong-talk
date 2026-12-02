@@ -15,10 +15,11 @@ const loadStartSession: () => Promise<StartSession> = async () => {
  * 실시간 음성 PoC 화면(#93/PR #94)에서 쓰는 훅.
  * state.phase로 '듣는 중'·'답변 준비 중'·'답변 중'을, state.error로 오류 안내를 고른다.
  */
-export function useSpeechEngineVoice(binding?: SessionBinding | null, prepareBinding?: () => Promise<SessionBinding>) {
+export function useSpeechEngineVoice(binding?: SessionBinding | null, prepareBinding?: (signal: AbortSignal) => Promise<SessionBinding>) {
   const [state, dispatch] = useReducer(voiceReducer, initialVoiceState);
   const controller = useRef<VoiceController | null>(null);
   const pendingClose = useRef<Promise<void>>(Promise.resolve());
+  const pendingBinding = useRef<AbortController | null>(null);
   const starting = useRef(false);
   const epoch = useRef(0);
   const disposed = useRef(false);
@@ -36,10 +37,14 @@ export function useSpeechEngineVoice(binding?: SessionBinding | null, prepareBin
       if (disposed.current || epoch.current !== attempt) return;
       let expected = binding;
       if (prepareBinding) {
-        try { expected = await prepareBinding(); }
+        const preparation = new AbortController();
+        pendingBinding.current = preparation;
+        try { expected = await prepareBinding(preparation.signal); }
         catch {
           if (!disposed.current && epoch.current === attempt) dispatch({ type: "fail", code: "sessionExpired" });
           return;
+        } finally {
+          if (pendingBinding.current === preparation) pendingBinding.current = null;
         }
       }
       if (disposed.current || epoch.current !== attempt) return;
@@ -63,6 +68,7 @@ export function useSpeechEngineVoice(binding?: SessionBinding | null, prepareBin
   const stop = useCallback(async () => {
     const stopping = ++epoch.current;
     starting.current = false;
+    pendingBinding.current?.abort();
     const current = controller.current;
     controller.current = null;
     if (!disposed.current) dispatch({ type: "endRequested" });
@@ -78,6 +84,7 @@ export function useSpeechEngineVoice(binding?: SessionBinding | null, prepareBin
     if (state.phase === "error" || state.phase === "ended") {
       ++epoch.current;
       starting.current = false;
+      pendingBinding.current?.abort();
       const current = controller.current;
       controller.current = null;
       if (current) pendingClose.current = current.dispose();
@@ -91,6 +98,7 @@ export function useSpeechEngineVoice(binding?: SessionBinding | null, prepareBin
       disposed.current = true;
       ++epoch.current;
       starting.current = false;
+      pendingBinding.current?.abort();
       const current = controller.current;
       controller.current = null;
       if (current) pendingClose.current = current.dispose();

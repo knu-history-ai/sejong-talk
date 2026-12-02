@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef } from "react";
-import { createPreviewStarter, previewSessions } from "../chat/session-v2";
+import { createPreviewStarter, notifyPreview, previewSessions } from "../chat/session-v2";
 import { useSpeechEngineVoice } from "./use-speech-engine-voice";
 import { VOICE_ERROR_MESSAGES, canStartVoice, type VoicePhase } from "./voice-state";
 
@@ -23,9 +23,11 @@ const PHASE_LABEL: Record<VoicePhase, string> = {
  */
 export function RealtimeVoiceTest() {
   const starter = useRef<ReturnType<typeof createPreviewStarter> | null>(null);
-  const prepare = useCallback(async () => {
+  const prepare = useCallback(async (signal: AbortSignal) => {
     const current = starter.current ??= createPreviewStarter();
-    return current.start(current.capture());
+    const binding = await current.start(current.capture(), undefined, undefined, signal);
+    notifyPreview("session");
+    return binding;
   }, []);
   useEffect(() => {
     if (!previewSessions) return;

@@ -1,5 +1,5 @@
 import type { CreateSessionResponse } from "../../contracts";
-import { appPath, appStorageKey } from "../../lib/app-scope";
+import { appPath, appStorageKey, APP_SESSION_CHANGE_KEY } from "../../lib/app-scope";
 import { browserUuid } from "../../lib/browser-uuid";
 
 export const previewSessions = appPath("/") !== "/";
@@ -8,6 +8,8 @@ type StartedSession = CreateSessionResponse & SessionBinding;
 type BrowserStatus = { status: "current"; generation: string; session: CreateSessionResponse | null };
 type PendingStart = { id: string; generation: string };
 const pendingKey = appStorageKey("sejong-pending-preview-start");
+export const archiveChangeKey = appStorageKey("sejong-archive-change");
+export const previewChannel = appStorageKey("sejong-lifecycle");
 
 class SessionApiError extends Error {
   constructor(message: string, readonly status: number) { super(message); }
@@ -15,6 +17,16 @@ class SessionApiError extends Error {
 
 export function sessionHeaders(binding?: SessionBinding | null): Record<string, string> {
   return binding ? { "X-Sejong-Session-Id": binding.sessionId, "X-Sejong-Generation": binding.generation } : {};
+}
+
+export function notifyPreview(kind: "archive" | "session") {
+  try { window.localStorage.setItem(kind === "archive" ? archiveChangeKey : APP_SESSION_CHANGE_KEY, browserUuid()); }
+  catch { /* Tab notifications can also use BroadcastChannel. */ }
+  if (typeof BroadcastChannel === "undefined") return;
+  try {
+    const channel = new BroadcastChannel(previewChannel);
+    try { channel.postMessage(kind); } finally { channel.close(); }
+  } catch { /* The server and archive transactions still enforce current generations. */ }
 }
 
 function openBrowserIdentity(): Promise<IDBDatabase> {
@@ -130,13 +142,15 @@ export function createPreviewStarter() {
     if (entry !== expected) throw new Error("이 화면에서 새 대화를 다시 시작해 주세요.");
   }
 
-  async function start(entryAtStart: number, expected?: string, notification = () => 0): Promise<StartedSession> {
+  async function start(entryAtStart: number, expected?: string, notification = () => 0, signal?: AbortSignal): Promise<StartedSession> {
     assertEntry(entryAtStart);
+    signal?.throwIfAborted();
     const observed = await prepareBrowser();
     const retry = pending && (observed.session !== null || observed.generation === pending.generation) ? pending : null;
     // Only a deliberate Start may replace a session. A retry follows its original generation.
     const attempt = retry ?? { id: browserUuid(), generation: expected ?? observed.generation };
     assertEntry(entryAtStart);
+    signal?.throwIfAborted();
     pending = attempt;
     updatePending(attempt);
     let result: StartedSession;

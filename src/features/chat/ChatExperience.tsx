@@ -1,13 +1,13 @@
 "use client";
 
 import Image from "next/image";
-import { appPath, appStorageKey, APP_SESSION_CHANGE_KEY } from "../../lib/app-scope";
+import { appPath, APP_SESSION_CHANGE_KEY } from "../../lib/app-scope";
 import { browserUuid } from "../../lib/browser-uuid";
 import { requestSampleTurn } from "./sample-turn";
 import { CHAT_CLEAR_EVENT_KEY, CHAT_HISTORY_KEY, clearAllSavedChats, mergeConversationTurns, readSavedChats, saveChat, type Conversation, type OrderedVoiceLine, type SavedChat } from "./chat-history";
 import { ChatVoiceButton } from "../voice-input/chat-voice-button";
 import { clearArchive, readArchive, saveArchive } from "./chat-history-v2";
-import { createPreviewStarter, deletePreviewSession, previewSessions, readPreviewSession, type SessionBinding } from "./session-v2";
+import { archiveChangeKey, createPreviewStarter, deletePreviewSession, notifyPreview, previewChannel, previewSessions, readPreviewSession, type SessionBinding } from "./session-v2";
 import { ChatAnswerAudio } from "../voice-output/chat-answer-audio";
 import { ChatTransportError, createChatSession, deleteChatSession, newChatStartAttempt, restorePendingChatStart, storePendingChatStart, requestTurn, cancelTurn } from "./api";
 import { FormEvent, KeyboardEvent, ReactNode, useEffect, useRef, useState } from "react";
@@ -17,8 +17,6 @@ import { canStartVoice, VOICE_ERROR_MESSAGES, type VoiceLine, type VoicePhase } 
 type IconName = "arrow" | "clock" | "plus" | "close" | "mic" | "send" | "speaker" | "document" | "chevron" | "info";
 
 const suggestions = ["한글은 왜 만들었나요?", "백성을 위해 어떤 일을 했나요?", "장영실은 어떤 사람인가요?"];
-const archiveChangeKey = appStorageKey("sejong-archive-change");
-const previewChannel = appStorageKey("sejong-lifecycle");
 const welcome = "만나서 반갑구나. 내게 궁금한 것이 있느냐? 한글부터 조선의 일상까지, 함께 이야기해 보자꾸나.";
 const FIXED_ANSWERS: Record<string, { text: string; sources: { id: string; title: string; institution: string; url: string }[] }> = {
   "한글은왜만들었나요?": {
@@ -454,16 +452,6 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
 
   function readSessionChangeMarker(): string | null {
     try { return window.localStorage.getItem(APP_SESSION_CHANGE_KEY); } catch { return null; }
-  }
-
-  function notifyPreview(kind: "archive" | "session") {
-    try { window.localStorage.setItem(kind === "archive" ? archiveChangeKey : APP_SESSION_CHANGE_KEY, browserUuid()); }
-    catch { /* Tab notifications can also use BroadcastChannel. */ }
-    if (typeof BroadcastChannel === "undefined") return;
-    try {
-      const channel = new BroadcastChannel(previewChannel);
-      try { channel.postMessage(kind); } finally { channel.close(); }
-    } catch { /* The server and archive transactions still enforce current generations. */ }
   }
 
   async function deleteAllChats() {
