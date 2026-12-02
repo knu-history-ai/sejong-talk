@@ -113,6 +113,64 @@ async function withContext(fn) {
   }
 }
 
+test("an outdated tab cannot expire a newer conversation or change archived records", async () => {
+  await withContext(async context => {
+    const older = await context.newPage();
+    await open(older);
+    await start(older);
+    await ask(older, "백성을 위해 어떤 일을 했나요?");
+    await goHome(older);
+
+    const newer = await context.newPage();
+    await open(newer);
+    await start(newer);
+    await ask(newer);
+    const before = await (await api(context, "/api/sessions/browser")).json();
+    const archivedRows = () => newer.evaluate(async () => {
+      const read = request => new Promise((resolve, reject) => {
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      const db = await read(indexedDB.open("sejong-preview:/sejong-review:sejong-chat-archive-v2"));
+      try { return await read(db.transaction("chats").objectStore("chats").getAll()); }
+      finally { db.close(); }
+    });
+    const original = await archivedRows();
+    assert.equal(original.length, 1);
+    assert.equal(original[0].turns[0].question, "백성을 위해 어떤 일을 했나요?");
+
+    const rejection = await older.evaluate(async ({ prefix, generation }) => {
+      // Send the original tab's request format without a start-version header.
+      const reply = await fetch(prefix + "/api/sessions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Sejong-Generation": generation,
+          "X-Sejong-Start-Id": crypto.randomUUID(),
+        },
+        body: JSON.stringify({ characterId: "sejong" }),
+      });
+      return { status: reply.status, body: await reply.json() };
+    }, { prefix, generation: before.generation });
+    assert.equal(rejection.status, 409);
+    assert.match(rejection.body.message, /이 탭을 새로고침해 주세요/);
+    const after = await (await api(context, "/api/sessions/browser")).json();
+    assert.equal(after.generation, before.generation);
+    assert.equal(after.session.sessionId, before.session.sessionId);
+    assert.deepEqual(await archivedRows(), original);
+    await ask(newer, "백성을 위해 어떤 일을 했나요?");
+    await newer.getByText(/백성의 삶을 더 편안하게/).waitFor();
+    await goHome(newer);
+    await newer.reload();
+    await waitForHome(newer);
+    await start(newer);
+    const history = await list(newer);
+    await history.getByRole("button").filter({ hasText: "백성을 위해 어떤 일을 했나요?" }).waitFor();
+    await history.getByRole("button").filter({ hasText: "훈민정음은 왜 만들었나요?" }).click();
+    await history.getByText("백성을 위해 어떤 일을 했나요?", { exact: true }).waitFor();
+  });
+});
+
 async function holdNextArchiveOpen(page) {
   await page.evaluate(() => {
     const open = IDBFactory.prototype.open;

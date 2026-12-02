@@ -1,5 +1,5 @@
 import type { CreateSessionResponse } from "../../contracts";
-import { appPath, appStorageKey, APP_SESSION_CHANGE_KEY } from "../../lib/app-scope";
+import { appPath, appStorageKey, APP_SESSION_CHANGE_KEY, PREVIEW_START_VERSION, PREVIEW_START_VERSION_HEADER } from "../../lib/app-scope";
 import { browserUuid } from "../../lib/browser-uuid";
 
 export const previewSessions = appPath("/") !== "/";
@@ -170,7 +170,12 @@ export function createPreviewStarter() {
     try {
       result = await callSession("/api/sessions", {
         method: "POST",
-        headers: { "Content-Type": "application/json", "X-Sejong-Start-Id": attempt.id, "X-Sejong-Generation": attempt.generation },
+        headers: {
+          "Content-Type": "application/json",
+          "X-Sejong-Start-Id": attempt.id,
+          "X-Sejong-Generation": attempt.generation,
+          [PREVIEW_START_VERSION_HEADER]: PREVIEW_START_VERSION,
+        },
         body: JSON.stringify({ characterId: "sejong" }),
       });
     } catch (error) {

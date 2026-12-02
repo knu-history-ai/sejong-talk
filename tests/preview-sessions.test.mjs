@@ -6,6 +6,7 @@ import {
   browserSessionResponse, createSessionResponse, deleteSessionResponse, requireSession,
 } from "../src/server/sessions/http.ts";
 import { IDLE_TIMEOUT_MS, SessionStore } from "../src/server/sessions/store.ts";
+import { PREVIEW_START_VERSION, PREVIEW_START_VERSION_HEADER } from "../src/lib/app-scope.ts";
 
 const config = {
   origin: "https://sejong.example", secure: true, cookieName: "__Secure-sejong_preview_session", cookiePath: "/preview",
@@ -30,10 +31,15 @@ function harness() {
       return browserSessionResponse(request(endPoint, { method: "POST", cookie, origin, body: { bootstrapId: id } }), store, config);
     },
     current(cookie) { return browserSessionResponse(request(endPoint, { cookie }), store, config); },
-    start(cookie, generation, id = randomUUID(), headers) {
+    start(cookie, generation, id = randomUUID(), headers, version = PREVIEW_START_VERSION) {
       return createSessionResponse(request("/api/sessions", {
         method: "POST", cookie, body: { characterId: "sejong" },
-        headers: { ...(generation ? { "x-sejong-generation": generation } : {}), "x-sejong-start-id": id, ...headers },
+        headers: {
+          ...(generation ? { "x-sejong-generation": generation } : {}),
+          "x-sejong-start-id": id,
+          ...(version === null ? {} : { [PREVIEW_START_VERSION_HEADER]: version }),
+          ...headers,
+        },
       }), store, config);
     },
     streamed(request) { return createSessionResponse(request, store, config); },
@@ -121,7 +127,8 @@ test("preview CAS accepts no start proof, rejects a delayed start and replays on
   const pending = h.streamed(new NextRequest(config.origin + config.cookiePath + "/api/sessions", {
     method: "POST", duplex: "half",
     headers: { origin: config.origin, cookie, "content-type": "application/json",
-      "x-sejong-generation": generation, "x-sejong-start-id": randomUUID() },
+      "x-sejong-generation": generation, "x-sejong-start-id": randomUUID(),
+      [PREVIEW_START_VERSION_HEADER]: PREVIEW_START_VERSION },
     body: new ReadableStream({ start(controller) { stream = controller; } }),
   }));
   const id = randomUUID();
@@ -144,6 +151,25 @@ test("preview CAS accepts no start proof, rejects a delayed start and replays on
   assert.equal(replacement.status, 201, "the same browser can replace its session at capacity");
   assert.equal(old.signal.aborted, true);
   await error(await h.start(cookie, generation, id), 409, "REQUEST_CONFLICT");
+});
+
+test("outdated start requests cannot replace an active preview session with the current generation", async () => {
+  const h = harness();
+  const { cookie, generation } = await bootstrap(h);
+  const active = await (await h.start(cookie, generation)).json();
+  const handle = h.auth(cookie, active.generation, active.sessionId);
+  for (const version of [null, "0"]) {
+    const response = await h.start(cookie, active.generation, randomUUID(), {}, version);
+    assert.equal(response.status, 409);
+    assert.equal(response.headers.get("set-cookie"), null);
+    const body = await response.json();
+    assert.equal(body.code, "REQUEST_CONFLICT");
+    assert.match(body.message, /새로고침/);
+    assert.equal(handle.signal.aborted, false);
+    const current = await (await h.current(cookie)).json();
+    assert.equal(current.generation, active.generation);
+    assert.equal(current.session.sessionId, active.sessionId);
+  }
 });
 
 test("GET recovers a lost start response near 30 minutes, and expiry never resurrects the attempt", async () => {

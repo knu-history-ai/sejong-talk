@@ -1,6 +1,7 @@
 import "server-only";
 import { NextRequest, NextResponse } from "next/server.js";
 import type { CreateSessionResponse, DeleteSessionResponse, ErrorResponse } from "../../contracts/index.ts";
+import { PREVIEW_START_VERSION, PREVIEW_START_VERSION_HEADER } from "../../lib/app-scope.ts";
 import { SessionError, isSessionError, type SessionStore, type SessionHandle, type SessionSnapshot } from "./store.ts";
 
 export interface SessionHttpConfig {
@@ -195,7 +196,10 @@ export async function createSessionResponse(
     const previousToken = readToken(request, config);
     if (config.cookiePath) {
       const generation = request.headers.get("x-sejong-generation");
-      if (!generation) throw new SessionError("REQUEST_CONFLICT", 409, "테스트 버전이 업데이트됐어요. 이 탭을 새로고침해 주세요.");
+      // An older tab can read the latest generation even when it cannot open the latest archive.
+      if (!generation || request.headers.get(PREVIEW_START_VERSION_HEADER) !== PREVIEW_START_VERSION) {
+        throw new SessionError("REQUEST_CONFLICT", 409, "테스트 버전이 업데이트됐어요. 이 탭을 새로고침해 주세요.");
+      }
       store.browserStatus(previousToken);
       if (!id || !previewStartUuid.test(id)) throw new SessionError("INVALID_INPUT", 400, creationError);
       await readCreationBody(request);

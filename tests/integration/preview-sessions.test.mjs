@@ -82,7 +82,9 @@ test("preview routes share the browser generation and gate the realtime token", 
   const readyBrowser = await reply.json();
   assert.deepEqual(await (await call(browserPath, "GET", { cookie })).json(), readyBrowser);
 
-  const startHeaders = { "x-sejong-generation": readyBrowser.generation, "x-sejong-start-id": randomUUID() };
+  const startHeaders = {
+    "x-sejong-generation": readyBrowser.generation, "x-sejong-start-id": randomUUID(), "x-sejong-start-version": "1",
+  };
   reply = await call("/api/sessions", "POST", { body: { characterId: "sejong" }, cookie, headers: startHeaders });
   assert.equal(reply.status, 201);
   assert.equal(reply.headers.get("set-cookie"), null);
