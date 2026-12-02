@@ -1,3 +1,4 @@
+import { appPath } from "../../lib/app-scope";
 import type { SpeechRequest, SpeechResponse } from "../../contracts";
 
 export class SpeechPlaybackError extends Error {
@@ -30,7 +31,7 @@ export async function fetchApprovedSpeech(
   fetchImpl: typeof fetch = fetch,
 ): Promise<Blob> {
   signal.throwIfAborted();
-  const response = await fetchImpl("/api/speech", {
+  const response = await fetchImpl(appPath("/api/speech"), {
     method: "POST", credentials: "same-origin", cache: "no-store", signal,
     headers: { "Content-Type": "application/json" }, body: JSON.stringify(input),
   });
@@ -43,7 +44,7 @@ export async function fetchApprovedSpeech(
       typeof result.audio.mimeType !== "string" || !/^audio\/[a-z0-9.+-]+$/i.test(result.audio.mimeType)) {
     throw new SpeechPlaybackError("현재 답변의 음성 응답이 아닙니다. 다시 시도해 주세요.");
   }
-  const audio = await fetchImpl(result.audio.url, {
+  const audio = await fetchImpl(appPath(result.audio.url), {
     credentials: "same-origin", cache: "no-store", signal,
   });
   if (!audio.ok) return throwApiError(audio);

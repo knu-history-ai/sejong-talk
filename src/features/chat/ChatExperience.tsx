@@ -1,6 +1,7 @@
 "use client";
 
 import Image from "next/image";
+import { appPath, APP_SESSION_CHANGE_KEY } from "../../lib/app-scope";
 import { requestSampleTurn } from "./sample-turn";
 import { CHAT_CLEAR_EVENT_KEY, CHAT_HISTORY_KEY, clearAllSavedChats, mergeConversationTurns, readSavedChats, saveChat, type Conversation, type OrderedVoiceLine, type SavedChat } from "./chat-history";
 import { ChatVoiceButton } from "../voice-input/chat-voice-button";
@@ -150,7 +151,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
         setStarted(false);
         return;
       }
-      if (!started || showSamples || event.key !== "sejong-session-change") return;
+      if (!started || showSamples || event.key !== APP_SESSION_CHANGE_KEY) return;
       cancelAudio.current?.();
       const controller = activeRequest.current;
       activeRequest.current = null;
@@ -310,7 +311,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   }
 
   function readSessionChangeMarker(): string | null {
-    try { return window.localStorage.getItem("sejong-session-change"); } catch { return null; }
+    try { return window.localStorage.getItem(APP_SESSION_CHANGE_KEY); } catch { return null; }
   }
 
   async function deleteAllChats() {
@@ -386,7 +387,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
 
   function notifySessionChange() {
     // Tab coordination is best effort; storage quota must not undo an API success.
-    try { window.localStorage.setItem("sejong-session-change", crypto.randomUUID()); }
+    try { window.localStorage.setItem(APP_SESSION_CHANGE_KEY, crypto.randomUUID()); }
     catch { /* Local storage may be unavailable; the active API session still works. */ }
   }
 
@@ -524,7 +525,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
 
   const header = <header className="site-header">
     <button className="brand" aria-label="세종톡 소개 화면" disabled={starting} onClick={requestHome}>
-      <Image src="/images/logo-sejongtalk.png" alt="세종톡" width={1928} height={815} sizes="140px" preload />
+      <Image src={appPath("/images/logo-sejongtalk.png")} alt="세종톡" width={1928} height={815} sizes="140px" preload />
     </button>
     <nav aria-label="대화 설정">
       <label className="auto-listen"><input type="checkbox" role="switch" checked={autoListen} onChange={(event) => setAutoListen(event.target.checked)} /><span className="switch-track" aria-hidden="true" /><span>자동 듣기</span></label>
@@ -741,11 +742,11 @@ function VoiceQuestionMode({ active, configured, mockEnabled = false, stopRef, o
 }
 
 function Scene({ intro = false }: { intro?: boolean }) {
-  return <div className={`scene ${intro ? "intro-scene" : "chat-scene"}`}><Image src={`/images/scene-${intro ? "intro" : "chat"}.png`} alt="궁궐 앞에서 책을 들고 반갑게 인사하는 세종대왕" fill sizes={intro ? "(max-width: 760px) 100vw, 47vw" : "(max-width: 760px) 100vw, 28vw"} preload /><span className="scene-badge">AI로 재구성한 세종대왕</span></div>;
+  return <div className={`scene ${intro ? "intro-scene" : "chat-scene"}`}><Image src={appPath(`/images/scene-${intro ? "intro" : "chat"}.png`)} alt="궁궐 앞에서 책을 들고 반갑게 인사하는 세종대왕" fill sizes={intro ? "(max-width: 760px) 100vw, 47vw" : "(max-width: 760px) 100vw, 28vw"} preload /><span className="scene-badge">AI로 재구성한 세종대왕</span></div>;
 }
 
-function ChatIcon() { return <Image className="chat-icon" src="/images/icon-chat.png" alt="" width={36} height={36} />; }
-function Avatar({ student = false }: { student?: boolean }) { return <Image className="avatar" src={`/images/avatar-${student ? "student" : "sejong"}.png`} alt="" width={48} height={48} />; }
+function ChatIcon() { return <Image className="chat-icon" src={appPath("/images/icon-chat.png")} alt="" width={36} height={36} />; }
+function Avatar({ student = false }: { student?: boolean }) { return <Image className="avatar" src={appPath(`/images/avatar-${student ? "student" : "sejong"}.png`)} alt="" width={48} height={48} />; }
 
 function getHistoryAnswer(item: Conversation) {
   if (item.status === "answered") return item.answer?.text ?? "";

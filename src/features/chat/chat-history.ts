@@ -1,3 +1,4 @@
+import { appStorageKey } from "../../lib/app-scope";
 import type { Answer, ApiError } from "@/contracts";
 import type { VoiceLine } from "@/features/realtime-voice/voice-state";
 
@@ -13,9 +14,9 @@ export interface SavedChat {
   /** Clear-marker value when this chat was written. A different current marker means it was deleted. */
   clearToken?: string | null;
 }
-export const CHAT_HISTORY_KEY = "sejong-chat-history-v1";
-export const CHAT_ITEM_PREFIX = "sejong-chat-item-";
-export const CHAT_CLEAR_EVENT_KEY = "sejong-chat-clear";
+export const CHAT_HISTORY_KEY = appStorageKey("sejong-chat-history-v1");
+export const CHAT_ITEM_PREFIX = appStorageKey("sejong-chat-item-");
+export const CHAT_CLEAR_EVENT_KEY = appStorageKey("sejong-chat-clear");
 export const MAX_SAVED_CHATS = 30;
 type StorageLike = Pick<Storage, "getItem" | "setItem"> & Partial<Pick<Storage, "removeItem" | "key" | "length">>;
 

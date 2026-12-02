@@ -42,10 +42,11 @@ export function getSessionHttpConfig(request: Request): SessionHttpConfig {
   } catch {
     throw new SessionError("UNAVAILABLE", 503, "서버의 접속 주소 설정을 확인하고 있습니다. 잠시 후 다시 시도해 주세요.");
   }
+  const cookieBase = process.env.NEXT_PUBLIC_SEJONG_BASE_PATH ? "sejong_preview_session" : "sejong_session";
   return {
     origin: url.origin,
     secure: url.protocol === "https:",
-    cookieName: url.protocol === "https:" ? "__Host-sejong_session" : "sejong_session",
+    cookieName: url.protocol === "https:" ? "__Host-" + cookieBase : cookieBase,
   };
 }
 

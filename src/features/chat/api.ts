@@ -1,7 +1,8 @@
+import { appPath } from "../../lib/app-scope";
 import type { CreateSessionResponse, TurnRequest, TurnResponse } from "@/contracts";
 
 async function send(url: string, method: string, body?: unknown, signal?: AbortSignal) {
-  const response = await fetch(url, { method, credentials: "same-origin", cache: "no-store", signal,
+  const response = await fetch(appPath(url), { method, credentials: "same-origin", cache: "no-store", signal,
     ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
   });
   const result = await response.json();

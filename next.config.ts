@@ -2,6 +2,7 @@ import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
   output: "standalone",
+  basePath: process.env.NEXT_PUBLIC_SEJONG_BASE_PATH || undefined,
   // Keep the 2GB PoC server's build worker count bounded.
   experimental: { cpus: 1 },
   // `next dev` only. Without an entry the dev server answers /_next/hmr with a bare

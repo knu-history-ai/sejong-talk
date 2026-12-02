@@ -1,3 +1,4 @@
+import { appPath } from "../../lib/app-scope";
 import type { CapturedPcm, Transcribe } from "./recorder";
 import { encodePcmWav, PCM_MAX_SAMPLES, PCM_RATE } from "./pcm-wav";
 import { normalizeAudio } from "./normalize-audio";
@@ -40,7 +41,7 @@ export const serverTranscribe: Transcribe = async (recording, signal) => {
   const wav = capturedPcmToWav(recording.pcm) ?? await normalizeAudio(recording.blob, signal, recording.durationMs);
   signal.throwIfAborted();
   // Same-origin request: the session cookie is sent automatically. Do not set Content-Type.
-  const response = await fetch("/api/transcriptions", { method: "POST", body: audioForm(wav), signal, credentials: "same-origin" });
+  const response = await fetch(appPath("/api/transcriptions"), { method: "POST", body: audioForm(wav), signal, credentials: "same-origin" });
   let result: { status?: string; text?: unknown; code?: unknown; message?: unknown; retryable?: unknown } = {};
   try { result = await response.json(); } catch { /* Fall through to a generic error. */ }
   if (response.ok && result.status === "completed" && typeof result.text === "string") return result.text;

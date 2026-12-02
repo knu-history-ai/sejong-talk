@@ -1,3 +1,4 @@
+import { appPath } from "../../lib/app-scope";
 import { createLocalBargeIn, readLocalBargeInOptions, type LocalBargeIn, type LocalBargeInConfig } from "./local-barge-in";
 import type { VoiceErrorCode, VoiceEvent } from "./voice-state";
 
@@ -88,7 +89,7 @@ export async function checkMicrophone(deps: SpeechEngineDeps): Promise<void> {
 export async function fetchConversationToken(fetchImpl: typeof fetch, signal?: AbortSignal): Promise<string> {
   let response: Response;
   try {
-    response = await fetchImpl(TOKEN_ENDPOINT, {
+    response = await fetchImpl(appPath(TOKEN_ENDPOINT), {
       method: "POST",
       credentials: "same-origin",
       cache: "no-store",
