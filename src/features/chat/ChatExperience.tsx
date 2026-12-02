@@ -84,6 +84,8 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   const [loading, setLoading] = useState(false);
   const [sourceOpen, setSourceOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const archiveListRead = useRef<symbol | null>(null);
+  const [archiveListStatus, setArchiveListStatus] = useState<"loading" | "ready" | "unavailable">(previewSessions ? "loading" : "ready");
   const [savedChats, setSavedChats] = useState<SavedChat[]>([]);
   const [selectedChat, setSelectedChat] = useState<SavedChat | null>(null);
   const [archiveError, setArchiveError] = useState("");
@@ -182,18 +184,6 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       if (fixedSpeech.current) window.speechSynthesis?.cancel();
     };
   }, []);
-  useEffect(() => {
-    if (!previewSessions) return;
-    const id = readDeletionPointer();
-    if (!id) return;
-    let active = true;
-    void readReservedArchiveDeletion(id).then(reserved => {
-      if (!active) return;
-      if (reserved) setUnfinishedClick(id);
-      else storeDeletionPointer(id, true);
-    }).catch(() => { if (active) setUnfinishedClick(id); });
-    return () => { active = false; };
-  }, []);
   // The composer is disabled while recording; focus it once the transcript is ready to edit.
   useEffect(() => {
     if (voiceBusy || !focusAfterVoice.current) return;
@@ -201,6 +191,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     input.current?.focus();
   }, [voiceBusy]);
   const setLegacyHistory = useEffectEvent(setHistoryState);
+  const localRetryId = useEffectEvent(() => readDeletionPointer() ?? unfinishedClick);
   useEffect(() => {
     if (previewSessions) return;
     try { chatClearToken.current = window.localStorage.getItem(CHAT_CLEAR_EVENT_KEY); } catch { /* Storage may be unavailable. */ }
@@ -274,23 +265,35 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
         if (!disposed) setCheckingPreviewSession(false);
       });
     };
-    const verifyArchive = () => {
-      void readArchive().then(state => {
-        if (!disposed) applyArchiveSnapshot(state);
-      }).catch(() => { /* The next explicit archive action reports a storage error. */ });
+    let reservationRead = 0;
+    const verifyReservation = () => {
+      const read = ++reservationRead;
+      const id = localRetryId();
+      // A click in flight writes its tab pointer before reserving the deletion in IndexedDB.
+      if (!id || (deleteIntent.current?.id === id && startingRef.current)) return;
+      const current = () => !disposed && read === reservationRead && localRetryId() === id &&
+        !(deleteIntent.current?.id === id && startingRef.current);
+      void readReservedArchiveDeletion(id).then(reserved => {
+        if (!current()) return;
+        if (reserved) setUnfinishedClick(id);
+        else forgetDeleteClick(id);
+      }).catch(() => { if (current()) setUnfinishedClick(id); });
     };
 
     const notify = (kind: unknown) => {
       if (kind === "session" || kind === "archive") previewChanges.current += 1;
       if (kind === "session") verifySession();
-      if (kind === "archive" || kind === "turn") verifyArchive();
+      if (kind === "archive" || kind === "turn") {
+        verifyReservation();
+        void refreshArchiveList();
+      }
     };
     const storage = (event: StorageEvent) => {
       if (event.key === APP_SESSION_CHANGE_KEY) notify("session");
       if (event.key === archiveChangeKey) notify(event.newValue?.startsWith("turn:") ? "turn" : "archive");
     };
     const message = (event: MessageEvent) => notify(event.data);
-    const resume = () => { verifyArchive(); verifySession(); };
+    const resume = () => { verifyReservation(); void refreshArchiveList(); verifySession(); };
     const move = () => starter.current?.move();
     window.addEventListener("storage", storage);
     window.addEventListener("focus", resume);
@@ -298,10 +301,10 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     window.addEventListener("popstate", move);
     window.addEventListener("pagehide", move);
     channel?.addEventListener("message", message);
-    verifySession();
-    verifyArchive();
+    resume();
     return () => {
       disposed = true;
+      archiveListRead.current = null;
       channel?.close();
       window.removeEventListener("storage", storage);
       window.removeEventListener("focus", resume);
@@ -573,16 +576,31 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     setHistoryOpen(false);
   }
 
+  async function refreshArchiveList() {
+    const read = Symbol();
+    archiveListRead.current = read;
+    setArchiveListStatus("loading");
+    try {
+      const state = await readArchive();
+      if (!archiveListRead.current) return;
+      const latest = applyArchiveSnapshot(state);
+      if (read !== archiveListRead.current) return;
+      setArchiveListStatus("ready");
+      if (latest.skipped) setArchiveError("읽을 수 없는 기록을 제외하고 표시했어요.");
+    } catch {
+      if (read !== archiveListRead.current) return;
+      setSelectedChat(null);
+      setArchiveListStatus("unavailable");
+    }
+  }
+
   function openSavedChats() {
     dismissDeleteIntent();
     setSelectedChat(null);
     setArchiveError("");
     if (previewSessions) {
       setHistoryOpen(true);
-      void readArchive().then(state => {
-        const latest = applyArchiveSnapshot(state);
-        if (latest.skipped) setArchiveError("읽을 수 없는 기록을 제외하고 표시했어요.");
-      }).catch(() => { setArchiveError("이 브라우저의 이전 대화를 읽지 못했어요."); });
+      void refreshArchiveList();
       return;
     }
     try { setSavedChats(readSavedChats(window.localStorage)); }
@@ -673,17 +691,18 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       if (!confirmation) {
         // A background tab may miss the notification until it confirms the stale dialog.
         forgetDeleteClick(intent.id);
+        setUnfinishedClick(null);
         deleteIntent.current = null;
         setDeleteConfirm(false);
         setSelectedChat(null);
         setArchiveError(archiveAlreadyCleared);
-        try { applyArchiveSnapshot(await readArchive()); }
-        catch { setArchiveError("다른 탭에서 기록을 삭제했어요. 현재 목록을 불러오려면 다시 열어 주세요."); }
+        await refreshArchiveList();
         return;
       }
       intent.confirmation = confirmation;
       const result = await beginArchiveDeletion(intent.archiveGeneration, intent.target, intent.id, intent.confirmation, intent.targetStart);
       forgetDeleteClick(intent.id);
+      setUnfinishedClick(null);
       deleteIntent.current = null;
       setDeleteConfirm(false);
       applyArchiveSnapshot(result);
@@ -1220,10 +1239,12 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
           <strong>모든 대화 기록을 삭제할까요?</strong>
           <p>보관된 기록과 현재 대화를 지우고 진행 중인 답변을 멈춰요. 삭제한 기록은 되돌릴 수 없어요.</p>
           <div className="recovery-actions"><button className="outline-button" disabled={deleting} onClick={dismissDeleteIntent}>취소</button><button className="primary-button" disabled={deleting || starting} onClick={deleteAllChats}>{deleting ? "삭제 중…" : "모두 삭제하기"}</button></div>
-        </div> : <button className="outline-button" disabled={starting} onClick={confirmDeleteAll}>모든 대화 기록 삭제</button>}
+        </div> : <button className="outline-button" disabled={starting || archiveListStatus !== "ready"} onClick={confirmDeleteAll}>모든 대화 기록 삭제</button>}
       </div>
-      {archiveError && <p role="alert">{archiveError}</p>}
-      {selectedChat ? <>
+      {archiveError && archiveListStatus !== "unavailable" && <p role="alert">{archiveError}</p>}
+      {archiveListStatus === "loading" ? <p role="status">이전 대화를 불러오는 중이에요.</p> :
+        archiveListStatus === "unavailable" ? <div><p role="alert">이전 대화 목록을 불러오지 못했어요.</p><button className="outline-button" onClick={() => void refreshArchiveList()}>목록 다시 불러오기</button></div> :
+        selectedChat ? <>
         <button className="outline-button" onClick={() => setSelectedChat(null)}>목록으로</button>
         <h3>{selectedChat.title}</h3>
         <p className="drawer-description">{new Date(selectedChat.savedAt).toLocaleString("ko-KR")}{selectedChat.sample ? " · 예시 대화" : ""}</p>
