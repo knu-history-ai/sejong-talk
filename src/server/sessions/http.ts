@@ -1,6 +1,6 @@
 import "server-only";
 import { NextRequest, NextResponse } from "next/server.js";
-import type { CreateSessionResponse, DeleteSessionResponse, ErrorResponse } from "../../contracts/index.ts";
+import type { CreateSessionResponse, DeleteSessionResponse, ErrorResponse, ReusedSessionResponse } from "../../contracts/index.ts";
 import { SessionError, isSessionError, type SessionStore, type SessionHandle } from "./store.ts";
 
 export interface SessionHttpConfig {
@@ -134,9 +134,13 @@ async function readCreationBody(request: Request): Promise<void> {
 
 export async function createSessionResponse(
   request: NextRequest, store: SessionStore, config: SessionHttpConfig,
-): Promise<NextResponse<CreateSessionResponse | ErrorResponse>> {
+): Promise<NextResponse<CreateSessionResponse | ReusedSessionResponse | ErrorResponse>> {
   try {
     checkSessionOrigin(request, config);
+    const recovery = request.headers.get("x-sejong-session-recovery");
+    if (recovery !== null && recovery !== "1") {
+      throw new SessionError("INVALID_INPUT", 400, "대화 복구 요청 내용을 확인해 주세요.");
+    }
     const previousToken = readToken(request, config);
     let previousSession: SessionHandle | undefined;
     if (previousToken) {
@@ -151,14 +155,14 @@ export async function createSessionResponse(
     // Reading a streamed body yields. A concurrent reset/replacement must win
     // over this older request; do not resurrect it with a late Set-Cookie.
     previousSession?.assertActive();
-    const { token, session } = store.create(previousToken);
-    const response = NextResponse.json<CreateSessionResponse>({
-      status: "created", sessionId: session.sessionId, characterId: session.characterId,
+    const { token, session } = recovery === "1" ? store.recover(previousToken) : store.create(previousToken);
+    const response = NextResponse.json<CreateSessionResponse | ReusedSessionResponse>({
+      status: token ? "created" : "reused", sessionId: session.sessionId, characterId: session.characterId,
       expiresAt: new Date(session.expiresAt).toISOString(),
       intro: "반갑구나. 나 세종에게 궁금한 것을 물어보거라.",
       suggestedQuestions: ["훈민정음은 왜 만들었나요?", "백성을 위해 어떤 일을 했나요?"],
-    }, { status: 201, headers: { "Cache-Control": "no-store" } });
-    setCookie(response, config, token);
+    }, { status: token ? 201 : 200, headers: { "Cache-Control": "no-store" } });
+    if (token) setCookie(response, config, token);
     return response;
   } catch (error) {
     return sessionErrorResponse(error);
