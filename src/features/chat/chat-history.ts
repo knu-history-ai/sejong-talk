@@ -19,6 +19,7 @@ export const CHAT_CLEAR_EVENT_KEY = "sejong-chat-clear";
 export const MAX_SAVED_CHATS = 30;
 const VERSIONED_CLEAR_PREFIX = "v2:";
 type StorageLike = Pick<Storage, "getItem" | "setItem"> & Partial<Pick<Storage, "removeItem" | "key" | "length">>;
+type StoredChat = { chat: SavedChat; item?: { key: string; raw: string } };
 
 export function mergeConversationTurns(history: Conversation[], voiceLines: OrderedVoiceLine[]): Conversation[] {
   const voiceTurns: Conversation[] = [];
@@ -108,38 +109,51 @@ function belongsToCurrentEpoch(chat: SavedChat, currentMarker: string | null): b
   return chat.clearToken === currentMarker;
 }
 
-export function readSavedChats(storage: StorageLike): SavedChat[] {
-  const records: SavedChat[] = [];
-  const byId = new Map<string, { chat: SavedChat; order: number }>();
+function readChatRecords(storage: StorageLike, writtenKey?: string): StoredChat[] {
+  const records: StoredChat[] = [];
   const legacyRaw = storage.getItem(CHAT_HISTORY_KEY);
   if (legacyRaw !== null) {
     const data: unknown = JSON.parse(legacyRaw);
     if (!Array.isArray(data) || !data.every(isValidSavedChat)) throw new Error("Invalid saved chats");
-    for (let i = data.length - 1; i >= 0; i--) records.push(data[i]);
+    for (let i = data.length - 1; i >= 0; i--) records.push({ chat: data[i] });
   }
-  for (const key of listItemKeys(storage)) {
+  const itemKeys = listItemKeys(storage);
+  // Include the just-written item even when keys cannot be enumerated.
+  if (writtenKey !== undefined && !itemKeys.includes(writtenKey)) itemKeys.push(writtenKey);
+  for (const key of itemKeys) {
     const raw = storage.getItem(key);
     if (raw === null) continue;
     const parsed: unknown = JSON.parse(raw);
     if (!isValidSavedChat(parsed)) throw new Error("Invalid saved chats");
-    records.push(parsed);
+    records.push({ chat: parsed, item: { key, raw } });
   }
   // Check the marker after collecting records so a clear during the scan also invalidates them.
   const currentMarker = storage.getItem(CHAT_CLEAR_EVENT_KEY);
-  for (const [order, chat] of records.entries()) {
-    if (belongsToCurrentEpoch(chat, currentMarker)) byId.set(chat.id, { chat, order });
+  return records.filter(({ chat }) => belongsToCurrentEpoch(chat, currentMarker));
+}
+
+function retainNewest(records: StoredChat[]): Map<string, StoredChat> {
+  const newestFirst = [...records].reverse()
+    .sort((a, b) => Date.parse(b.chat.savedAt) - Date.parse(a.chat.savedAt));
+  const retained = new Map<string, StoredChat>();
+  for (const record of newestFirst) {
+    if (retained.has(record.chat.id)) continue;
+    retained.set(record.chat.id, record);
+    if (retained.size === MAX_SAVED_CHATS) break;
   }
-  return [...byId.values()]
-    .sort((a, b) => Date.parse(b.chat.savedAt) - Date.parse(a.chat.savedAt) || b.order - a.order)
-    .map((entry) => entry.chat)
-    .slice(0, MAX_SAVED_CHATS);
+  return retained;
+}
+
+export function readSavedChats(storage: StorageLike): SavedChat[] {
+  return [...retainNewest(readChatRecords(storage)).values()].map(({ chat }) => chat);
 }
 
 export function saveChat(storage: StorageLike, chat: SavedChat, options?: { expectedClearToken?: string | null }): SavedChat[] {
   const clearToken = storage.getItem(CHAT_CLEAR_EVENT_KEY);
   if (options && "expectedClearToken" in options && clearToken !== options.expectedClearToken) return readSavedChats(storage);
-  const previous = readSavedChats(storage);
-  if (!chat.turns.length) return previous;
+  // Validate stored data before writing.
+  const previous = readChatRecords(storage);
+  if (!chat.turns.length) return [...retainNewest(previous).values()].map(({ chat }) => chat);
   const normalized: SavedChat = {
     ...chat,
     // Tag the item with the epoch it was written in so readers can ignore it after a delete-all.
@@ -147,14 +161,23 @@ export function saveChat(storage: StorageLike, chat: SavedChat, options?: { expe
     turns: chat.turns.map((turn) => ({ ...turn, status: turn.status === "loading" ? "cancelled" as const : turn.status })),
   };
   const key = itemKey(normalized.id, clearToken);
-  storage.setItem(key, JSON.stringify(normalized));
+  const raw = JSON.stringify(normalized);
+  storage.setItem(key, raw);
   // If another tab cleared history before or during setItem, remove only this stale item without touching newer chats.
   if (storage.getItem(CHAT_CLEAR_EVENT_KEY) !== clearToken) {
-    storage.removeItem?.(key);
+    if (storage.getItem(key) === raw) storage.removeItem?.(key);
     return readSavedChats(storage);
   }
-  const all = [normalized, ...previous.filter((item) => item.id !== normalized.id)]
-    .sort((a, b) => Date.parse(b.savedAt) - Date.parse(a.savedAt));
-  for (const evicted of all.slice(MAX_SAVED_CHATS)) storage.removeItem?.(itemKey(evicted.id, clearToken));
-  return all.slice(0, MAX_SAVED_CHATS);
+  // Rescan after the write so retention includes saves that landed during this operation.
+  const records = readChatRecords(storage, key);
+  const retained = retainNewest(records);
+  for (const record of records) {
+    const { item } = record;
+    // Legacy array entries share one key, so only individually stored items can be removed here.
+    if (!item || retained.get(record.chat.id) === record) continue;
+    if (storage.getItem(item.key) !== item.raw) continue;
+    if (storage.getItem(CHAT_CLEAR_EVENT_KEY) !== clearToken) return readSavedChats(storage);
+    storage.removeItem?.(item.key);
+  }
+  return [...retained.values()].map(({ chat }) => chat);
 }
