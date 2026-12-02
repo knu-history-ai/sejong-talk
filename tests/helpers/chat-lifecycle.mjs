@@ -111,6 +111,11 @@ function hookRunner() {
       if (!slots[index]) slots[index] = { current: initial };
       return slots[index];
     },
+    useEffectEvent(handler) {
+      const index = cursor++;
+      slots[index] = { handler };
+      return (...args) => slots[index].handler(...args);
+    },
     useEffect(effect, deps) {
       const index = cursor++;
       const previous = slots[index];

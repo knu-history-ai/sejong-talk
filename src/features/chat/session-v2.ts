@@ -1,18 +1,23 @@
 import type { CreateSessionResponse } from "../../contracts";
-import { appPath, appStorageKey, APP_SESSION_CHANGE_KEY } from "../../lib/app-scope";
+import { appPath, appStorageKey, APP_SESSION_CHANGE_KEY, PREVIEW_START_VERSION, PREVIEW_START_VERSION_HEADER } from "../../lib/app-scope";
 import { browserUuid } from "../../lib/browser-uuid";
 
 export const previewSessions = appPath("/") !== "/";
 export type SessionBinding = { sessionId: string; generation: string };
 type StartedSession = CreateSessionResponse & SessionBinding;
+type PreparedStart = { status: "prepared"; sessionId: string } | StartedSession;
 type BrowserStatus = { status: "current"; generation: string; session: CreateSessionResponse | null };
-type PendingStart = { id: string; generation: string };
+type PendingStart = { id: string; generation: string; writtenAt: number; previousSessionId?: string };
 const pendingKey = appStorageKey("sejong-pending-preview-start");
 export const archiveChangeKey = appStorageKey("sejong-archive-change");
 export const previewChannel = appStorageKey("sejong-lifecycle");
 
 class SessionApiError extends Error {
-  constructor(message: string, readonly status: number) { super(message); }
+  constructor(message: string, readonly status: number, readonly code: unknown) { super(message); }
+}
+
+export function isPreviewUpdateRequired(error: unknown): error is SessionApiError {
+  return error instanceof SessionApiError && error.status === 409 && error.code === "CLIENT_UPDATE_REQUIRED";
 }
 
 export function isPreviewSessionExpired(error: unknown): boolean {
@@ -23,8 +28,31 @@ export function sessionHeaders(binding?: SessionBinding | null): Record<string, 
   return binding ? { "X-Sejong-Session-Id": binding.sessionId, "X-Sejong-Generation": binding.generation } : {};
 }
 
-export function notifyPreview(kind: "archive" | "session") {
-  try { window.localStorage.setItem(kind === "archive" ? archiveChangeKey : APP_SESSION_CHANGE_KEY, browserUuid()); }
+// The target and click boundary live in IndexedDB. This tab only remembers which confirmed action to resume.
+const deletionKey = appStorageKey("unfinished-archive-delete");
+
+export function readDeletionPointer(): string | null {
+  const entry = window.history.state?.[deletionKey];
+  if (typeof entry === "string") return entry;
+  try { return window.sessionStorage.getItem(deletionKey); } catch { return null; }
+}
+
+export function storeDeletionPointer(id: string, finished = false) {
+  try {
+    if (!finished) window.sessionStorage.setItem(deletionKey, id);
+    else if (window.sessionStorage.getItem(deletionKey) === id) window.sessionStorage.removeItem(deletionKey);
+  } catch { /* The navigation entry can still retain the action. */ }
+  try {
+    const state = { ...window.history.state };
+    if (!finished) state[deletionKey] = id;
+    else if (state[deletionKey] === id) delete state[deletionKey];
+    else return;
+    window.history.replaceState(state, "");
+  } catch { /* Session storage can still retain the action. */ }
+}
+
+export function notifyPreview(kind: "archive" | "session" | "turn") {
+  try { window.localStorage.setItem(kind === "session" ? APP_SESSION_CHANGE_KEY : archiveChangeKey, `${kind}:${browserUuid()}`); }
   catch { /* Tab notifications can also use BroadcastChannel. */ }
   if (typeof BroadcastChannel === "undefined") return;
   try {
@@ -75,12 +103,16 @@ async function browserBootstrapId(create: boolean): Promise<string> {
 async function callSession<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(appPath(path), { credentials: "same-origin", cache: "no-store", ...init });
   const data = await response.json();
-  if (!response.ok) throw new SessionApiError(typeof data?.message === "string" ? data.message : "대화 상태를 확인하지 못했어요.", response.status);
+  if (!response.ok) {
+    throw new SessionApiError(
+      typeof data?.message === "string" ? data.message : "대화 상태를 확인하지 못했어요.", response.status, data?.code,
+    );
+  }
   return data;
 }
 
 export function readPreviewSession(): Promise<BrowserStatus> {
-  return callSession<BrowserStatus>("/api/sessions/browser").then(status => {
+  return callSession<BrowserStatus>("/api/sessions/browser", { signal: AbortSignal.timeout(5000) }).then(status => {
     if (status?.status !== "current" || typeof status.generation !== "string" ||
         !(status.session === null || isSession(status.session))) {
       throw new Error("대화 상태를 확인하지 못했어요. 다시 시도해 주세요.");
@@ -113,24 +145,68 @@ async function prepareBrowser(create = true): Promise<BrowserStatus> {
   return readPreviewSession();
 }
 
-function readPending(): PendingStart | null {
-  const value = window.history.state?.[pendingKey];
-  return typeof value?.id === "string" && typeof value?.generation === "string" ? value : null;
+function asPending(value: unknown): PendingStart | null {
+  if (!value || typeof value !== "object" || !("id" in value) || !("generation" in value) ||
+      typeof value.id !== "string" || typeof value.generation !== "string") return null;
+  const writtenAt = "writtenAt" in value && typeof value.writtenAt === "number" ? value.writtenAt : 0;
+  const previousSessionId = "previousSessionId" in value && typeof value.previousSessionId === "string"
+    ? value.previousSessionId : undefined;
+  return { id: value.id, generation: value.generation, writtenAt, previousSessionId };
 }
 
-function updatePending(attempt: PendingStart | null, expectedId?: string) {
+function readStoredPending(): PendingStart | null {
+  try { return asPending(JSON.parse(window.sessionStorage.getItem(pendingKey) ?? "null")); }
+  catch { return null; }
+}
+
+function readHistoryPending(): PendingStart | null {
+  return asPending(window.history.state?.[pendingKey]);
+}
+
+function readPending(): PendingStart | null {
+  const storage = readStoredPending();
+  const history = readHistoryPending();
+  return storage && (!history || storage.writtenAt >= history.writtenAt) ? storage : history;
+}
+
+function updatePending(attempt: PendingStart | null, expectedId?: string): boolean {
+  let stored = false;
   try {
-    if (expectedId && readPending()?.id !== expectedId) return;
-    const state = { ...window.history.state };
-    if (attempt) state[pendingKey] = attempt;
-    else delete state[pendingKey];
-    window.history.replaceState(state, "");
-  } catch { /* The current document can still use its in-memory attempt. */ }
+    if (!expectedId || readStoredPending()?.id === expectedId) {
+      if (attempt) window.sessionStorage.setItem(pendingKey, JSON.stringify(attempt));
+      else window.sessionStorage.removeItem(pendingKey);
+      stored = readStoredPending()?.id === attempt?.id;
+    }
+  } catch { /* History can still preserve a reload of this entry. */ }
+  try {
+    if (!expectedId || readHistoryPending()?.id === expectedId) {
+      const state = { ...window.history.state };
+      if (attempt) state[pendingKey] = attempt;
+      else delete state[pendingKey];
+      window.history.replaceState(state, "");
+      stored ||= readHistoryPending()?.id === attempt?.id;
+    }
+  } catch { /* This tab's session storage can still preserve the attempt. */ }
+  return stored;
 }
 
 export function createPreviewStarter() {
   let pending: PendingStart | null = null;
   let entry = 0;
+  let lastObserved: BrowserStatus | undefined;
+  let observation = 0;
+
+  async function observe(load = readPreviewSession): Promise<BrowserStatus> {
+    const atRequest = ++observation;
+    try {
+      const current = await load();
+      if (observation === atRequest) lastObserved = current;
+      return current;
+    } catch (error) {
+      if (observation === atRequest && isPreviewSessionExpired(error)) lastObserved = undefined;
+      throw error;
+    }
+  }
 
   function restore() {
     const navigation = window.performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
@@ -153,52 +229,116 @@ export function createPreviewStarter() {
     pending = null;
   }
 
-  async function start(entryAtStart: number, {
-    expected, notification = () => 0, signal, awaitArchive = false,
-  }: { expected?: string; notification?: () => number; signal?: AbortSignal; awaitArchive?: boolean } = {}): Promise<StartedSession> {
+  async function begin(
+    entryAtStart: number,
+    { expected, signal }: { expected?: SessionBinding; signal?: AbortSignal } = {},
+  ) {
     assertEntry(entryAtStart);
     signal?.throwIfAborted();
-    const observed = await prepareBrowser();
-    const retry = pending && (observed.session !== null || observed.generation === pending.generation) ? pending : null;
-    // Only a deliberate Start may replace a session. A retry follows its original generation.
-    const attempt = retry ?? { id: browserUuid(), generation: expected ?? observed.generation };
+    const knownAtClick = lastObserved;
+    const observed = await observe(prepareBrowser);
     assertEntry(entryAtStart);
     signal?.throwIfAborted();
+    // A response received after the click cannot authorize replacing a session first seen in that response.
+    if (!pending && !expected && !knownAtClick && observed.session) {
+      throw new Error("다른 화면의 대화를 확인했어요. 새 대화를 시작하려면 한 번 더 눌러 주세요.");
+    }
+    // Rechecking an empty browser cannot displace a newer conversation. An active browser
+    // must still match the session the tab knew when the user clicked.
+    const basis = observed.session ? knownAtClick ?? observed : observed;
+    const attempt = pending ?? {
+      id: browserUuid(), generation: expected?.generation ?? basis.generation,
+      previousSessionId: expected?.sessionId ?? basis.session?.sessionId,
+      writtenAt: Math.max(Date.now(), (readPending()?.writtenAt ?? 0) + 1),
+    };
+    if (!updatePending(attempt)) {
+      throw new Error("새 대화 시작 정보를 저장하지 못했어요. 브라우저 저장 공간을 확인해 주세요.");
+    }
     pending = attempt;
-    updatePending(attempt);
-    let result: StartedSession;
+    return attempt;
+  }
+
+  async function send(entryAtStart: number, attempt: PendingStart, path: string, signal?: AbortSignal, sessionId?: string) {
+    assertEntry(entryAtStart);
+    signal?.throwIfAborted();
+    if (pending !== attempt) throw new Error("이 화면에서 새 대화를 다시 시작해 주세요.");
     try {
-      result = await callSession("/api/sessions", {
+      return await callSession<PreparedStart>(path, {
         method: "POST",
-        headers: { "Content-Type": "application/json", "X-Sejong-Start-Id": attempt.id, "X-Sejong-Generation": attempt.generation },
+        signal,
+        headers: {
+          "Content-Type": "application/json",
+          "X-Sejong-Start-Id": attempt.id,
+          "X-Sejong-Generation": attempt.generation,
+          [PREVIEW_START_VERSION_HEADER]: PREVIEW_START_VERSION,
+          ...(sessionId ? { "X-Sejong-Session-Id": sessionId } : {}),
+        },
         body: JSON.stringify({ characterId: "sejong" }),
       });
     } catch (error) {
-      if (!(error instanceof SessionApiError) || ![400, 401, 409].includes(error.status)) throw error;
-      if (entry === entryAtStart) settle(entryAtStart);
+      if (error instanceof SessionApiError && [400, 401, 409].includes(error.status) && entry === entryAtStart) settle(entryAtStart);
       throw error;
     }
-    // Recheck after receipt, so an older response cannot publish a newer tab's generation.
-    if (!isSession(result) || typeof result.generation !== "string") {
-      throw new Error("대화 시작 응답을 확인하지 못했어요. 다시 시도해 주세요.");
-    }
-    for (let check = 0; check < 3; check++) {
-      const before = notification();
-      const latest = await readPreviewSession();
-      assertEntry(entryAtStart);
-      if (latest.generation !== result.generation || latest.session?.sessionId !== result.sessionId) {
-        settle(entryAtStart);
-        break;
-      }
-      if (notification() === before) {
-        if (!awaitArchive) settle(entryAtStart);
-        return result;
-      }
-    }
-    throw new Error("다른 탭에서 대화가 바뀌었어요. 이 탭에서 시작하려면 다시 눌러 주세요.");
   }
 
-  return { start, restore, move, capture: () => entry, assertEntry, settle };
+  async function prepare(entryAtStart: number, attempt: PendingStart, signal?: AbortSignal) {
+    const prepared = await send(entryAtStart, attempt, "/api/sessions/prepare", signal);
+    assertEntry(entryAtStart);
+    signal?.throwIfAborted();
+    if (typeof prepared?.sessionId !== "string" ||
+        (prepared.status !== "prepared" &&
+          (!isSession(prepared) || !("generation" in prepared) || typeof prepared.generation !== "string"))) {
+      throw new Error("대화 준비 응답을 확인하지 못했어요. 다시 시도해 주세요.");
+    }
+    return prepared;
+  }
+
+  async function commit(entryAtStart: number, attempt: PendingStart, sessionId: string, signal?: AbortSignal): Promise<StartedSession> {
+    let result: PreparedStart;
+    try {
+      result = await send(entryAtStart, attempt, "/api/sessions", signal, sessionId);
+    } catch (error) {
+      if (signal?.aborted || pending !== attempt) throw error;
+      // A lost commit response can be checked without issuing another session replacement.
+      const recovered = await prepare(entryAtStart, attempt, signal).catch(() => { throw error; });
+      if (recovered.status !== "created") throw error;
+      result = recovered;
+    }
+    assertEntry(entryAtStart);
+    signal?.throwIfAborted();
+    if (!isSession(result) || !("generation" in result) || typeof result.generation !== "string" || result.sessionId !== sessionId) {
+      throw new Error("대화 시작 응답을 확인하지 못했어요. 다시 시도해 주세요.");
+    }
+    return result;
+  }
+
+  async function confirm(entryAtStart: number, attempt: PendingStart, result: StartedSession, signal?: AbortSignal) {
+    const current = await observe().catch(async error => {
+      if (isPreviewSessionExpired(error)) throw error;
+      const receipt = await prepare(entryAtStart, attempt, signal);
+      return receipt.status === "created"
+        ? { status: "current" as const, generation: receipt.generation, session: receipt } : null;
+    });
+    assertEntry(entryAtStart);
+    signal?.throwIfAborted();
+    if (!current || current.generation !== result.generation || current.session?.sessionId !== result.sessionId) {
+      settle(entryAtStart);
+      throw new Error("다른 화면에서 대화가 변경되었어요. 새 대화를 다시 시작해 주세요.");
+    }
+    // An in-flight status read can only replace this with a newer observation.
+    if (!lastObserved || lastObserved.generation === attempt.generation) lastObserved = current;
+  }
+
+  async function start(entryAtStart: number, { signal }: { signal?: AbortSignal } = {}) {
+    const attempt = await begin(entryAtStart, { signal });
+    const planned = await prepare(entryAtStart, attempt, signal);
+    const result = planned.status === "created" ? planned : await commit(entryAtStart, attempt, planned.sessionId, signal);
+    await confirm(entryAtStart, attempt, result, signal);
+    settle(entryAtStart);
+    return result;
+  }
+
+  return { start, begin, prepare, commit, confirm, observe, restore, move, capture: () => entry, assertEntry, settle };
 }
 
 export async function deletePreviewSession(binding: SessionBinding): Promise<void> {

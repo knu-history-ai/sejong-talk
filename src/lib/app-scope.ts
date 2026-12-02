@@ -9,3 +9,5 @@ export function appStorageKey(key: string): string {
 }
 
 export const APP_SESSION_CHANGE_KEY = appStorageKey("sejong-session-change");
+export const PREVIEW_START_VERSION_HEADER = "x-sejong-start-version";
+export const PREVIEW_START_VERSION = "4";

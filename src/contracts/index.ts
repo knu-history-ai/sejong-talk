@@ -66,7 +66,7 @@ export interface Answer {
 
 export type ErrorCode =
   | "INVALID_INPUT" | "AUDIO_UNSUPPORTED" | "SESSION_EXPIRED"
-  | "FORBIDDEN" | "REQUEST_NOT_FOUND" | "REQUEST_CONFLICT"
+  | "FORBIDDEN" | "REQUEST_NOT_FOUND" | "REQUEST_CONFLICT" | "CLIENT_UPDATE_REQUIRED"
   | "LIMIT_EXCEEDED" | "UPSTREAM_TIMEOUT" | "UNAVAILABLE";
 export interface ApiError {
   code: ErrorCode;

@@ -8,6 +8,7 @@ import type { SessionBinding } from "../chat/session-v2";
 type Props = {
   /** Disable while an answer is loading or the session has expired. Disabling cancels work in progress. */
   disabled?: boolean;
+  startBlocked?: boolean;
   /** Current composer text. When non-empty, the user confirms replacing it before recording. */
   draft: string;
   /** Puts the recognized text into the composer. Never sends it; the user reviews and presses send. */
@@ -25,7 +26,7 @@ type Props = {
 const BUSY = ["permission", "recording", "stopping", "transcribing"];
 
 /** Compact chat-composer voice control. Mount with key={sessionId} so a reset invalidates late results. */
-export function ChatVoiceButton({ disabled = false, draft, onTranscript, onBusyChange, onSessionExpired, onBeforeRecording, binding, icon }: Props) {
+export function ChatVoiceButton({ disabled = false, startBlocked = false, draft, onTranscript, onBusyChange, onSessionExpired, onBeforeRecording, binding, icon }: Props) {
   const [state, setState] = useState<Snapshot>({ phase: "idle", elapsedMs: 0, message: "" });
   const [confirmReplace, setConfirmReplace] = useState(false);
   const recorder = useRef<VoiceRecorder | null>(null);
@@ -56,12 +57,13 @@ export function ChatVoiceButton({ disabled = false, draft, onTranscript, onBusyC
   useEffect(() => { if (disabled && recorder.current?.isBusy()) recorder.current.cancel(); }, [disabled]);
 
   const start = () => {
+    if (disabled || startBlocked) return;
     setConfirmReplace(false);
     onBeforeRecording?.();
     void recorder.current?.start();
   };
   const press = () => {
-    if (disabled) return;
+    if (disabled || (startBlocked && !busy)) return;
     if (state.phase === "recording") { recorder.current?.stop(); return; }
     if (busy) { recorder.current?.cancel(); return; }
     if (draft.trim()) setConfirmReplace(true); else start();
@@ -76,12 +78,12 @@ export function ChatVoiceButton({ disabled = false, draft, onTranscript, onBusyC
 
   return <>
     <button type="button" className={`outline-button mic-button${busy ? " is-recording" : ""}`} aria-pressed={state.phase === "recording"}
-      disabled={disabled || confirmReplace} onClick={press}>{icon}<span>{label}</span></button>
+      disabled={disabled || confirmReplace || (startBlocked && !busy)} onClick={press}>{icon}<span>{label}</span></button>
     {(status || confirmReplace) && <div className="voice-status" role="status" aria-live="polite">
       {confirmReplace ? <>
         <p>지금 입력한 글을 새 인식 결과로 바꿀까요? 녹음을 취소하거나 실패하면 지금 글을 유지해요.</p>
         <span className="voice-status-actions">
-          <button type="button" className="primary-button" onClick={start}>바꾸고 녹음</button>
+          <button type="button" className="primary-button" disabled={startBlocked} onClick={start}>바꾸고 녹음</button>
           <button type="button" className="outline-button" onClick={() => setConfirmReplace(false)}>지금 글 유지</button>
         </span>
       </> : <p>{status}</p>}
