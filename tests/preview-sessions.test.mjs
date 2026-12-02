@@ -158,12 +158,12 @@ test("outdated start requests cannot replace an active preview session with the 
   const { cookie, generation } = await bootstrap(h);
   const active = await (await h.start(cookie, generation)).json();
   const handle = h.auth(cookie, active.generation, active.sessionId);
-  for (const version of [null, "0"]) {
+  for (const version of [null, "1"]) {
     const response = await h.start(cookie, active.generation, randomUUID(), {}, version);
     assert.equal(response.status, 409);
     assert.equal(response.headers.get("set-cookie"), null);
     const body = await response.json();
-    assert.equal(body.code, "REQUEST_CONFLICT");
+    assert.equal(body.code, "CLIENT_UPDATE_REQUIRED");
     assert.match(body.message, /새로고침/);
     assert.equal(handle.signal.aborted, false);
     const current = await (await h.current(cookie)).json();

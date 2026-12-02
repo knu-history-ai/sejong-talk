@@ -153,6 +153,7 @@ test("an outdated tab cannot expire a newer conversation or change archived reco
       return { status: reply.status, body: await reply.json() };
     }, { prefix, generation: before.generation });
     assert.equal(rejection.status, 409);
+    assert.equal(rejection.body.code, "CLIENT_UPDATE_REQUIRED");
     assert.match(rejection.body.message, /이 탭을 새로고침해 주세요/);
     const after = await (await api(context, "/api/sessions/browser")).json();
     assert.equal(after.generation, before.generation);
@@ -422,23 +423,13 @@ async function resumeAcceptedStart() {
     const created = Promise.withResolvers();
     await page.route("**/api/sessions", async route => {
       const response = await route.fetch();
-      await page.evaluate(() => {
-        const nativeOpen = IDBFactory.prototype.open;
-        IDBFactory.prototype.open = function (name, ...args) {
-          if (name.endsWith(":sejong-chat-archive-v2")) {
-            IDBFactory.prototype.open = nativeOpen;
-            throw new Error("injected archive read failure");
-          }
-          return nativeOpen.call(this, name, ...args);
-        };
-      });
       created.resolve(await response.json());
-      await route.fulfill({ response });
+      await route.abort();
     }, { times: 1 });
     await button(page, "세종대왕 만나기").click();
     const first = await created.promise;
     assert.equal(first.status, "created");
-    await page.getByRole("alert").filter({ hasText: "대화 기록을 읽지 못했어요" }).waitFor();
+    await page.getByRole("main").getByRole("alert").waitFor();
     await page.reload();
     await waitForHome(page);
     const repeated = page.waitForResponse(isStart);
@@ -446,6 +437,135 @@ async function resumeAcceptedStart() {
     const adopted = await (await repeated).json();
     assert.equal(adopted.sessionId, first.sessionId);
     assert.equal(adopted.generation, first.generation);
+    await (await list(page)).getByRole("button", { name: /훈민정음은 왜 만들었나요/ }).waitFor();
+  });
+}
+
+async function keepOtherSessionWhenArchiveFails() {
+  await withContext(async context => {
+    const a = await context.newPage(), b = await context.newPage();
+    await open(a);
+    await open(b);
+    await start(b);
+    await ask(b);
+    const session = await (await api(context, "/api/sessions/browser")).json();
+    await a.evaluate(() => {
+      const nativeOpen = IDBFactory.prototype.open;
+      IDBFactory.prototype.open = function (name, ...args) {
+        if (name.endsWith(":sejong-chat-archive-v2")) {
+          throw new DOMException("injected archive open failure", "UnknownError");
+        }
+        return nativeOpen.call(this, name, ...args);
+      };
+    });
+    let requests = 0;
+    a.on("request", request => {
+      if (request.method() === "POST" && request.url() === origin + prefix + "/api/sessions") requests++;
+    });
+    await button(a, "세종대왕 만나기").click();
+    await a.getByRole("alert").filter({ hasText: "대화 기록을 읽지 못했어요" }).waitFor();
+    assert.equal(requests, 0);
+    const after = await (await api(context, "/api/sessions/browser")).json();
+    assert.equal(after.session.sessionId, session.session.sessionId);
+    assert.equal(after.generation, session.generation);
+    await ask(b, "백성을 위해 어떤 일을 했나요?");
+    await b.getByText(/백성의 삶을 더 편안하게/).waitFor();
+    await goHome(b);
+    await b.reload();
+    await waitForHome(b);
+    await start(b);
+    const history = await list(b);
+    await history.getByRole("button").filter({ hasText: "훈민정음은 왜 만들었나요?" }).click();
+    await history.getByText("백성을 위해 어떤 일을 했나요?", { exact: true }).waitFor();
+  });
+}
+
+async function resumeStartWithOriginalArchiveOrder() {
+  await withContext(async context => {
+    const older = await context.newPage(), newer = await context.newPage();
+    await older.addInitScript(() => {
+      Object.defineProperty(window, "BroadcastChannel", { value: undefined, configurable: true });
+      window.addEventListener("storage", event => event.stopImmediatePropagation(), true);
+      window.addEventListener("focus", event => event.stopImmediatePropagation(), true);
+    });
+    await open(older);
+    await start(older);
+    await ask(older);
+    const drawer = await list(older);
+    await button(drawer, "모든 대화 기록 삭제").click();
+    await open(newer);
+    await newer.route("**/api/sessions", async route => {
+      const response = await route.fetch();
+      await newer.evaluate(() => {
+        const replace = History.prototype.replaceState;
+        History.prototype.replaceState = function (data, ...options) {
+          if (data?.["sejong-preview:/sejong-review:sejong-pending-preview-start"]?.archivePosition) {
+            throw new DOMException("injected history write failure", "SecurityError");
+          }
+          return replace.call(this, data, ...options);
+        };
+        const transaction = IDBDatabase.prototype.transaction;
+        IDBDatabase.prototype.transaction = function (stores, ...options) {
+          if (this.name.endsWith(":sejong-chat-archive-v2") && Array.isArray(stores) && stores.includes("chats")) {
+            IDBDatabase.prototype.transaction = transaction;
+            throw new DOMException("injected confirmation read failure", "UnknownError");
+          }
+          return transaction.call(this, stores, ...options);
+        };
+      });
+      await route.fulfill({ response });
+    }, { times: 1 });
+    const response = newer.waitForResponse(isStart);
+    await button(newer, "세종대왕 만나기").click();
+    const accepted = await (await response).json();
+    await newer.getByRole("alert").filter({ hasText: "대화 기록을 읽지 못했어요" }).waitFor();
+    const pending = await newer.evaluate(() => window.history.state["sejong-preview:/sejong-review:sejong-pending-preview-start"]);
+    assert.equal(typeof pending.id, "string");
+    assert.equal(pending.archivePosition, undefined);
+
+    const deletion = older.waitForResponse(response => response.url().endsWith("/api/sessions/current") && response.request().method() === "DELETE");
+    await button(drawer, "모두 삭제하기").click();
+    assert.equal((await deletion).status(), 409);
+    await newer.reload();
+    await waitForHome(newer);
+    const replay = newer.waitForResponse(isStart);
+    await button(newer, "세종대왕 만나기").click();
+    const repeated = await replay;
+    assert.equal((await repeated.json()).sessionId, accepted.sessionId);
+    assert.equal((await repeated.request().allHeaders())["x-sejong-start-id"], pending.id);
+    await newer.getByRole("alert").filter({ hasText: "다른 탭에서 대화 기록을 삭제했어요" }).waitFor();
+    await start(newer);
+    assert.equal(await (await list(newer)).getByRole("button", { name: /훈민정음은 왜 만들었나요/ }).count(), 0);
+  });
+}
+
+async function refreshOutdatedConversation() {
+  await withContext(async context => {
+    const page = await context.newPage();
+    await open(page);
+    await start(page);
+    await ask(page);
+    const before = await (await api(context, "/api/sessions/browser")).json();
+
+    await page.route("**/api/sessions", async route => {
+      const headers = await route.request().allHeaders();
+      headers["x-sejong-start-version"] = "1";
+      await route.fulfill({ response: await route.fetch({ headers }) });
+    }, { times: 1 });
+    await button(page, "새 대화").click();
+    await button(page, "새로 시작하기").click();
+    const update = page.getByRole("dialog", { name: "테스트 버전이 바뀌었어요" });
+    await update.getByText(/이 탭을 새로고침해 주세요/).waitFor();
+    assert.equal(await page.getByRole("dialog", { name: "대화 시간이 만료되었어요" }).count(), 0);
+    const after = await (await api(context, "/api/sessions/browser")).json();
+    assert.equal(after.session.sessionId, before.session.sessionId);
+    assert.equal(after.generation, before.generation);
+    await Promise.all([
+      page.waitForNavigation({ waitUntil: "domcontentloaded" }),
+      button(update, "새로고침").click(),
+    ]);
+    await waitForHome(page);
+    await start(page);
     await (await list(page)).getByRole("button", { name: /훈민정음은 왜 만들었나요/ }).waitFor();
   });
 }
@@ -628,6 +748,9 @@ test("retry after a lost server delete response preserves new history across rel
 test("retrying a stale reset cannot rearchive deleted content", { timeout: 45_000 }, obsoleteArchiveDoesNotReturn);
 test("a stale start after a clear can be retried without reviving old history", { timeout: 45_000 }, () => overlapStartDelete(true));
 test("a scoped delete arriving after a replacement start leaves its session and history intact", { timeout: 45_000 }, () => overlapStartDelete(false));
-test("a reload after an archive read failure adopts the accepted start only once", { timeout: 45_000 }, resumeAcceptedStart);
+test("a reload after a lost response adopts the accepted start only once", { timeout: 45_000 }, resumeAcceptedStart);
+test("a failed archive open does not start a server session or expire another tab", { timeout: 45_000 }, keepOtherSessionWhenArchiveFails);
+test("retrying an accepted start cannot move its archive position past a later clear", { timeout: 45_000 }, resumeStartWithOriginalArchiveOrder);
+test("an outdated reset shows a reload action and retains the saved conversation", { timeout: 45_000 }, refreshOutdatedConversation);
 test("a missing cookie restores browser identity before retrying the same deletion target", { timeout: 45_000 }, () => restoreIdentityForDeletion(true));
 test("missing credentials keep the deletion pending instead of creating a replacement identity", { timeout: 45_000 }, () => restoreIdentityForDeletion(false));

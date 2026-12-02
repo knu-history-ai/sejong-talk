@@ -12,7 +12,11 @@ export const archiveChangeKey = appStorageKey("sejong-archive-change");
 export const previewChannel = appStorageKey("sejong-lifecycle");
 
 class SessionApiError extends Error {
-  constructor(message: string, readonly status: number) { super(message); }
+  constructor(message: string, readonly status: number, readonly code: unknown) { super(message); }
+}
+
+export function isPreviewUpdateRequired(error: unknown): error is SessionApiError {
+  return error instanceof SessionApiError && error.status === 409 && error.code === "CLIENT_UPDATE_REQUIRED";
 }
 
 export function isPreviewSessionExpired(error: unknown): boolean {
@@ -75,7 +79,11 @@ async function browserBootstrapId(create: boolean): Promise<string> {
 async function callSession<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(appPath(path), { credentials: "same-origin", cache: "no-store", ...init });
   const data = await response.json();
-  if (!response.ok) throw new SessionApiError(typeof data?.message === "string" ? data.message : "대화 상태를 확인하지 못했어요.", response.status);
+  if (!response.ok) {
+    throw new SessionApiError(
+      typeof data?.message === "string" ? data.message : "대화 상태를 확인하지 못했어요.", response.status, data?.code,
+    );
+  }
   return data;
 }
 

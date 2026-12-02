@@ -25,7 +25,7 @@ function entryFor(session: SessionHandle): Entry {
 }
 
 function json(state: RequestState) {
-  const statuses = { INVALID_INPUT: 400, SESSION_EXPIRED: 401, FORBIDDEN: 403, REQUEST_NOT_FOUND: 404, REQUEST_CONFLICT: 409, LIMIT_EXCEEDED: 429, UPSTREAM_TIMEOUT: 504, UNAVAILABLE: 503, AUDIO_UNSUPPORTED: 415 };
+  const statuses = { INVALID_INPUT: 400, SESSION_EXPIRED: 401, FORBIDDEN: 403, REQUEST_NOT_FOUND: 404, REQUEST_CONFLICT: 409, CLIENT_UPDATE_REQUIRED: 409, LIMIT_EXCEEDED: 429, UPSTREAM_TIMEOUT: 504, UNAVAILABLE: 503, AUDIO_UNSUPPORTED: 415 };
   return NextResponse.json(state, { status: state.status === "failed" ? statuses[state.code] : 200, headers: { "Cache-Control": "no-store" } });
 }
 

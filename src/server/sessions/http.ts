@@ -197,9 +197,10 @@ export async function createSessionResponse(
     if (config.cookiePath) {
       const generation = request.headers.get("x-sejong-generation");
       // An older tab can read the latest generation even when it cannot open the latest archive.
-      if (!generation || request.headers.get(PREVIEW_START_VERSION_HEADER) !== PREVIEW_START_VERSION) {
-        throw new SessionError("REQUEST_CONFLICT", 409, "테스트 버전이 업데이트됐어요. 이 탭을 새로고침해 주세요.");
+      if (request.headers.get(PREVIEW_START_VERSION_HEADER) !== PREVIEW_START_VERSION) {
+        throw new SessionError("CLIENT_UPDATE_REQUIRED", 409, "테스트 버전이 업데이트됐어요. 이 탭을 새로고침해 주세요.");
       }
+      if (!generation) throw new SessionError("REQUEST_CONFLICT", 409, "대화 상태를 다시 확인해 주세요.");
       store.browserStatus(previousToken);
       if (!id || !previewStartUuid.test(id)) throw new SessionError("INVALID_INPUT", 400, creationError);
       await readCreationBody(request);

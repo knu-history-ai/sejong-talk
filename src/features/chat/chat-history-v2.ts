@@ -13,6 +13,8 @@ const META = "meta";
 const ARCHIVE = "archive";
 const CLEAR_CUTOFF = "clear-cutoff";
 const ARCHIVE_ORDER = "operation-order";
+const START_POSITIONS = "accepted-start-positions";
+const MAX_START_POSITIONS = 32;
 let orderDatabase: Promise<IDBDatabase> | undefined;
 
 export type ArchiveSnapshot = {
@@ -37,6 +39,7 @@ type ArchiveMeta = Pick<ArchiveSnapshot, "generation" | "revision" | "pendingDel
   legacyMarker?: string | null;
 };
 export type ArchivePosition = { readonly instanceId: string; readonly order: number };
+type StartPosition = { sessionId: string; position: ArchivePosition };
 type ArchiveWrite =
   | { kind: "save"; chat: SavedChat; generation: string; start?: ArchivePosition }
   | { kind: "begin-deletion"; expectedGeneration: string; target: ArchiveDeletion["target"]; id?: string; confirmation?: ArchivePosition }
@@ -184,11 +187,12 @@ function openOrderDatabase(): Promise<IDBDatabase> {
 }
 
 /** Reserve an operation before opening the potentially delayed records transaction. */
-export async function reserveArchiveOrder(): Promise<ArchivePosition> {
-  const db = await openOrderDatabase();
+export async function reserveArchiveOrder(database?: IDBDatabase, sessionId?: string): Promise<ArchivePosition> {
+  const db = database ?? await openOrderDatabase();
   return new Promise((resolve, reject) => {
     const transaction = db.transaction(META, "readwrite");
     const counters = transaction.objectStore(META);
+    const starts = sessionId ? counters.get(START_POSITIONS) : null;
     const request = counters.get(ARCHIVE_ORDER);
     let next: ArchivePosition;
     request.onsuccess = () => {
@@ -198,8 +202,23 @@ export async function reserveArchiveOrder(): Promise<ArchivePosition> {
         transaction.abort();
         return;
       }
+      const positions = Array.isArray(starts?.result) ? starts.result as StartPosition[] : [];
+      for (const entry of positions) {
+        if (entry?.sessionId === sessionId && previous && entry.position?.instanceId === previous.instanceId &&
+            Number.isSafeInteger(entry.position.order) && entry.position.order > 0 && entry.position.order <= previous.order) {
+          next = entry.position;
+          return;
+        }
+      }
       next = { instanceId: previous?.instanceId ?? browserUuid(), order: (previous?.order ?? 0) + 1 };
       counters.put(next, ARCHIVE_ORDER);
+      if (sessionId) {
+        // A retry of a confirmed server session must keep its position across a reload and any later clear.
+        counters.put([
+          ...positions.filter(entry => entry?.sessionId !== sessionId).slice(1 - MAX_START_POSITIONS),
+          { sessionId, position: next },
+        ], START_POSITIONS);
+      }
     };
     transaction.oncomplete = () => resolve(next);
     transaction.onabort = () => reject(transaction.error ?? new Error("Could not reserve browser archive operation"));
@@ -208,8 +227,9 @@ export async function reserveArchiveOrder(): Promise<ArchivePosition> {
 
 async function runArchive<T>(
   run: (stores: { metaStore: IDBObjectStore; chatStore: IDBObjectStore }, read: RequestHandler, done: (result: T) => void) => void,
+  database?: IDBDatabase,
 ): Promise<T> {
-  const db = await openArchive();
+  const db = database ?? await openArchive();
   try {
     return await new Promise<T>((resolve, reject) => {
       const transaction = db.transaction([META, CHATS], "readwrite");
@@ -233,7 +253,7 @@ async function runArchive<T>(
       try { run({ metaStore, chatStore }, read, (value) => { result = value; }); }
       catch (error) { abort(error); }
     });
-  } finally { db.close(); }
+  } finally { if (!database) db.close(); }
 }
 
 function readMeta(value: unknown): ArchiveMeta | undefined {
@@ -273,7 +293,7 @@ function beginDeletion(meta: ArchiveMeta | undefined, target: ArchiveDeletion["t
   };
 }
 
-function archiveSnapshot(operation?: ArchiveWrite): Promise<ArchiveTransactionResult> {
+function archiveSnapshot(operation?: ArchiveWrite, database?: IDBDatabase): Promise<ArchiveTransactionResult> {
   return runArchive(({ metaStore, chatStore }, read, done) => {
     const metaRequest = metaStore.get(ARCHIVE);
     const orderRequest = metaStore.get(ARCHIVE_ORDER);
@@ -355,7 +375,21 @@ function archiveSnapshot(operation?: ArchiveWrite): Promise<ArchiveTransactionRe
       if (initialize || put || evicted.length) metaStore.put(meta, ARCHIVE);
       done({ snapshot: snapshot(meta, retained, skipped, cutoff, instanceId), deletion: existingDeletion ?? null });
     });
-  });
+  }, database);
+}
+
+/** Check storage before changing a server session and reuse the checked connection for confirmation. */
+export async function prepareArchiveForStart() {
+  const database = await openArchive();
+  const read = async () => (await archiveSnapshot(undefined, database)).snapshot;
+  try {
+    await reserveArchiveOrder(database);
+    await read();
+    return { read, reserve: (sessionId?: string) => reserveArchiveOrder(database, sessionId), close: () => database.close() };
+  } catch (error) {
+    database.close();
+    throw error;
+  }
 }
 
 export async function readArchive(): Promise<ArchiveSnapshot> {

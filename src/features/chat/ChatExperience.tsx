@@ -7,10 +7,10 @@ import { requestSampleTurn } from "./sample-turn";
 import { CHAT_CLEAR_EVENT_KEY, CHAT_HISTORY_KEY, clearAllSavedChats, mergeConversationTurns, readSavedChats, saveChat, type Conversation, type OrderedVoiceLine, type SavedChat } from "./chat-history";
 import { ChatVoiceButton } from "../voice-input/chat-voice-button";
 import {
-  archiveAccepts, beginArchiveDeletion, finishArchiveLegacyDeletion, finishArchiveServerDeletion, LegacyArchiveMarkerUnverifiedError, readArchive, reserveArchiveOrder, saveArchive,
+  archiveAccepts, beginArchiveDeletion, finishArchiveLegacyDeletion, finishArchiveServerDeletion, LegacyArchiveMarkerUnverifiedError, prepareArchiveForStart, readArchive, reserveArchiveOrder, saveArchive,
   type ArchiveDeletion, type ArchivePosition, type ArchiveSnapshot,
 } from "./chat-history-v2";
-import { archiveChangeKey, createPreviewStarter, deletePreviewSession, isPreviewSessionExpired, notifyPreview, previewChannel, previewSessions, readPreviewSession, type SessionBinding } from "./session-v2";
+import { archiveChangeKey, createPreviewStarter, deletePreviewSession, isPreviewSessionExpired, isPreviewUpdateRequired, notifyPreview, previewChannel, previewSessions, readPreviewSession, type SessionBinding } from "./session-v2";
 import { ChatAnswerAudio } from "../voice-output/chat-answer-audio";
 import { ChatTransportError, createChatSession, deleteChatSession, newChatStartAttempt, restorePendingChatStart, storePendingChatStart, requestTurn, cancelTurn } from "./api";
 import { FormEvent, KeyboardEvent, ReactNode, useEffect, useRef, useState } from "react";
@@ -75,6 +75,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   const [voiceBusy, setVoiceBusy] = useState(false);
   const focusAfterVoice = useRef(false);
   const [sessionExpired, setSessionExpired] = useState(false);
+  const [previewUpdateMessage, setPreviewUpdateMessage] = useState("");
   const [failNextAnswer, setFailNextAnswer] = useState(false);
   const [loading, setLoading] = useState(false);
   const [sourceOpen, setSourceOpen] = useState(false);
@@ -762,6 +763,9 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     const entry = activeStarter.capture();
     const expected = destination === "reset" && !sessionExpired ? binding.current?.generation : undefined;
     const previous = previewTranscript.current;
+    let requestedStart = false;
+    let archive: Awaited<ReturnType<typeof prepareArchiveForStart>> | undefined;
+    const archiveFailure = () => new Error("대화 기록을 읽지 못했어요. 저장 공간과 설정을 확인한 뒤 다시 시도해 주세요.");
     try {
       setNotice("");
       if (destination !== "start") {
@@ -782,15 +786,20 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
         return;
       }
 
+      // Check archive access before a start request can replace another tab's session.
+      const before = sessionNotice.current;
+      archive = await prepareArchiveForStart().catch(() => { throw archiveFailure(); });
+      activeStarter.assertEntry(entry);
+      if (!sample && sessionNotice.current !== before) {
+        throw new Error("다른 탭에서 대화가 바뀌었어요. 이 탭에서 시작하려면 다시 눌러 주세요.");
+      }
+      requestedStart = !sample;
       const next = sample ? null : await activeStarter.start(entry, {
         expected, notification: () => sessionNotice.current, awaitArchive: true,
       });
       if (next) notifyPreview("session");
-      const start = await reserveArchiveOrder().catch(() => {
-        throw new Error("대화 기록을 읽지 못했어요. 저장 공간과 설정을 확인한 뒤 다시 시도해 주세요.");
-      });
-      // The transcript joins the archive after the server accepts the new session.
-      // No pending or failed start changes the generation of turns already on screen.
+      // Order the accepted start after intervening deletes; a replay keeps that position.
+      const start = await archive.reserve(next?.sessionId).catch(() => { throw archiveFailure(); });
       let currentArchive: ArchiveSnapshot | undefined;
       for (let check = 0; check < 3; check++) {
         const before = sessionNotice.current;
@@ -802,9 +811,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
             throw new Error("다른 탭에서 대화가 바뀌었어요. 이 탭에서 시작하려면 다시 눌러 주세요.");
           }
         }
-        const state = await readArchive().catch(() => {
-          throw new Error("대화 기록을 읽지 못했어요. 저장 공간과 설정을 확인한 뒤 다시 시도해 주세요.");
-        });
+        const state = await archive.read().catch(() => { throw archiveFailure(); });
         activeStarter.assertEntry(entry);
         if (!next || sessionNotice.current === before) {
           currentArchive = applyArchiveSnapshot(state);
@@ -829,12 +836,18 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       setSpeed(1);
       setStarted(true);
     } catch (error) {
+      if (isPreviewUpdateRequired(error)) {
+        setResetOpen(false);
+        setPreviewUpdateMessage(error.message);
+        return;
+      }
       setNotice(error instanceof Error ? error.message : "새 대화를 시작하지 못했어요.");
       if (destination === "reset") {
         setResetOpen(false);
-        setSessionExpired(true);
+        if (requestedStart) setSessionExpired(true);
       }
     } finally {
+      archive?.close();
       startingRef.current = false;
       setStarting(false);
     }
@@ -938,6 +951,15 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     ...history.map((item, index) => ({ kind: "turn" as const, order: item.order ?? index, item, index })),
     ...voiceLines.map((line, index) => ({ kind: "voice" as const, order: line.order, line, index })),
   ].sort((a, b) => a.order - b.order);
+  const previewUpdateDialog = previewUpdateMessage && (
+    <Overlay titleId="preview-update-title" className="reset-modal" onClose={() => {}} dismissible={false}>
+      <h2 id="preview-update-title">테스트 버전이 바뀌었어요</h2>
+      <p>{previewUpdateMessage}</p>
+      <div className="modal-actions single-action">
+        <button className="primary-button" onClick={() => window.location.reload()}>새로고침</button>
+      </div>
+    </Overlay>
+  );
 
   if (!started) return <main className="sejong-app intro-page">
     {header}
@@ -955,6 +977,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       <div className="how-to-heading"><span>우리들의 역사교실</span><h2 id="how-to-title">이렇게 이야기해요</h2></div>
       <ol><li><b>1</b><div><strong>궁금한 것을 물어요</strong><p>추천 질문을 고르거나 직접 작성해요.</p></div></li><li><b>2</b><div><strong>답변과 출처를 살펴요</strong><p>쉬운 설명으로 역사를 알아가요.</p></div></li><li><b>3</b><div><strong>이야기를 이어가요</strong><p>더 궁금해진 것을 자유롭게 물어봐요.</p></div></li></ol>
     </section>
+    {previewUpdateDialog}
   </main>;
 
   return <main className="sejong-app chat-page">
@@ -1051,7 +1074,8 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     </Overlay>}
     {resetOpen && <Overlay titleId="reset-title" className="reset-modal" onClose={() => setResetOpen(false)}><h2 id="reset-title">지금 대화를 보관하고<br />새 대화를 시작할까요?</h2><p>지금 대화는 이전 대화에 보관돼요.<br />진행 중인 답변은 멈춰요.</p>{archiveError && <p role="alert">{archiveError}</p>}<div className="modal-actions"><button className="outline-button" onClick={() => setResetOpen(false)}>계속 대화하기</button><button className="primary-button" onClick={reset}>새로 시작하기</button></div></Overlay>}
     {homeConfirm && <Overlay titleId="home-confirm-title" className="reset-modal" onClose={() => setHomeConfirm(false)}><h2 id="home-confirm-title">첫 화면으로 돌아갈까요?</h2><p>현재 대화는 이전 대화에 보관돼요.</p>{archiveError && <p role="alert">{archiveError}</p>}<div className="modal-actions"><button className="outline-button" onClick={() => setHomeConfirm(false)}>계속 대화하기</button><button className="primary-button" onClick={() => void returnHome()}>보관하고 돌아가기</button></div></Overlay>}
-    {sessionExpired && <Overlay titleId="expired-title" className="reset-modal session-expired-modal" onClose={() => {}} dismissible={false}><Icon name="clock" /><h2 id="expired-title">대화 시간이 만료되었어요</h2><p>새 대화를 시작하면<br />세종대왕과 다시 이야기할 수 있어요.</p>{archiveError && <p role="alert">{archiveError}</p>}<div className="modal-actions single-action"><button className="primary-button" onClick={reset}>새 대화 시작하기</button></div></Overlay>}
+    {previewUpdateDialog}
+    {sessionExpired && !previewUpdateMessage && <Overlay titleId="expired-title" className="reset-modal session-expired-modal" onClose={() => {}} dismissible={false}><Icon name="clock" /><h2 id="expired-title">대화 시간이 만료되었어요</h2><p>새 대화를 시작하면<br />세종대왕과 다시 이야기할 수 있어요.</p>{archiveError && <p role="alert">{archiveError}</p>}<div className="modal-actions single-action"><button className="primary-button" onClick={reset}>새 대화 시작하기</button></div></Overlay>}
   </main>;
 }
 
