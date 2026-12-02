@@ -43,9 +43,10 @@ for (const key of ["sejong-chat-history-v1", "sejong-chat-clear"]) {
     assert.equal(app.savedChats().length, 1);
     await ask(app, "소개 화면에 남아 있던 질문");
     app.click("세종톡 소개 화면");
+    await app.click("보관하고 돌아가기");
     assert.equal(app.isChat(), false);
 
-    app.storage.removeItem(app.historyKey);
+    app.clearHistoryStorage();
     app.otherTabStorage(key, key === app.historyKey ? null : "other-tab-clear");
     await start(app);
     assert.deepEqual(app.savedChats(), [], "restart must not archive turns that another tab deleted");
@@ -70,6 +71,19 @@ test("session change preserves completed/failed turns for archival on recovery",
     ["성공한 질문", "answered", answer.answer, null],
     ["실패한 질문", "failed", null, retryableFailure.message],
   ]);
+});
+
+test("a delayed cross-tab clear cannot be undone by archiving the active conversation", async (t) => {
+  const app = setup(t);
+  await start(app);
+  await ask(app, "삭제된 대화에 남아 있던 질문");
+  app.clearHistoryStorage();
+  app.storage.setItem("sejong-chat-clear", "clear-from-other-tab");
+
+  app.click("세종톡 소개 화면");
+  await app.click("보관하고 돌아가기");
+  assert.equal(app.isChat(), false);
+  assert.deepEqual(app.savedChats(), [], "an outdated active transcript must not be written back after another tab cleared storage");
 });
 
 test("session change cancels the pending turn without losing earlier answers or accepting late replies", async (t) => {
@@ -147,3 +161,115 @@ for (const action of ["ask", "retry"]) {
     assert.equal(app.isChat(), false);
   });
 }
+
+test("unanswered voice question before switching to text stays in original order when archived", async (t) => {
+  const app = mountChat({ voiceModeEnabled: true, voiceConfigured: true });
+  t.after(() => app.dispose());
+  await start(app);
+
+  await app.click("말로 질문");
+  assert.equal(app.voice.active(), true);
+  app.voice.emitLines([{ role: "user", text: "첫 음성 질문" }]);
+
+  await app.click("글로 질문");
+  await app.settle();
+  assert.equal(app.voice.active(), false);
+  const textAnswer = approved("글 답변");
+  await ask(app, "글 질문", textAnswer);
+
+  await app.click("말로 질문");
+  assert.equal(app.voice.active(), true);
+  app.voice.emitLines([
+    { role: "user", text: "첫 음성 질문" },
+    { role: "user", text: "새 음성 질문" },
+    { role: "agent", text: "새 음성 답변" },
+  ]);
+
+  app.click("세종톡 소개 화면");
+  await app.click("보관하고 돌아가기");
+  await app.settle();
+  assert.equal(app.isChat(), false);
+  assert.deepEqual(
+    app.savedChats()[0].turns.map((turn) => [turn.question, turn.status, turn.answer?.text ?? null]),
+    [
+      ["첫 음성 질문", "cancelled", null],
+      ["글 질문", "answered", "글 답변"],
+      ["새 음성 질문", "answered", "새 음성 답변"],
+    ],
+  );
+});
+
+for (const action of ["home", "reset"]) {
+  test(`other-tab clear during pending voice disconnect (${action}) does not resurrect deleted voice turns`, async (t) => {
+    const app = mountChat({ voiceModeEnabled: true, voiceConfigured: true });
+    t.after(() => app.dispose());
+    await start(app);
+
+    await app.click("말로 질문");
+    app.voice.emitLines([
+      { role: "user", text: "음성 질문" },
+      { role: "agent", text: "음성 답변" },
+    ]);
+
+    let releaseStop;
+    const stopPromise = new Promise((resolve) => { releaseStop = resolve; });
+    app.voice.setStop(() => stopPromise);
+
+    let pendingAction;
+    if (action === "home") {
+      app.click("세종톡 소개 화면");
+      pendingAction = app.click("보관하고 돌아가기");
+    } else {
+      app.click("새 대화");
+      pendingAction = app.click("새로 시작하기");
+    }
+    await app.settle();
+
+    app.otherTabStorage(app.historyKey, null);
+    app.otherTabStorage("sejong-chat-clear", "other-tab-clear");
+    releaseStop();
+    await pendingAction;
+    await app.settle();
+
+    assert.deepEqual(app.savedChats(), [], "deleted voice transcript must not be re-archived after voiceStop finishes");
+    await start(app);
+    assert.deepEqual(app.savedChats(), []);
+  });
+}
+
+test("deleteAllChats skips revoking the server session if another tab already created a replacement session", async (t) => {
+  const app = mountChat({ voiceModeEnabled: true, voiceConfigured: true });
+  t.after(() => app.dispose());
+  await start(app);
+
+  // Simulate Tab A creating a replacement session while Tab B's voiceStop is in progress before deleteChatSession.
+  let releaseStop;
+  const stopPromise = new Promise((resolve) => { releaseStop = resolve; });
+  await app.click("말로 질문");
+  app.voice.setStop(() => stopPromise);
+
+  app.click("이전 대화");
+  app.click("모든 대화 기록 삭제");
+  const deleting = app.click("모두 삭제하기");
+  await app.settle();
+
+  app.otherTabStorage("sejong-session-change", "new-session-from-tab-a");
+  releaseStop();
+  await deleting;
+  await app.settle();
+
+  assert.equal(app.api.count("DELETE", "/api/sessions/current"), 0, "must not revoke a replacement session started in another tab");
+});
+
+test("deleteAllChats still revokes the server session when localStorage is full and clear marker write fails", async (t) => {
+  const app = setup(t);
+  await start(app);
+  app.storage.failedWrites.add("sejong-chat-clear");
+
+  app.click("이전 대화");
+  app.click("모든 대화 기록 삭제");
+  await app.click("모두 삭제하기");
+  await app.settle();
+
+  assert.equal(app.api.count("DELETE", "/api/sessions/current"), 1, "server session revocation must still run when clear marker hits QuotaExceededError");
+});
