@@ -334,7 +334,12 @@ test("a replacement preview waits for the closing SDK session from its previous 
   assert.equal(h.calls.session, 1);
 
   const stopping = h.render().stop();
-  const replacement = h.remount().start();
+  const idleStop = h.remount().stop();
+  let idleStopped = false;
+  void idleStop.then(() => { idleStopped = true; });
+  await tick();
+  assert.equal(idleStopped, true, "the replacement text screen can leave before old voice closes");
+  const replacement = h.render().start();
   await tick();
   assert.deepEqual([h.calls.mic, h.calls.token, h.calls.session], [1, 1, 1]);
   session.resolve();
@@ -343,7 +348,7 @@ test("a replacement preview waits for the closing SDK session from its previous 
   assert.deepEqual([h.calls.mic, h.calls.token, h.calls.session], [1, 1, 1]);
 
   ending.resolve();
-  await Promise.all([stopping, replacement]);
+  await Promise.all([idleStop, stopping, replacement]);
   await tick();
   assert.deepEqual(h.sessionOrder, ["start", "end-start", "end-done", "start"]);
   assert.deepEqual([h.calls.mic, h.calls.token, h.calls.session], [2, 2, 2]);

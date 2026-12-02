@@ -113,6 +113,29 @@ async function withContext(fn) {
   }
 }
 
+async function holdNextArchiveOpen(page) {
+  await page.evaluate(() => {
+    const open = IDBFactory.prototype.open;
+    const held = new Promise(resolve => { window.releaseArchiveDelete = resolve; });
+    IDBFactory.prototype.open = function (name, ...args) {
+      const request = open.call(this, name, ...args);
+      if (name.endsWith(":sejong-chat-archive-v2")) {
+        IDBFactory.prototype.open = open;
+        Object.defineProperty(request, "onsuccess", {
+          set(callback) {
+            request.addEventListener("success", async event => {
+              window.archiveDeleteIsHeld = true;
+              await held;
+              callback(event);
+            });
+          },
+        });
+      }
+      return request;
+    };
+  });
+}
+
 async function overlapStartDelete(startFirst) {
   await withContext(async context => {
     const older = await context.newPage(), newer = await context.newPage();
@@ -430,26 +453,9 @@ test("confirming deletion stops voice before a stalled archive transaction fails
     await voice.getByText("듣는 중", { exact: true }).waitFor();
     const records = await list(page);
     await button(records, "모든 대화 기록 삭제").click();
+    await holdNextArchiveOpen(page);
     await page.evaluate(() => {
-      const open = IDBFactory.prototype.open;
       const clear = IDBObjectStore.prototype.clear;
-      const held = new Promise(resolve => { window.releaseArchiveDelete = resolve; });
-      IDBFactory.prototype.open = function (name, ...args) {
-        const request = open.call(this, name, ...args);
-        if (name.endsWith(":sejong-chat-archive-v2")) {
-          IDBFactory.prototype.open = open;
-          Object.defineProperty(request, "onsuccess", {
-            set(callback) {
-              request.addEventListener("success", async event => {
-                window.archiveDeleteIsHeld = true;
-                await held;
-                callback(event);
-              });
-            },
-          });
-        }
-        return request;
-      };
       IDBObjectStore.prototype.clear = function () {
         IDBObjectStore.prototype.clear = clear;
         throw new DOMException("forced archive delete failure", "QuotaExceededError");
@@ -467,6 +473,48 @@ test("confirming deletion stops voice before a stalled archive transaction fails
     await button(records, "닫기").click();
     assert.equal(await button(page, "대화 시작").isEnabled(), true);
     await chat(page).getByText("훈민정음은 왜 만들었나요?", { exact: true }).waitFor();
+  });
+});
+
+test("a pending browser clear preserves newer live and already archived transcripts from another tab", { timeout: 45_000 }, async () => {
+  await withContext(async context => {
+    const a = await context.newPage(), b = await context.newPage();
+    const oldQuestion = "훈민정음은 왜 만들었나요?";
+    const newQuestion = "백성을 위해 어떤 일을 했나요?";
+    await Promise.all([open(a), open(b)]);
+    await start(a);
+    await ask(a, oldQuestion);
+    await goHome(a);
+    await start(a);
+    const records = await list(a);
+    await records.getByRole("button").filter({ hasText: oldQuestion }).waitFor();
+    await button(records, "모든 대화 기록 삭제").click();
+    await holdNextArchiveOpen(a);
+    await button(records, "모두 삭제하기").click();
+    try {
+      await a.waitForFunction(() => window.archiveDeleteIsHeld);
+      await start(b);
+      await ask(b, newQuestion);
+      await goHome(b);
+      await start(b);
+      await ask(b, newQuestion);
+      const newer = await (await api(context, "/api/sessions/browser")).json();
+      await a.evaluate(() => window.releaseArchiveDelete?.());
+      await a.getByRole("alert").filter({ hasText: "모든 대화 기록을 삭제했어요" }).waitFor();
+      await chat(b).getByText(newQuestion, { exact: true }).waitFor();
+      assert.equal((await (await api(context, "/api/sessions/browser")).json()).session.sessionId, newer.session.sessionId);
+      await goHome(b);
+      await b.reload();
+      await waitForHome(b);
+      await start(b);
+      const history = await list(b);
+      const newerRecords = history.getByRole("button").filter({ hasText: newQuestion });
+      await newerRecords.nth(1).waitFor();
+      assert.equal(await newerRecords.count(), 2);
+      assert.equal(await history.getByRole("button").filter({ hasText: oldQuestion }).count(), 0);
+    } finally {
+      await a.evaluate(() => window.releaseArchiveDelete?.());
+    }
   });
 });
 

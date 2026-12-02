@@ -6,11 +6,14 @@ import {
 } from "./chat-history";
 
 const DATABASE = appStorageKey("sejong-chat-archive-v2");
-// Version 1 would overwrite both the deletion journal and the record generation on retry.
-const DATABASE_VERSION = 2;
+// Older clients clear the store unconditionally and cannot honor the recorded delete boundary.
+const DATABASE_VERSION = 3;
 const CHATS = "chats";
 const META = "meta";
 const ARCHIVE = "archive";
+const CLEAR_CUTOFF = "clear-cutoff";
+const ARCHIVE_ORDER = "operation-order";
+let orderDatabase: Promise<IDBDatabase> | undefined;
 
 export type ArchiveSnapshot = {
   chats: SavedChat[];
@@ -18,6 +21,8 @@ export type ArchiveSnapshot = {
   revision: number;
   skipped: number;
   pendingDeletions: ArchiveDeletion[];
+  clearedThrough?: number;
+  instanceId?: string;
   legacyCleanupPending?: boolean;
 };
 export type ArchiveDeletion = {
@@ -31,16 +36,36 @@ type ArchiveMeta = Pick<ArchiveSnapshot, "generation" | "revision" | "pendingDel
   migrationSkipped: number;
   legacyMarker?: string | null;
 };
+export type ArchivePosition = { readonly instanceId: string; readonly order: number };
 type ArchiveWrite =
-  | { kind: "save"; chat: SavedChat; generation: string }
-  | { kind: "begin-deletion"; expectedGeneration: string; target: ArchiveDeletion["target"]; id?: string }
+  | { kind: "save"; chat: SavedChat; generation: string; start?: ArchivePosition }
+  | { kind: "begin-deletion"; expectedGeneration: string; target: ArchiveDeletion["target"]; id?: string; confirmation?: ArchivePosition }
   | { kind: "compat-clear" };
-type ArchiveRecord = { chat: SavedChat; content: string };
+type ArchivedChat = SavedChat & { archiveStart?: ArchivePosition };
+type ArchiveRecord = { chat: ArchivedChat; content: string };
+type ClearCutoff = { generation: string; position: ArchivePosition };
 type ArchiveResult = ArchiveSnapshot & { deletion: ArchiveDeletion | null };
 type ArchiveTransactionResult = { snapshot: ArchiveSnapshot; deletion: ArchiveDeletion | null };
 type RequestHandler = <T>(request: IDBRequest<T>, handle: (value: T) => void) => void;
 
 export class LegacyArchiveMarkerUnverifiedError extends Error {}
+
+function isNewerThanClear(start: ArchivePosition | undefined, cutoff: ArchivePosition | undefined): boolean {
+  return !!start && !!cutoff && start.instanceId === cutoff.instanceId &&
+    Number.isSafeInteger(start.order) && start.order > cutoff.order;
+}
+
+export function archiveAccepts(
+  snapshot: Pick<ArchiveSnapshot, "generation" | "clearedThrough" | "instanceId">,
+  generation: string,
+  start?: ArchivePosition,
+): boolean {
+  if (start && (start.instanceId !== snapshot.instanceId || !Number.isSafeInteger(start.order))) return false;
+  if (start && snapshot.clearedThrough !== undefined) {
+    return start.order > snapshot.clearedThrough;
+  }
+  return snapshot.generation === generation;
+}
 
 function newestFirst(a: SavedChat, b: SavedChat): number {
   return Date.parse(b.savedAt) - Date.parse(a.savedAt);
@@ -110,7 +135,7 @@ function archiveRecord(value: unknown): ArchiveRecord | undefined {
   } catch { /* Ignore a corrupt structured-cloned row independently. */ }
 }
 
-function normalizeChat(chat: SavedChat): SavedChat | undefined {
+function normalizeChat(chat: ArchivedChat): ArchivedChat | undefined {
   if (!Array.isArray(chat?.turns)) return;
   return {
     ...chat,
@@ -139,6 +164,45 @@ function openArchive(): Promise<IDBDatabase> {
       if (blocked) db.close();
       else resolve(db);
     };
+  });
+}
+
+function openOrderDatabase(): Promise<IDBDatabase> {
+  orderDatabase ??= openArchive().then(db => {
+    const forget = () => {
+      db.close();
+      orderDatabase = undefined;
+    };
+    db.onversionchange = forget;
+    db.onclose = forget;
+    return db;
+  }, error => {
+    orderDatabase = undefined;
+    throw error;
+  });
+  return orderDatabase;
+}
+
+/** Reserve an operation before opening the potentially delayed records transaction. */
+export async function reserveArchiveOrder(): Promise<ArchivePosition> {
+  const db = await openOrderDatabase();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction(META, "readwrite");
+    const counters = transaction.objectStore(META);
+    const request = counters.get(ARCHIVE_ORDER);
+    let next: ArchivePosition;
+    request.onsuccess = () => {
+      const previous = request.result as ArchivePosition | undefined;
+      if (previous && (typeof previous.instanceId !== "string" || !Number.isSafeInteger(previous.order) ||
+          previous.order < 0 || previous.order >= Number.MAX_SAFE_INTEGER)) {
+        transaction.abort();
+        return;
+      }
+      next = { instanceId: previous?.instanceId ?? browserUuid(), order: (previous?.order ?? 0) + 1 };
+      counters.put(next, ARCHIVE_ORDER);
+    };
+    transaction.oncomplete = () => resolve(next);
+    transaction.onabort = () => reject(transaction.error ?? new Error("Could not reserve browser archive operation"));
   });
 }
 
@@ -185,8 +249,12 @@ function readMeta(value: unknown): ArchiveMeta | undefined {
   return { generation: raw.generation, migrationSkipped: raw.migrationSkipped, revision, pendingDeletions, legacyMarker: raw.legacyMarker };
 }
 
-function snapshot(meta: ArchiveMeta, chats: SavedChat[], skipped = meta.migrationSkipped): ArchiveSnapshot {
-  return { chats, generation: meta.generation, revision: meta.revision, skipped, pendingDeletions: meta.pendingDeletions };
+function snapshot(meta: ArchiveMeta, chats: SavedChat[], skipped = meta.migrationSkipped, cutoff?: ArchivePosition, instanceId?: string): ArchiveSnapshot {
+  return {
+    chats, generation: meta.generation, revision: meta.revision, skipped, pendingDeletions: meta.pendingDeletions,
+    ...(cutoff ? { clearedThrough: cutoff.order } : {}),
+    ...(instanceId ? { instanceId } : {}),
+  };
 }
 
 function beginDeletion(meta: ArchiveMeta | undefined, target: ArchiveDeletion["target"], id: string) {
@@ -208,17 +276,37 @@ function beginDeletion(meta: ArchiveMeta | undefined, target: ArchiveDeletion["t
 function archiveSnapshot(operation?: ArchiveWrite): Promise<ArchiveTransactionResult> {
   return runArchive(({ metaStore, chatStore }, read, done) => {
     const metaRequest = metaStore.get(ARCHIVE);
+    const orderRequest = metaStore.get(ARCHIVE_ORDER);
+    const cutoffRequest = metaStore.get(CLEAR_CUTOFF);
     read(chatStore.getAll(), (storedRows: unknown[]) => {
       let meta = readMeta(metaRequest.result);
+      const instanceId = (orderRequest.result as ArchivePosition | undefined)?.instanceId;
+      const boundary = cutoffRequest.result as ClearCutoff | undefined;
+      const cutoff = boundary && boundary.generation === meta?.generation &&
+        boundary.position?.instanceId === instanceId && Number.isSafeInteger(boundary.position?.order)
+        ? boundary.position : undefined;
       const intent = operation?.kind === "begin-deletion" ? operation : undefined;
       const existingDeletion = intent?.id === undefined
         ? undefined : meta?.pendingDeletions.find((pending) => pending.id === intent.id);
-      const matches = intent && meta && intent.expectedGeneration === meta.generation;
+      const matches = intent && meta && intent.expectedGeneration === meta.generation &&
+        (!intent.confirmation || intent.confirmation.instanceId === instanceId);
       if (operation?.kind === "compat-clear" || (matches && !existingDeletion)) {
         const cleared = beginDeletion(meta, intent?.target ?? null, intent?.id ?? browserUuid());
-        chatStore.clear();
+        const confirmation = intent?.confirmation;
+        const through = isNewerThanClear(cutoff, confirmation) ? cutoff : confirmation;
+        const retained = storedRows.map(archiveRecord).flatMap(record =>
+          record && isNewerThanClear(record.chat.archiveStart, through) ? [record.chat] : []
+        ).sort((a, b) => newestFirst(a, b) || a.id.localeCompare(b.id));
+        if (retained.length) {
+          const kept = new Set<IDBValidKey>(retained.map(({ id }) => id));
+          read(chatStore.getAllKeys(), keys => {
+            for (const key of keys) if (!kept.has(key)) chatStore.delete(key);
+          });
+        } else chatStore.clear();
+        if (through === undefined) metaStore.delete(CLEAR_CUTOFF);
+        else metaStore.put({ generation: cleared.meta.generation, position: through }, CLEAR_CUTOFF);
         metaStore.put(cleared.meta, ARCHIVE);
-        done({ snapshot: snapshot(cleared.meta, []), deletion: cleared.deletion });
+        done({ snapshot: snapshot(cleared.meta, retained, 0, through, instanceId), deletion: cleared.deletion });
         return;
       }
 
@@ -239,11 +327,15 @@ function archiveSnapshot(operation?: ArchiveWrite): Promise<ArchiveTransactionRe
         if (record) chats.set(record.chat.id, record);
         else skipped += 1;
       }
-      const canSave = operation?.kind === "save" && operation.generation === meta.generation;
+      const canSave = operation?.kind === "save" &&
+        archiveAccepts({ generation: meta.generation, clearedThrough: cutoff?.order, instanceId }, operation.generation, operation.start);
       let update: SavedChat | undefined;
       let hadPrevious = false;
       if (canSave) {
-        const incoming = archiveRecord(normalizeChat(operation.chat));
+        const incoming = archiveRecord(normalizeChat({
+          ...operation.chat,
+          ...(operation.start ? { archiveStart: operation.start } : {}),
+        }));
         if (!incoming) throw new Error("Cannot save an invalid browser archive chat");
         const previous = chats.get(incoming.chat.id);
         if (incoming.chat.turns.length && previous?.content !== incoming.content) {
@@ -261,21 +353,22 @@ function archiveSnapshot(operation?: ArchiveWrite): Promise<ArchiveTransactionRe
       for (const chat of evicted) chatStore.delete(chat.id);
       if (put || evicted.length) meta.revision += 1;
       if (initialize || put || evicted.length) metaStore.put(meta, ARCHIVE);
-      done({ snapshot: snapshot(meta, retained, skipped), deletion: existingDeletion ?? null });
+      done({ snapshot: snapshot(meta, retained, skipped, cutoff, instanceId), deletion: existingDeletion ?? null });
     });
   });
 }
 
 export async function readArchive(): Promise<ArchiveSnapshot> {
+  await openOrderDatabase();
   return (await archiveSnapshot()).snapshot;
 }
 
-export async function saveArchive(chat: SavedChat, generation: string): Promise<ArchiveSnapshot> {
-  return (await archiveSnapshot({ kind: "save", chat, generation })).snapshot;
+export async function saveArchive(chat: SavedChat, generation: string, start?: ArchivePosition): Promise<ArchiveSnapshot> {
+  return (await archiveSnapshot({ kind: "save", chat, generation, start })).snapshot;
 }
 
-export async function beginArchiveDeletion(expectedGeneration: string, target: ArchiveDeletion["target"], id?: string): Promise<ArchiveResult> {
-  const result = await archiveSnapshot({ kind: "begin-deletion", expectedGeneration, target: target && { ...target }, id });
+export async function beginArchiveDeletion(expectedGeneration: string, target: ArchiveDeletion["target"], id?: string, confirmation?: ArchivePosition): Promise<ArchiveResult> {
+  const result = await archiveSnapshot({ kind: "begin-deletion", expectedGeneration, target: target && { ...target }, id, confirmation });
   return { ...result.snapshot, deletion: result.deletion };
 }
 

@@ -7,8 +7,8 @@ import { requestSampleTurn } from "./sample-turn";
 import { CHAT_CLEAR_EVENT_KEY, CHAT_HISTORY_KEY, clearAllSavedChats, mergeConversationTurns, readSavedChats, saveChat, type Conversation, type OrderedVoiceLine, type SavedChat } from "./chat-history";
 import { ChatVoiceButton } from "../voice-input/chat-voice-button";
 import {
-  beginArchiveDeletion, finishArchiveLegacyDeletion, finishArchiveServerDeletion, LegacyArchiveMarkerUnverifiedError, readArchive, saveArchive,
-  type ArchiveDeletion, type ArchiveSnapshot,
+  archiveAccepts, beginArchiveDeletion, finishArchiveLegacyDeletion, finishArchiveServerDeletion, LegacyArchiveMarkerUnverifiedError, readArchive, reserveArchiveOrder, saveArchive,
+  type ArchiveDeletion, type ArchivePosition, type ArchiveSnapshot,
 } from "./chat-history-v2";
 import { archiveChangeKey, createPreviewStarter, deletePreviewSession, isPreviewSessionExpired, notifyPreview, previewChannel, previewSessions, readPreviewSession, type SessionBinding } from "./session-v2";
 import { ChatAnswerAudio } from "../voice-output/chat-answer-audio";
@@ -20,7 +20,7 @@ import { canStartVoice, createVoiceCloseScope, VOICE_ERROR_MESSAGES, type VoiceC
 type IconName = "arrow" | "clock" | "plus" | "close" | "mic" | "send" | "speaker" | "document" | "chevron" | "info";
 
 const suggestions = ["한글은 왜 만들었나요?", "백성을 위해 어떤 일을 했나요?", "장영실은 어떤 사람인가요?"];
-type PreviewTranscript = { readonly id: string; readonly archiveGeneration: string };
+type PreviewTranscript = { readonly id: string; readonly archiveGeneration: string; readonly start: ArchivePosition };
 type DeleteIntent = { id: string; archiveGeneration: string; target: SessionBinding | null };
 
 const welcome = "만나서 반갑구나. 내게 궁금한 것이 있느냐? 한글부터 조선의 일상까지, 함께 이야기해 보자꾸나.";
@@ -59,6 +59,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   const starter = useRef<ReturnType<typeof createPreviewStarter> | null>(null);
   const sessionNotice = useRef(0);
   const archiveSnapshot = useRef<ArchiveSnapshot | null>(null);
+  const retiredArchiveInstances = useRef(new Set<string>());
   const previewTranscript = useRef<PreviewTranscript | null>(null);
   const deleteIntent = useRef<DeleteIntent | null>(null);
   const [deletionsPending, setDeletionsPending] = useState(false);
@@ -420,13 +421,20 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
 
   function applyArchiveSnapshot(candidate: ArchiveSnapshot): ArchiveSnapshot {
     const previous = archiveSnapshot.current;
-    if (previous && candidate.revision < previous.revision) return previous;
+    if (previous) {
+      if (candidate.instanceId && retiredArchiveInstances.current.has(candidate.instanceId)) return previous;
+      if (candidate.instanceId === previous.instanceId && candidate.revision < previous.revision) return previous;
+      if (previous.instanceId && previous.instanceId !== candidate.instanceId) {
+        if (!candidate.instanceId && previous.generation === candidate.generation) return previous;
+        retiredArchiveInstances.current.add(previous.instanceId);
+      }
+    }
     archiveSnapshot.current = candidate;
     setSavedChats(candidate.chats);
     setDeletionsPending(candidate.pendingDeletions.length > 0);
     setSelectedChat(selected => selected && candidate.chats.find(chat => chat.id === selected.id) || null);
     const active = previewTranscript.current;
-    if (active && active.archiveGeneration !== candidate.generation) {
+    if (active && !archiveAccepts(candidate, active.archiveGeneration, active.start)) {
       clearPreviewTranscript();
       setSessionExpired(true);
     }
@@ -444,9 +452,9 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       const state = await saveArchive({
         id: transcript.id, title: turns[0]?.question.slice(0, 40) ?? "음성 대화",
         savedAt: new Date().toISOString(), sample: showSamples, turns,
-      }, transcript.archiveGeneration);
+      }, transcript.archiveGeneration, transcript.start);
       applyArchiveSnapshot(state);
-      if (state.generation === transcript.archiveGeneration && state.revision > (before?.revision ?? -1)) {
+      if (archiveAccepts(state, transcript.archiveGeneration, transcript.start) && state.revision > (before?.revision ?? -1)) {
         notifyPreview("archive");
       }
       setArchiveError("");
@@ -544,7 +552,8 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       // Start shutting down capture independently of whether the archive transaction succeeds.
       stopFixedAnswerSpeech();
       if (questionMode === "voice") void voiceStop.current?.();
-      const result = await beginArchiveDeletion(intent.archiveGeneration, intent.target, intent.id);
+      const confirmation = await reserveArchiveOrder();
+      const result = await beginArchiveDeletion(intent.archiveGeneration, intent.target, intent.id, confirmation);
       applyArchiveSnapshot(result);
       deleteIntent.current = null;
       setDeleteConfirm(false);
@@ -777,6 +786,9 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
         expected, notification: () => sessionNotice.current, awaitArchive: true,
       });
       if (next) notifyPreview("session");
+      const start = await reserveArchiveOrder().catch(() => {
+        throw new Error("대화 기록을 읽지 못했어요. 저장 공간과 설정을 확인한 뒤 다시 시도해 주세요.");
+      });
       // The transcript joins the archive after the server accepts the new session.
       // No pending or failed start changes the generation of turns already on screen.
       let currentArchive: ArchiveSnapshot | undefined;
@@ -801,8 +813,11 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       }
       if (!currentArchive) throw new Error("다른 탭의 대화 변경이 끝난 뒤 다시 시작해 주세요.");
       if (next) activeStarter.settle(entry);
+      if (!archiveAccepts(currentArchive, currentArchive.generation, start)) {
+        throw new Error("다른 탭에서 대화 기록을 삭제했어요. 새 대화를 다시 시작해 주세요.");
+      }
       clearPreviewTranscript();
-      previewTranscript.current = { id: browserUuid(), archiveGeneration: currentArchive.generation };
+      previewTranscript.current = { id: browserUuid(), archiveGeneration: currentArchive.generation, start };
       binding.current = next ? { generation: next.generation, sessionId: next.sessionId } : null;
       setIntro(next?.intro ?? welcome);
       setRecommended(next?.suggestedQuestions ?? suggestions);

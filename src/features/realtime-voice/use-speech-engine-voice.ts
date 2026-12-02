@@ -24,6 +24,10 @@ export function useSpeechEngineVoice(
   const controller = useRef<VoiceController | null>(null);
   const [localClose] = useState(createVoiceCloseScope);
   const pendingClose = closeScope ?? localClose;
+  const trackClose = useCallback((closing: Promise<void>) => {
+    localClose.track(closing);
+    closeScope?.track(closing);
+  }, [closeScope, localClose]);
   const pendingBinding = useRef<AbortController | null>(null);
   const starting = useRef(false);
   const epoch = useRef(0);
@@ -77,12 +81,12 @@ export function useSpeechEngineVoice(
     const current = controller.current;
     controller.current = null;
     if (!disposed.current) dispatch({ type: "endRequested" });
-    if (current) pendingClose.track(current.stop());
-    await pendingClose.wait();
+    if (current) trackClose(current.stop());
+    await localClose.wait();
     if (!disposed.current && epoch.current === stopping) {
       dispatch({ type: "disconnected", byUser: true });
     }
-  }, [pendingClose]);
+  }, [localClose, trackClose]);
 
   // 오류·연결 끊김으로 끝났으면 오류 안내는 그대로 두고 연결만 정리한다.
   useEffect(() => {
@@ -92,9 +96,9 @@ export function useSpeechEngineVoice(
       pendingBinding.current?.abort();
       const current = controller.current;
       controller.current = null;
-      if (current) pendingClose.track(current.dispose());
+      if (current) trackClose(current.dispose());
     }
-  }, [pendingClose, state.phase]);
+  }, [state.phase, trackClose]);
 
   // 화면을 떠나거나 탭을 닫으면 마이크·재생을 확실히 끈다.
   useEffect(() => {
@@ -106,7 +110,7 @@ export function useSpeechEngineVoice(
       pendingBinding.current?.abort();
       const current = controller.current;
       controller.current = null;
-      if (current) pendingClose.track(current.dispose());
+      if (current) trackClose(current.dispose());
     };
     // 뒤로 가기로 BFCache 화면이 복원되면 자동 재연결하지 않고 새 시작을 허용한다.
     const resume = () => {
@@ -121,7 +125,7 @@ export function useSpeechEngineVoice(
       window.removeEventListener("pageshow", resume);
       leave();
     };
-  }, [pendingClose]);
+  }, [trackClose]);
 
   return { state, start, stop };
 }
