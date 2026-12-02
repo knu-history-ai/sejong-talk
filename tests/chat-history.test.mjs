@@ -18,6 +18,10 @@ function chat(id) {
     { question: "이어서 질문", status: "loading", answer: null },
   ] };
 }
+function legacyChat(id) {
+  const saved = chat(id);
+  return { ...saved, turns: [saved.turns[0]] };
+}
 test("saved chats retain answers and sources across storage reads without changing active turns", () => {
   const disk = storage();
   const current = chat("one");
@@ -152,8 +156,8 @@ test("delete-all still records the clear marker when storage is full, so a late 
   disk.setItem("filler-2", "x");
   assert.throws(() => disk.setItem(CHAT_CLEAR_EVENT_KEY, "probe"), /Quota/);
 
-  clearAllSavedChats(disk, "clear-1");
-  assert.equal(disk.getItem(CHAT_CLEAR_EVENT_KEY), "clear-1");
+  const clearToken = clearAllSavedChats(disk, "clear-1");
+  assert.equal(disk.getItem(CHAT_CLEAR_EVENT_KEY), clearToken);
   assert.deepEqual(readSavedChats(disk), []);
 
   // Tab A still holds the pre-delete epoch (marker was null) and tries to save late.
@@ -198,31 +202,84 @@ test("a list opened between a stale write and its cleanup never shows the delete
     setItem(key, value) {
       if (key === `${CHAT_ITEM_PREFIX}stale`) {
         // Tab B deletes everything and saves a new chat while tab A is paused before its write.
-        clearAllSavedChats(disk, "clear-1");
-        saveChat(disk, chat("newer"), { expectedClearToken: "clear-1" });
+        const clearToken = clearAllSavedChats(disk, "clear-1");
+        saveChat(disk, { ...chat("stale"), title: "Saved after the clear" }, { expectedClearToken: clearToken });
         disk.setItem(key, value);
         // Tab B opens the list right now: the stale item is physically present but must not be listed.
-        listedDuringRace = readSavedChats(disk).map((item) => item.id);
+        listedDuringRace = readSavedChats(disk).map((item) => item.title);
         return;
       }
       disk.setItem(key, value);
     },
   };
   saveChat(racing, chat("stale"), { expectedClearToken: null });
-  assert.deepEqual(listedDuringRace, ["newer"]);
-  assert.deepEqual(readSavedChats(disk).map((item) => item.id), ["newer"]);
+  assert.deepEqual(listedDuringRace, ["Saved after the clear"]);
+  assert.deepEqual(readSavedChats(disk).map((item) => item.title), ["Saved after the clear"]);
   assert.equal(disk.getItem(`${CHAT_ITEM_PREFIX}stale`), null);
 });
 
-test("an item saved without a clearToken by an older-version tab is hidden once a clear marker exists", () => {
+test("upgrading with an existing UUID marker preserves untagged legacy saves and matching tagged saves", () => {
   const disk = storage();
-  saveChat(disk, chat("from-old-tab"));
-  assert.deepEqual(readSavedChats(disk).map((item) => item.id), ["from-old-tab"]);
+  const legacyToken = "1e8a0000-1111-4222-8333-0123456789ab";
+  disk.setItem(CHAT_CLEAR_EVENT_KEY, legacyToken);
+  disk.setItem(CHAT_HISTORY_KEY, JSON.stringify([legacyChat("old-array")]));
+  disk.setItem(`${CHAT_ITEM_PREFIX}old-item`, JSON.stringify(legacyChat("old-item")));
+  disk.setItem(`${CHAT_ITEM_PREFIX}old-array`, JSON.stringify({ ...legacyChat("old-array"), clearToken: null }));
+  saveChat(disk, chat("tagged-item"), { expectedClearToken: legacyToken });
 
-  disk.setItem(CHAT_CLEAR_EVENT_KEY, "clear-1");
-  assert.deepEqual(readSavedChats(disk), []);
+  assert.deepEqual(readSavedChats(disk).map((item) => item.id), ["tagged-item", "old-item", "old-array"]);
+  assert.equal(disk.getItem(CHAT_CLEAR_EVENT_KEY), legacyToken);
+});
 
-  // Older tab writes a new item without clearToken while a newer tab already cleared.
-  saveChat(disk, chat("late-from-old-tab"));
-  assert.deepEqual(readSavedChats(disk), []);
+test("a versioned clear hides untagged writes from old tabs before their rollback, regardless of savedAt", () => {
+  const disk = storage();
+  disk.setItem(CHAT_CLEAR_EVENT_KEY, "1e8a0000-1111-4222-8333-0123456789ab");
+  disk.setItem(`${CHAT_ITEM_PREFIX}old-item`, JSON.stringify(legacyChat("old-item")));
+  assert.equal(readSavedChats(disk)[0].id, "old-item");
+
+  const clearToken = clearAllSavedChats(disk, "clear-1");
+  saveChat(disk, chat("current"), { expectedClearToken: clearToken });
+  // Simulate the old per-item writer paused just after setItem and an older array writer.
+  const delayed = { ...legacyChat("delayed"), savedAt: "2099-01-01T00:00:00Z" };
+  disk.setItem(`${CHAT_ITEM_PREFIX}delayed`, JSON.stringify(delayed));
+  disk.setItem(CHAT_HISTORY_KEY, JSON.stringify([legacyChat("old-array")]));
+
+  assert.deepEqual(readSavedChats(disk).map((item) => item.id), ["current"]);
+});
+
+test("delete sweeps old records and keeps a new save made just after the marker write", () => {
+  const disk = storage();
+  saveChat(disk, chat("old-item"));
+  disk.setItem(CHAT_HISTORY_KEY, JSON.stringify([legacyChat("old-array")]));
+  const racing = {
+    ...disk,
+    get length() { return disk.length; },
+    setItem(key, value) {
+      disk.setItem(key, value);
+      if (key === CHAT_CLEAR_EVENT_KEY) {
+        saveChat(disk, chat("current"));
+        // A version that tags items but still stores them under the old per-ID key.
+        disk.setItem(`${CHAT_ITEM_PREFIX}compatible`, JSON.stringify({ ...legacyChat("compatible"), clearToken: value }));
+        disk.setItem(`${CHAT_ITEM_PREFIX}delayed`, JSON.stringify(legacyChat("delayed")));
+      }
+    },
+  };
+
+  assert.equal(clearAllSavedChats(racing, "clear-1"), disk.getItem(CHAT_CLEAR_EVENT_KEY));
+  assert.deepEqual(readSavedChats(disk).map((item) => item.id), ["compatible", "current"]);
+  assert.equal(disk.length, 3);
+});
+
+test("a read already scanning legacy records honors a versioned clear before it returns", () => {
+  const disk = storage();
+  disk.setItem(CHAT_HISTORY_KEY, JSON.stringify([legacyChat("old-array")]));
+  const racing = {
+    ...disk,
+    getItem(key) {
+      const value = disk.getItem(key);
+      if (key === CHAT_HISTORY_KEY) clearAllSavedChats(disk, "clear-1");
+      return value;
+    },
+  };
+  assert.deepEqual(readSavedChats(racing), []);
 });
