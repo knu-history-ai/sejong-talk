@@ -51,7 +51,7 @@ function listItemKeys(storage: Partial<Pick<Storage, "length" | "key">>): string
   return keys;
 }
 
-function isValidSavedChat(chat: unknown): chat is SavedChat {
+export function isValidSavedChat(chat: unknown): chat is SavedChat {
   if (!chat || typeof chat !== "object") return false;
   const candidate = chat as SavedChat;
   return typeof candidate.id === "string" && typeof candidate.title === "string" &&
@@ -98,7 +98,7 @@ function hasClearToken(raw: string, clearToken: string): boolean {
   catch { return false; } // Delete-all also removes malformed saved records.
 }
 
-function belongsToCurrentEpoch(chat: SavedChat, currentMarker: string | null): boolean {
+export function belongsToCurrentEpoch(chat: SavedChat, currentMarker: string | null): boolean {
   // Old clear markers and old saves carry no shared generation information. Preserve untagged
   // records in that format. Only a versioned delete can definitively invalidate untagged writes.
   if (!("clearToken" in chat)) return !currentMarker?.startsWith(VERSIONED_CLEAR_PREFIX);
