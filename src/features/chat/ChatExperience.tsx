@@ -5,7 +5,7 @@ import { requestSampleTurn } from "./sample-turn";
 import { CHAT_CLEAR_EVENT_KEY, CHAT_HISTORY_KEY, clearAllSavedChats, mergeConversationTurns, readSavedChats, saveChat, type Conversation, type OrderedVoiceLine, type SavedChat } from "./chat-history";
 import { ChatVoiceButton } from "../voice-input/chat-voice-button";
 import { ChatAnswerAudio } from "../voice-output/chat-answer-audio";
-import { createChatSession, deleteChatSession, requestTurn, cancelTurn } from "./api";
+import { ChatTransportError, createChatSession, deleteChatSession, newChatStartAttempt, requestTurn, cancelTurn } from "./api";
 import { FormEvent, KeyboardEvent, ReactNode, useEffect, useRef, useState } from "react";
 import { useSpeechEngineVoice } from "@/features/realtime-voice/use-speech-engine-voice";
 import { canStartVoice, VOICE_ERROR_MESSAGES, type VoiceLine, type VoicePhase } from "@/features/realtime-voice/voice-state";
@@ -45,6 +45,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   const [starting, setStarting] = useState(false);
   const startingRef = useRef(false);
   const sessionIdRef = useRef<string | null>(null);
+  const startAttempt = useRef<ReturnType<typeof newChatStartAttempt> | null>(null);
   const [intro, setIntro] = useState(welcome);
   const [recommended, setRecommended] = useState(suggestions);
   const requestIdRef = useRef<string | null>(null);
@@ -105,6 +106,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   }
 
   useEffect(() => {
+    startAttempt.current ??= newChatStartAttempt();
     return () => {
       activeRequest.current?.abort();
       if (fixedSpeech.current) window.speechSynthesis?.cancel();
@@ -393,11 +395,16 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   }
 
   async function startServerSession() {
-    const session = await createChatSession();
+    const attempt = startAttempt.current ??= newChatStartAttempt();
+    const session = await createChatSession(attempt).catch(error => {
+      if (!(error instanceof ChatTransportError)) startAttempt.current = newChatStartAttempt();
+      throw error;
+    });
+    startAttempt.current = newChatStartAttempt();
     sessionIdRef.current = session.sessionId;
     setIntro(session.intro);
     setRecommended(session.suggestedQuestions);
-    if (session.status === "created") notifySessionChange();
+    notifySessionChange();
   }
 
   async function reset() {

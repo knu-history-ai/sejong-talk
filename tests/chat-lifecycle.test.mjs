@@ -136,31 +136,39 @@ test("session notification storage failure does not interrupt reset", async (t) 
   assert.deepEqual(app.questions(), ["초기화 후 새 질문"]);
 });
 
-const expiredSession = { status: "failed", code: "SESSION_EXPIRED", message: "대화가 만료되었습니다." };
+test("retrying after a transport loss uses the same logical start; the next action uses a fresh pair", async t => {
+  const app = setup(t);
+  const transport = Promise.withResolvers();
+  app.api.enqueue("POST", "/api/sessions", transport.promise);
+  const starting = start(app);
+  transport.reject(new TypeError("connection lost"));
+  await starting;
+  assert.equal(app.isChat(), false);
+  await start(app);
+  assert.equal(app.isChat(), true);
+  const [first, retry] = app.api.calls.map(call => call.headers);
+  assert.match(first["x-sejong-start-id"], /^[0-9a-f-]{36}$/);
+  assert.notEqual(first["x-sejong-start-id"], first["x-sejong-start-proof"]);
+  assert.deepEqual(retry, first);
+  assert.equal(app.storage.writes.filter(write => write.key === "sejong-session-change").length, 1);
 
-test("start recovers once after SESSION_EXPIRED and only publishes a newly created session", async t => {
-  for (const status of ["created", "reused"]) {
-    const app = setup(t);
-    app.api.enqueue("POST", "/api/sessions", expiredSession);
-    app.api.enqueue("POST", "/api/sessions", { status, sessionId: "recovered", intro: "인사", suggestedQuestions: [] });
-    await start(app);
-
-    assert.equal(app.isChat(), true);
-    assert.equal(app.api.calls.length, 2);
-    assert.equal(app.api.calls[0].headers?.["x-sejong-session-recovery"], undefined);
-    assert.equal(app.api.calls[1].headers?.["x-sejong-session-recovery"], "1");
-    assert.equal(app.api.calls.some(call => call.method === "DELETE"), false);
-    assert.equal(app.storage.writes.filter(write => write.key === "sejong-session-change").length, status === "created" ? 1 : 0);
-  }
+  await reset(app);
+  const afterSuccess = app.api.calls.at(-1).headers;
+  assert.notEqual(afterSuccess["x-sejong-start-id"], first["x-sejong-start-id"]);
+  assert.notEqual(afterSuccess["x-sejong-start-proof"], first["x-sejong-start-proof"]);
 });
 
-test("consecutive SESSION_EXPIRED responses stop recovery after one retry", async t => {
+test("a definitive failure releases the logical start without adopting a session or retrying automatically", async t => {
   const app = setup(t);
-  app.api.enqueue("POST", "/api/sessions", expiredSession);
-  app.api.enqueue("POST", "/api/sessions", expiredSession);
+  app.api.enqueue("POST", "/api/sessions", { status: "failed", code: "SESSION_EXPIRED", message: "대화가 만료되었습니다." });
   await start(app);
-  assert.equal(app.api.count("POST", "/api/sessions"), 2);
+  assert.equal(app.api.calls.length, 1);
   assert.equal(app.isChat(), false);
+  assert.equal(app.storage.getItem("sejong-session-change"), null);
+
+  await start(app);
+  assert.equal(app.isChat(), true);
+  assert.notEqual(app.api.calls[1].headers["x-sejong-start-id"], app.api.calls[0].headers["x-sejong-start-id"]);
 });
 
 for (const action of ["ask", "retry"]) {
