@@ -55,6 +55,8 @@ export async function generateSejongTurn({
     const reviewedFacts = selectReviewedFactsForQuestion(
       knowledgeBase,
       request.text,
+      undefined,
+      recentConversation.map(({ question }) => question),
     );
     const promptInput = buildSejongPromptInput({
       knowledgeBase,

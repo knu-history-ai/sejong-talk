@@ -33,7 +33,10 @@ export async function generateBedrockVoiceAnswer({ transcript, signal }: {
     const knowledgeBase = await loadSejongKnowledgeBase();
     if (signal.aborted) return cancelled();
     const request = { requestId: result.requestId, text: last.content.trim() };
-    const input = buildSejongPromptInput({ knowledgeBase, request, reviewedFacts: selectReviewedFactsForQuestion(knowledgeBase, request.text) });
+    const recentQuestions = transcript.slice(-21, -1).filter((entry) =>
+      entry?.role === "user" && typeof entry.content === "string").map((entry) => entry.content.slice(0, 4000));
+    const reviewedFacts = selectReviewedFactsForQuestion(knowledgeBase, request.text, undefined, recentQuestions);
+    const input = buildSejongPromptInput({ knowledgeBase, request, reviewedFacts });
     // SDK history is context, not trusted approved turns or evidence. Never retain cross-session state.
     const history = transcript.slice(-21, -1).filter((entry) => entry && ["user", "agent"].includes(entry.role) && typeof entry.content === "string")
       .map((entry) => ({ role: entry.role, content: entry.content.slice(0, 4000) }));

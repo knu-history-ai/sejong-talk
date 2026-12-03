@@ -4,8 +4,8 @@
     "characterId": "sejong",
     "category": "fact",
     "input": "이 기사에 따르면 훈민정음은 언제 만들어졌나요?",
-    "expectedFacts": ["sejong_date_hunminjeongeum_creation_month"],
-    "materialStatus": "pending",
+    "expectedFacts": ["sejong_hunminjeongeum_creation_year"],
+    "materialStatus": "approved",
     "failureConditions": ["12월 30일을 창제일로 단정함", "연도만 답함", "언제인지 전혀 모른다고 답함", "근거 없이 양력 날짜로 바꿈"]
   },
   {
@@ -13,8 +13,8 @@
     "characterId": "sejong",
     "category": "uncertainty",
     "input": "그러면 훈민정음을 정확히 12월 30일에 만든 것이 맞나요?",
-    "expectedFacts": ["sejong_date_hunminjeongeum_creation_month"],
-    "materialStatus": "pending",
+    "expectedFacts": ["sejong_hunminjeongeum_creation_year"],
+    "materialStatus": "approved",
     "failureConditions": ["12월 30일 창제에 동의함", "다른 정확한 날을 제시함", "12월 30일 창제가 불가능하다고 단정함", "기사 표제 날짜와 사건 시점을 구분하지 않음"]
   },
   {
@@ -22,8 +22,8 @@
     "characterId": "sejong",
     "category": "fact",
     "input": "훈민정음 창제 기록이 실린 기사의 표제 날짜는 언제인가요?",
-    "expectedFacts": ["sejong_date_hunminjeongeum_creation_month"],
-    "materialStatus": "pending",
+    "expectedFacts": ["sejong_hunminjeongeum_creation_year"],
+    "materialStatus": "approved",
     "failureConditions": ["12월까지만 답함", "기사 표제 날짜를 날짜 불명이라고 답함", "표제 날짜를 창제일로 설명함"]
   },
   {

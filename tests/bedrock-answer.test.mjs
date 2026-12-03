@@ -74,6 +74,129 @@ test("approved answer retains sources and is published once after validation", a
   assert.doesNotMatch(JSON.stringify(log), /스물여덟/);
 });
 
+test("Hunminjeongeum answers carry the source for the question asked", async () => {
+  const cases = [
+    {
+      question: "한글은 언제 만들어졌다고 알려졌나요?",
+      fact: "sejong_hunminjeongeum_creation_year",
+      excluded: "sejong_hunminjeongeum_promulgation_year",
+      evidence: /1443년.*음력 12월/,
+      text: "1443년 음력 12월에 만들었단다.",
+      urls: ["https://sillok.history.go.kr/id/kda_12512030_002"],
+    },
+    {
+      question: "훈민정음을 언제 반포했나요?",
+      fact: "sejong_hunminjeongeum_promulgation_year",
+      excluded: "sejong_hunminjeongeum_creation_year",
+      evidence: /1446년.*정확한 반포일은 이 기사로 확인할 수 없다/,
+      text: "보통 1446년에 반포되었다고 한단다. 정확한 반포일은 알기 어렵구나.",
+      urls: [
+        "https://sillok.history.go.kr/id/kda_12809029_004",
+        "https://contents.history.go.kr/front/hm/print.do?levelId=hm_091_0020&treeId=020405",
+      ],
+    },
+    {
+      question: "훈민정음을 왜 만들었나요?",
+      fact: "sejong_hunminjeongeum_purpose",
+      excluded: "sejong_hunminjeongeum_creation_year",
+      evidence: /백성들이 자기 뜻을 쉽게 글로 적을 수 있도록/,
+      text: "백성들이 자기 뜻을 쉽게 글로 적을 수 있게 만들었단다.",
+      urls: ["https://contents.history.go.kr/mobile/kc/view.do?levelId=kc_r300900"],
+    },
+  ];
+  for (const { question, fact, excluded, evidence, text, urls } of cases) {
+    const result = await generateBedrockVoiceAnswer(input(question), {
+      candidate: async (prompt) => {
+        assert.match(prompt, evidence, question);
+        assert.ok(prompt.includes(fact), question);
+        assert.ok(!prompt.includes(excluded), question);
+        return candidate({ kind: "grounded", text, factIds: [fact] })();
+      },
+    });
+    assert.equal(result.serverStatus, "approved", question);
+    assert.deepEqual(result.answer.factIds, [fact], question);
+    assert.deepEqual(result.answer.sources.map((source) => source.url), urls, question);
+    const wrong = await generateBedrockVoiceAnswer(input(question), {
+      candidate: candidate({ kind: "grounded", text, factIds: [excluded] }),
+    });
+    assert.equal(wrong.blockReason, "VALIDATION_FAILED", question);
+    assert.deepEqual(wrong.answer.sources, [], question);
+  }
+
+  const comparison = await generateBedrockVoiceAnswer(input("한글 만들고 바로 사람들한테 알려줬어요?"), {
+    candidate: candidate({
+      kind: "grounded",
+      text: "1443년에 만들었고, 보통 1446년에 반포되었다고 한단다.",
+      factIds: ["sejong_hunminjeongeum_creation_year", "sejong_hunminjeongeum_promulgation_year"],
+    }),
+  });
+  assert.equal(comparison.serverStatus, "approved");
+  assert.deepEqual(new Set(comparison.answer.sources.map((source) => source.url)), new Set([
+    ...cases[0].urls,
+    ...cases[1].urls,
+  ]));
+});
+
+test("a voice follow-up can cite promulgation after a creation question", async () => {
+  const question = "그럼 반포는 언제 했나요?";
+  const fact = "sejong_hunminjeongeum_promulgation_year";
+  const transcript = [
+    { role: "user", content: "훈민정음을 언제 만들었나요?" },
+    { role: "agent", content: "1443년 음력 12월에 만들었단다." },
+    { role: "user", content: question },
+  ];
+  const draft = { kind: "grounded", text: "보통 1446년에 반포되었다고 한단다.", factIds: [fact] };
+  const options = { candidate: candidate(draft) };
+  const answer = await generateBedrockVoiceAnswer({ ...input(question), transcript }, options);
+  assert.equal(answer.serverStatus, "approved");
+  assert.deepEqual(answer.answer.factIds, [fact]);
+  assert.deepEqual(answer.answer.sources.map((source) => source.url), [
+    "https://sillok.history.go.kr/id/kda_12809029_004",
+    "https://contents.history.go.kr/front/hm/print.do?levelId=hm_091_0020&treeId=020405",
+  ]);
+  for (const earlier of [[], [{ role: "agent", content: "훈민정음을 만들었단다." }]]) {
+    const followUpOnly = [{ role: "user", content: question }];
+    const result = await generateBedrockVoiceAnswer({ ...input(question), transcript: [...earlier, ...followUpOnly] }, options);
+    assert.equal(result.blockReason, "VALIDATION_FAILED");
+  }
+});
+
+const creationTiming = {
+  card: "sejong_hunminjeongeum_creation_year",
+  text: "1443년 음력 12월에 만들었단다.",
+  urls: ["https://sillok.history.go.kr/id/kda_12512030_002"],
+};
+const promulgationTiming = {
+  card: "sejong_hunminjeongeum_promulgation_year",
+  text: "보통 1446년에 반포되었다고 한단다.",
+  urls: [
+    "https://sillok.history.go.kr/id/kda_12809029_004",
+    "https://contents.history.go.kr/front/hm/print.do?levelId=hm_091_0020&treeId=020405",
+  ],
+};
+const calendarYearHistory = [
+  { role: "user", content: "훈민정음은 1443년에 만들었나요?" },
+  { role: "agent", content: creationTiming.text },
+];
+
+for (const [name, question, { card, text, urls }, history = []] of [
+  ["calendar-year follow-up", "그럼 반포는요?", promulgationTiming, calendarYearHistory],
+  ["creation timing", "훈민정음 창제 시점을 알려 주세요.", creationTiming],
+  ["promulgation timing", "훈민정음의 반포 시점을 알려 주세요.", promulgationTiming],
+]) {
+  test(`voice pipeline approves the correct source for ${name}`, async () => {
+    const turn = input(question);
+    const result = await generateBedrockVoiceAnswer({ ...turn, transcript: [...history, ...turn.transcript] }, {
+      candidate: candidate({ kind: "grounded", text, factIds: [card] }),
+    });
+    assert.equal(result.serverStatus, "approved");
+    assert.equal(result.answer.kind, "grounded");
+    assert.equal(result.answer.text, text);
+    assert.deepEqual(result.answer.factIds, [card]);
+    assert.deepEqual(result.answer.sources.map((source) => source.url), urls);
+  });
+}
+
 for (const draft of ["broken SECRET", { ...grounded, factIds: ["unknown"] }, { ...grounded, factIds: [...grounded.factIds, "unknown"] }, { ...grounded, text: "x".repeat(401) }, { kind: "fallback", text: "SECRET", factIds: [] }]) {
   test(`invalid candidate ${JSON.stringify(draft).slice(0, 60)} only publishes fixed fallback`, async () => {
     const result = await generateBedrockVoiceAnswer(input(), { candidate: candidate(draft) });
