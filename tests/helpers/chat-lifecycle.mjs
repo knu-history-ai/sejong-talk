@@ -38,7 +38,7 @@ function network() {
   }
   async function fetch(url, options) {
     const call = {
-      url, method: options.method, signal: options.signal,
+      url, method: options.method, signal: options.signal, headers: options.headers,
       body: options.body === undefined ? undefined : JSON.parse(options.body),
     };
     calls.push(call);
@@ -58,7 +58,7 @@ function network() {
       throw new Error(`Unexpected request: ${call.method} ${url}`);
     }
     if (url === "/api/turns" && result.requestId === undefined) result = { ...result, requestId: call.body.requestId };
-    return { ok: true, json: async () => result };
+    return { ok: true, json: async () => { if (result instanceof SyntaxError) throw result; return result; } };
   }
   return {
     calls, fetch, enqueue,
@@ -77,6 +77,8 @@ function memoryStorage() {
   const writes = [];
   return {
     failedWrites, writes,
+    get length() { return values.size; },
+    key: (index) => [...values.keys()][index] ?? null,
     getItem: (key) => values.get(key) ?? null,
     setItem(key, value) {
       writes.push({ key, value, failed: failedWrites.has(key) });
@@ -108,6 +110,11 @@ function hookRunner() {
       const index = cursor++;
       if (!slots[index]) slots[index] = { current: initial };
       return slots[index];
+    },
+    useEffectEvent(handler) {
+      const index = cursor++;
+      slots[index] = { handler };
+      return (...args) => slots[index].handler(...args);
     },
     useEffect(effect, deps) {
       const index = cursor++;
@@ -156,13 +163,18 @@ function descendants(node, predicate, found = []) {
   return found;
 }
 
-export function mountChat({ sourceRoot = process.env.CHAT_LIFECYCLE_SOURCE_ROOT ?? defaultSourceRoot } = {}) {
+export function mountChat({
+  sourceRoot = process.env.CHAT_LIFECYCLE_SOURCE_ROOT ?? defaultSourceRoot,
+  voiceModeEnabled = false, voiceConfigured = false,
+  browserHistory = { state: null, replaceState(state) { this.state = state; } },
+  crypto = webcrypto,
+} = {}) {
   const hooks = hookRunner();
   const api = network();
   const storage = memoryStorage();
   const listeners = new Map();
   const window = {
-    localStorage: storage, location: { search: "" },
+    localStorage: storage, history: browserHistory, location: { search: "" },
     addEventListener(type, listener) {
       if (!listeners.has(type)) listeners.set(type, new Set());
       listeners.get(type).add(listener);
@@ -171,7 +183,7 @@ export function mountChat({ sourceRoot = process.env.CHAT_LIFECYCLE_SOURCE_ROOT 
   };
   const jsx = (type, props, key) => ({ type, props: props ?? {}, key });
   const context = createContext({
-    window, fetch: api.fetch, AbortController, URLSearchParams, crypto: webcrypto,
+    window, fetch: api.fetch, AbortController, URLSearchParams, crypto,
     setTimeout, clearTimeout, process: { env: { NODE_ENV: "test" } },
     requestAnimationFrame: (callback) => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
   });
@@ -193,6 +205,8 @@ export function mountChat({ sourceRoot = process.env.CHAT_LIFECYCLE_SOURCE_ROOT 
       // Browser recording is covered by voice-input tests; the chat lifecycle uses a stub control.
       if (name.endsWith("/voice-output/chat-answer-audio")) return { ChatAnswerAudio: function ChatAnswerAudio() { return null; } };
       if (name.endsWith("/voice-input/chat-voice-button")) return { ChatVoiceButton: function ChatVoiceButton() { return null; } };
+      if (name === "@/features/realtime-voice/use-speech-engine-voice") return { useSpeechEngineVoice() { throw new Error("Voice mode is not mounted in chat lifecycle tests"); } };
+      if (name === "@/features/realtime-voice/voice-state") return load(resolve(sourceRoot, "src/features/realtime-voice/voice-state.ts"));
       if (name.startsWith(".")) return load(resolve(dirname(path), `${name}.ts`));
       throw new Error(`Unexpected dependency: ${name}`);
     };
@@ -202,9 +216,10 @@ export function mountChat({ sourceRoot = process.env.CHAT_LIFECYCLE_SOURCE_ROOT 
   const { ChatExperience } = load("src/features/chat/ChatExperience.tsx");
   const archives = load("src/features/chat/chat-history.ts");
   let tree;
+  const voicePanel = () => app.one((node) => typeof node.type === "function" && node.type.name === "VoiceQuestionMode");
   const app = {
-    api, storage, historyKey: archives.CHAT_HISTORY_KEY,
-    flush() { tree = hooks.render(ChatExperience) ?? tree; return tree; },
+    api, storage, browserHistory, historyKey: archives.CHAT_HISTORY_KEY,
+    flush() { tree = hooks.render(() => ChatExperience({ voiceModeEnabled, voiceConfigured })) ?? tree; return tree; },
     async settle() {
       // Drain the finite fetch/json/API/component promise chain without timers.
       // Deliberately deferred requests remain pending until the test resolves them.
@@ -239,12 +254,18 @@ export function mountChat({ sourceRoot = process.env.CHAT_LIFECYCLE_SOURCE_ROOT 
         .map((node) => textContent(descendants(node, (child) => child.type === "p")[0]));
     },
     savedChats() { return structuredClone(archives.readSavedChats(storage)); },
+    clearHistoryStorage() { archives.clearSavedChats(storage); },
     otherTabStorage(key, newValue = null) {
       const oldValue = storage.getItem(key);
       if (newValue === null) storage.removeItem(key);
       else storage.setItem(key, newValue);
       for (const listener of [...(listeners.get("storage") ?? [])]) listener({ key, oldValue, newValue, storageArea: storage, url: "https://example.org/other-tab" });
       app.flush();
+    },
+    voice: {
+      active: () => voicePanel().props.active,
+      setStop(fn) { voicePanel().props.stopRef.current = fn; },
+      emitLines(lines) { voicePanel().props.onLinesChange(lines); app.flush(); },
     },
     dispose: () => hooks.dispose(),
   };

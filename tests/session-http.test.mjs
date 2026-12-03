@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { NextRequest } from "next/server.js";
 import { SessionStore, SessionError } from "../src/server/sessions/store.ts";
 import {
@@ -125,6 +126,187 @@ test("reset is idempotent, clears the same cookie, and invalidates retained cred
   }
   assert.equal(handle.signal.aborted, true);
   assert.throws(() => h.store.authenticate(token), { code: "SESSION_EXPIRED" });
+});
+
+test("scoped deletion leaves the replacement and unauthenticated sessions alone", async t => {
+  const h = harness(t);
+  const previous = await h.create();
+  const { sessionId: previousId } = await previous.response.json();
+  const replacement = await h.create(request({ cookie: previous.cookie }));
+  const { sessionId: replacementId } = await replacement.response.json();
+  const other = await h.create();
+
+  for (const [cookie, target] of [
+    [replacement.cookie, previousId],
+    [previous.cookie, replacementId],
+    [other.cookie, replacementId],
+    [undefined, replacementId],
+    [config.cookieName + "=" + replacementId, replacementId],
+  ]) {
+    const response = deleteSessionResponse(request({
+      method: "DELETE", cookie, headers: { "x-sejong-session-id": target },
+    }), h.store, config);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { status: "deleted" });
+    assert.equal(response.headers.get("set-cookie"), null);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal(h.store.authenticate(replacement.token).assertActive().sessionId, replacementId);
+    assert.ok(h.store.authenticate(other.token));
+  }
+});
+
+test("malformed or cross-origin scoped deletion does not revoke the cookie", async t => {
+  const h = harness(t);
+  const { token, cookie, response: created } = await h.create();
+  const { sessionId } = await created.json();
+  for (const [target, origin, status] of [
+    ["", config.origin, 400],
+    ["invalid", config.origin, 400],
+    [sessionId + ", " + sessionId, config.origin, 400],
+    [sessionId, "https://other.example", 403],
+  ]) {
+    const response = deleteSessionResponse(request({
+      method: "DELETE", cookie, origin, headers: { "x-sejong-session-id": target },
+    }), h.store, config);
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get("set-cookie"), null);
+    assert.ok(h.store.authenticate(token));
+  }
+});
+
+test("scoped deletion revokes the session, and its cookie can start a fresh session only once", async t => {
+  const h = harness(t, { maxSessions: 1 });
+  const previous = await h.create();
+  const { sessionId } = await previous.response.json();
+  const handle = h.store.authenticate(previous.token);
+  const scopedDelete = cookie => deleteSessionResponse(request({
+    method: "DELETE", cookie, headers: { "x-sejong-session-id": sessionId },
+  }), h.store, config);
+  const earlierReply = scopedDelete(previous.cookie);
+  assert.equal(handle.signal.aborted, true);
+  assert.throws(() => h.store.authenticate(previous.token), { code: "SESSION_EXPIRED" });
+  const [replacement, retry] = await Promise.all([
+    h.create(request({ cookie: previous.cookie })),
+    h.create(request({ cookie: previous.cookie })),
+  ]);
+  assert.equal(replacement.response.status, 201);
+  assert.notEqual(replacement.token, previous.token);
+  assert.equal(retry.response.status, 401);
+  assert.equal(retry.response.headers.get("set-cookie"), null);
+  for (const response of [earlierReply, scopedDelete(previous.cookie), scopedDelete(replacement.cookie)]) {
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { status: "deleted" });
+    assert.equal(response.headers.get("set-cookie"), null);
+  }
+  assert.ok(h.store.authenticate(replacement.token));
+});
+
+function startHeaders() {
+  return { "x-sejong-start-id": randomUUID(), "x-sejong-start-proof": randomUUID() };
+}
+
+test("a lost replacement reply and its retries deliver the very same replacement cookie", async t => {
+  const h = harness(t, { maxSessions: 1 });
+  const original = await h.create();
+  const headers = startHeaders();
+  const start = cookie => h.create(request({ cookie, headers }));
+
+  // Both requests observed the original cookie before either body was read.
+  const [delayed, retry] = await Promise.all([start(original.cookie), start(original.cookie)]);
+  assert.equal(delayed.response.status, 201);
+  assert.equal(retry.response.status, 201);
+  const installed = await start(retry.cookie);
+  assert.equal(installed.response.status, 201);
+  for (const issued of [retry, installed]) {
+    assert.equal(issued.response.headers.get("set-cookie"), delayed.response.headers.get("set-cookie"));
+    assert.equal(issued.response.headers.get("cache-control"), "no-store");
+  }
+  const body = await delayed.response.json();
+  assert.deepEqual(await retry.response.json(), body);
+  assert.deepEqual(await installed.response.json(), body);
+  assert.notEqual(delayed.token, original.token);
+  assert.equal(h.store.authenticate(retry.token).assertActive().sessionId, body.sessionId);
+  assert.throws(() => h.store.authenticate(original.token), { code: "SESSION_EXPIRED" });
+  assert.equal((await h.create(request({ cookie: original.cookie }))).response.status, 401);
+});
+
+test("retry cannot join or rotate another tab's active session", async t => {
+  const h = harness(t);
+  const original = await h.create();
+  const headers = startHeaders();
+  const start = cookie => h.create(request({ cookie, headers }));
+  const delayed = await start(original.cookie);
+  const { sessionId: originalReplacementId } = await delayed.response.json();
+  const other = await h.create();
+  const otherHandle = h.store.authenticate(other.token);
+  const otherId = otherHandle.assertActive().sessionId;
+
+  const conflict = await start(other.cookie);
+  assert.equal(conflict.response.status, 409);
+  assert.equal((await conflict.response.json()).code, "REQUEST_CONFLICT");
+  assert.equal(conflict.response.headers.get("set-cookie"), null);
+  assert.equal(otherHandle.assertActive().sessionId, otherId);
+  assert.equal(h.store.authenticate(delayed.token).assertActive().sessionId, originalReplacementId);
+
+  const latest = await h.create(request({ cookie: delayed.cookie, headers: startHeaders() }));
+  const superseded = await start(original.cookie);
+  assert.equal(superseded.response.status, 401);
+  assert.equal(superseded.response.headers.get("set-cookie"), null);
+  assert.equal((await start(latest.cookie)).response.status, 409);
+  assert.ok(h.store.authenticate(latest.token));
+});
+
+test("anonymous retry needs the independent proof and cannot authenticate with a public ID", async t => {
+  const h = harness(t);
+  const headers = startHeaders();
+  const original = await h.create(request({ headers }));
+  assert.equal(original.response.status, 201);
+  const { sessionId } = await original.response.json();
+  const publicId = config.cookieName + "=" + sessionId;
+  assert.throws(() => requireSession(request({ cookie: publicId }), h.store, config), { code: "SESSION_EXPIRED" });
+  const missing = await h.create(request({ headers: { "x-sejong-start-id": headers["x-sejong-start-id"] } }));
+  assert.equal(missing.response.status, 400);
+  const mismatched = await h.create(request({ headers: { ...headers, "x-sejong-start-proof": randomUUID() } }));
+  assert.equal(mismatched.response.status, 409);
+  const late = await h.create(request({ headers }));
+  assert.equal(late.token, original.token);
+  assert.equal((await late.response.json()).sessionId, sessionId);
+});
+
+test("idempotent start keeps origin and request body validation", async t => {
+  const h = harness(t);
+  const original = await h.create();
+  const headers = startHeaders();
+  for (const [options, status] of [
+    [{ origin: "https://other.example", headers }, 403],
+    [{ headers: { ...headers, "sec-fetch-site": "cross-site" } }, 403],
+    [{ headers: { "x-sejong-session-recovery": "1" } }, 400],
+    [{ body: '{"characterId":"sejong","sessionId":"other"}', headers }, 400],
+  ]) {
+    const { response } = await h.create(request({ cookie: original.cookie, ...options }));
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get("set-cookie"), null);
+  }
+  assert.ok(h.store.authenticate(original.token));
+  assert.equal((await h.create(request({ cookie: original.cookie, headers }))).response.status, 201);
+});
+
+test("a streamed start with a different logical ID keeps the original rotation guard", async t => {
+  const h = harness(t);
+  const original = await h.create();
+  let controller;
+  const pending = h.create(new NextRequest(config.origin + "/api/sessions", {
+    method: "POST", duplex: "half",
+    headers: { origin: config.origin, cookie: original.cookie, "content-type": "application/json", ...startHeaders() },
+    body: new ReadableStream({ start(stream) { controller = stream; } }),
+  }));
+  const latest = await h.create(request({ cookie: original.cookie, headers: startHeaders() }));
+  controller.enqueue(new TextEncoder().encode('{"characterId":"sejong"}'));
+  controller.close();
+  const { response } = await pending;
+  assert.equal(response.status, 401);
+  assert.equal(response.headers.get("set-cookie"), null);
+  assert.ok(h.store.authenticate(latest.token));
 });
 
 test("starting again rotates both identifiers and aborts the previous session", async t => {
