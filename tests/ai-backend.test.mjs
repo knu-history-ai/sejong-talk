@@ -483,7 +483,7 @@ test("material merge keeps pending drafts out of prompts and returns updated Jip
 for (const [question, factId, sourceId] of [
   ["측우기는 왜 만들었나요?", "sejong_cheugugi_purpose", "source_urihistory_cheugugi_agriculture"],
   ["앙부일구는 어떻게 시간을 알려주나요?", "sejong_angbuilgu_principle", "source_urihistory_angbuilgu"],
-  ["농사직설은 어떤 책인가요?", "sejong_nongsajikseol_purpose", "source_urihistory_nongsajikseol"],
+  ["농사직설은 어떤 책이고 언제 펴냈나요?", "sejong_nongsajikseol_purpose", "source_urihistory_nongsajikseol"],
 ]) {
   test(`reviewed card resolves its source when asked: ${question}`, async () => {
     const knowledgeBase = await loadSejongKnowledgeBase();
