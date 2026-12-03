@@ -22,7 +22,9 @@ type IconName = "arrow" | "clock" | "plus" | "close" | "mic" | "send" | "speaker
 
 const suggestions = ["한글은 왜 만들었나요?", "백성을 위해 어떤 일을 했나요?", "장영실은 어떤 사람인가요?"];
 const archiveAlreadyCleared = "다른 탭에서 기록을 삭제했어요. 현재 목록을 확인한 뒤 다시 선택해 주세요.";
+const archiveConfirmationUnavailable = "문답을 보관했지만 최신 기록을 확인하지 못했어요. 이전 대화에서 다시 확인해 주세요.";
 type DeleteIntent = { id: string; archiveGeneration: string; target: SessionBinding | null; targetStart?: ArchivePosition; confirmation?: ArchivePosition };
+type TurnPublication = { awaitingArchiveRead: boolean; publish: () => void };
 
 const welcome = "만나서 반갑구나. 내게 궁금한 것이 있느냐? 한글부터 조선의 일상까지, 함께 이야기해 보자꾸나.";
 const FIXED_ANSWERS: Record<string, { text: string; sources: { id: string; title: string; institution: string; url: string }[] }> = {
@@ -63,6 +65,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   const previewChanges = useRef(0);
   const retiredArchiveInstances = useRef(new Set<string>());
   const previewTranscript = useRef<PreviewTranscript | null>(null);
+  const turnPublications = useRef(new Map<"text" | "voice", TurnPublication>());
   const previewVoiceFrozen = useRef(false);
   const deleteIntent = useRef<DeleteIntent | null>(null);
   const deletionState = useRef<ArchiveDeletionState | null>(null);
@@ -122,20 +125,45 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   const clearGeneration = useRef(0);
   const { visibleOrders, setVisibleOrders, applyTurnCutoff } = useArchiveTurnVisibility();
 
-  async function checkpoint(owner: PreviewTranscript, changedOrders: number[]): Promise<boolean> {
+  function publishTurn(channel: "text" | "voice", entry: TurnPublication) {
+    if (turnPublications.current.get(channel) !== entry) return;
+    turnPublications.current.delete(channel);
+    entry.publish();
+    if (entry.awaitingArchiveRead) setNotice(current => current === archiveConfirmationUnavailable ? "" : current);
+  }
+
+  async function checkpoint(owner: PreviewTranscript, changedOrders: number[], channel: "text" | "voice", publish: () => void): Promise<boolean> {
+    const entry = { awaitingArchiveRead: false, publish };
+    turnPublications.current.set(channel, entry);
     markTurnActivity(owner, changedOrders);
+    const revision = archiveSnapshot.current?.revision ?? -1;
+    let snapshot: ArchiveSnapshot | undefined;
     try {
-      const revision = archiveSnapshot.current?.revision ?? -1;
-      const snapshot = await persistPreviewTranscript(owner, historyRef.current, voiceLinesRef.current);
-      if (previewTranscript.current === owner && !obsoleteArchiveSnapshot(snapshot)) applyArchiveSnapshot(snapshot);
-      if (snapshot.revision > revision) notifyPreview("turn");
-      return true;
+      snapshot = await persistPreviewTranscript(owner, historyRef.current, voiceLinesRef.current);
     } catch {
       if (previewTranscript.current === owner) {
         setNotice("문답을 보관하지 못했어요. 저장 공간을 확인하고 홈에서 다시 보관해 주세요.");
       }
-      return false;
     }
+    if (snapshot && snapshot.revision > revision) notifyPreview("turn");
+    if (previewTranscript.current !== owner) return Boolean(snapshot);
+    try {
+      // The write can commit before another tab clears it, even if its completion arrives later.
+      // Reconcile the current cutoff before exposing either the cached rows or live transcript.
+      const observed = await readArchiveDeletionState();
+      if (previewTranscript.current !== owner) return Boolean(snapshot);
+      applyDeletionState(observed);
+      if (previewTranscript.current === owner) {
+        if (snapshot && !obsoleteArchiveSnapshot(snapshot)) applyArchiveSnapshot(snapshot);
+        publishTurn(channel, entry);
+      }
+    } catch {
+      if (turnPublications.current.get(channel) === entry) {
+        entry.awaitingArchiveRead = true;
+        if (snapshot) setNotice(archiveConfirmationUnavailable);
+      }
+    }
+    return Boolean(snapshot);
   }
 
   function setHistoryState(next: Conversation[] | ((prev: Conversation[]) => Conversation[]), changedOrders: number[] = []) {
@@ -150,10 +178,8 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     }
     // The answer becomes visible only after its archive write settles. A later reset or
     // retry takes ownership of rendering, even when this write completes afterwards.
-    const saved = checkpoint(owner, changedOrders);
-    return saved.then(ok => {
-      if (previewTranscript.current === owner && historyRef.current === updated) setHistory(updated);
-      return ok;
+    return checkpoint(owner, changedOrders, "text", () => {
+      if (historyRef.current === updated) setHistory(updated);
     });
   }
 
@@ -174,8 +200,8 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     const updated = [...saved, ...appended];
     voiceLinesRef.current = updated;
     if (!owner) setVoiceLines(updated);
-    else void checkpoint(owner, orders).then(() => {
-      if (previewTranscript.current === owner && voiceLinesRef.current === updated) setVoiceLines(updated);
+    else void checkpoint(owner, orders, "voice", () => {
+      if (voiceLinesRef.current === updated) setVoiceLines(updated);
     });
   }
 
@@ -505,6 +531,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
 
   function clearPreviewTranscript() {
     previewTranscript.current = null;
+    turnPublications.current.clear();
     setVisibleOrders(null);
     cancelAnswer();
     stopFixedAnswerSpeech();
@@ -669,6 +696,10 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   async function refreshArchiveList() {
     const read = Symbol();
     archiveListRead.current = read;
+    const awaitingRead = [...turnPublications.current].filter(([, entry]) => entry.awaitingArchiveRead);
+    const publishVerifiedTurns = () => {
+      for (const [channel, entry] of awaitingRead) publishTurn(channel, entry);
+    };
     const active = document.activeElement;
     const dialog = active?.closest<HTMLDialogElement>("dialog.history-drawer");
     if (dialog && active instanceof HTMLElement && active.dataset.archiveFocus) {
@@ -681,6 +712,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       if (state.readOnlyWithoutInstance && read !== archiveListRead.current) return;
       applyArchiveSnapshot(state);
       if (read !== archiveListRead.current) return;
+      publishVerifiedTurns();
       setArchiveListStatus("ready");
     } catch {
       if (read !== archiveListRead.current) return;
@@ -688,7 +720,10 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       setArchiveListStatus("unavailable");
       try {
         const state = await readArchiveDeletionState();
-        if (read === archiveListRead.current) applyDeletionState(state);
+        if (read === archiveListRead.current) {
+          applyDeletionState(state);
+          publishVerifiedTurns();
+        }
       } catch { /* Keep the last known receipt until storage can confirm completion. */ }
     }
   }
@@ -1360,7 +1395,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
               <div className="message sejong-message"><Avatar /><div className="answer-content">
                 <strong className="speaker-name">세종대왕</strong>
                 {item.status === "answered" && <div className="answer-bubble"><p>{item.answer?.text}</p></div>}
-                {item.status === "loading" && answerProgress}
+                {item.status === "loading" && loading && answerProgress}
                 {item.status === "failed" && <div className="answer-bubble error-bubble" role="alert"><p>{item.error?.message ?? "답변을 가져오지 못했어요. 다시 시도해 주세요."}</p><div className="recovery-actions"><button className="primary-button" disabled={loading || starting || sessionExpired || item.error?.retryable === false} onClick={() => retry(index)}>다시 시도</button><button className="outline-button" disabled={loading || starting || sessionExpired} onClick={() => selectQuestion(item.question)}>질문 수정하기</button></div></div>}
                 {item.status === "cancelled" && <div className="answer-bubble cancelled-bubble"><p>답변 준비를 멈췄어요.</p></div>}
                 {item.status === "answered" && index === history.length - 1 && !loading && !sessionExpired && <>

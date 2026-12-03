@@ -3038,6 +3038,89 @@ for (const [action, description] of [
   }));
 }
 
+for (const [clear, failCheck, description] of [
+  [true, false, "a missed clear cannot show a deleted answer after delayed save delivery"],
+  [false, true, "a fresh read publishes a saved answer after its deletion check failed"],
+  [true, true, "a fresh read keeps a deleted answer hidden after its deletion check failed"],
+]) {
+  test(description, { timeout: 45000 }, () => withContext(async context => {
+    const a = await context.newPage(), b = await context.newPage();
+    const [old, crossing, followup] = modelTurns;
+    const releaseStatus = Promise.withResolvers();
+    await controlArchiveNotifications(b);
+    await open(a);
+    const target = await startWithBinding(a);
+    if (clear) {
+      await ask(a);
+      await button(await list(a), "모든 대화 기록 삭제").click();
+    }
+    await a.route("**/api/sessions/browser", async route => { await releaseStatus.promise; await route.continue().catch(() => {}); });
+    try {
+      await open(b);
+      const live = await startWithBinding(b);
+      await askModel(b, live, old);
+      await b.evaluate(() => { window.holdClearNotice = true; });
+      await b.route("**/api/turns", async route => {
+        const response = await route.fetch();
+        await holdArchiveListResult(b);
+        await route.fulfill({ response });
+      }, { times: 1 });
+      const answerResponse = b.waitForResponse(turnResponse);
+      await submitQuestion(b, crossing.question);
+      const response = await answerResponse;
+      assert.equal(response.status(), 200);
+      assert.equal((await response.json()).answer.text, crossing.answer);
+      await b.waitForFunction(() => !!window.releaseArchiveListResult);
+      const newAnswer = chat(b).getByText(crossing.answer, { exact: true });
+      assert.equal(await newAnswer.count(), 0, "the approved answer has not yet appeared in tab B");
+      const rowsBefore = await b.evaluate(readArchiveRows);
+      assert.ok(rowsBefore.some(record => record.turns.some(turn => turn.answer?.text === crossing.answer)), "the answer transaction committed before A clicked delete");
+      if (clear) {
+        await stallConfirmedDeletion(a, b, target.sessionId);
+        await finishPredecessorClear(a, target, () => a.evaluate(() => window.releaseArchiveDelete()));
+        await b.waitForFunction(() => window.sawWithheldClear);
+        assert.deepEqual(await b.evaluate(readArchiveRows), [], "A removed the answer from the shared database");
+      }
+      if (failCheck) await b.evaluate(() => {
+        const get = IDBObjectStore.prototype.get;
+        IDBObjectStore.prototype.get = function (key, ...args) {
+          const request = get.call(this, key, ...args);
+          if (this.name === "meta" && key === "clear-cutoff" && this.transaction.mode === "readonly") {
+            IDBObjectStore.prototype.get = get;
+            this.transaction.abort();
+          }
+          return request;
+        };
+      });
+
+      await b.evaluate(() => window.releaseArchiveListResult());
+      await b.locator("textarea#question:enabled").waitFor();
+      const visibleBeforeRefresh = await newAnswer.isVisible();
+      if (clear) assert.deepEqual(await b.evaluate(readArchiveRows), []);
+      if (failCheck) {
+        const unavailable = b.getByRole("status").filter({ hasText: "최신 기록을 확인하지 못했어요" });
+        await unavailable.waitFor();
+        assert.equal(visibleBeforeRefresh, false, "an unverified answer should stay hidden until the read succeeds");
+        await b.evaluate(() => {
+          window.holdClearNotice = false;
+          window.dispatchEvent(new Event("focus"));
+        });
+        await unavailable.waitFor({ state: "detached" });
+        await newAnswer.waitFor({ state: clear ? "detached" : "visible" });
+      }
+      await askModel(b, live, followup);
+      await reloadHome(b);
+      await assertCurrent(context, live);
+      await assertArchivedTurns(b, clear ? [followup] : [old, crossing, followup]);
+      if (clear) assert.equal(visibleBeforeRefresh, false, "B displayed a previously unseen deleted answer after receiving the late callback");
+    } finally {
+      releaseStatus.resolve();
+      await b.evaluate(() => window.releaseArchiveListResult?.()).catch(() => {});
+      await a.evaluate(() => window.releaseArchiveDelete?.()).catch(() => {});
+    }
+  }));
+}
+
 test("an open tab can read a populated older replacement under quota", { timeout: 45000 }, () => withContext(async context => {
   const reader = await context.newPage(), older = await context.newPage();
   await open(reader);
