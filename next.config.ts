@@ -3,6 +3,13 @@ import type { NextConfig } from "next";
 const nextConfig: NextConfig = {
   output: "standalone",
   basePath: process.env.NEXT_PUBLIC_SEJONG_BASE_PATH || undefined,
+  // Only the team URL forwards this one WebSocket path. Timing reads go through the session-bound route.
+  async rewrites() {
+    const voiceOrigin = process.env.TEAM_VOICE_INTERNAL_ORIGIN || "http://sejong-team-voice:3001";
+    return process.env.NEXT_PUBLIC_SEJONG_BASE_PATH === "/sejong-review"
+      ? [{ source: "/voice-ws", destination: new URL("/ws", voiceOrigin).href }]
+      : [];
+  },
   // Keep the 2GB PoC server's build worker count bounded.
   experimental: { cpus: 1 },
   // `next dev` only. Without an entry the dev server answers /_next/hmr with a bare

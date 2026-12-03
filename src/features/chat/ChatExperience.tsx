@@ -15,6 +15,7 @@ import { archiveChangeKey, createPreviewStarter, deletePreviewSession, isPreview
 import { ChatAnswerAudio } from "../voice-output/chat-answer-audio";
 import { ChatTransportError, createChatSession, deleteChatSession, newChatStartAttempt, restorePendingChatStart, storePendingChatStart, requestTurn, cancelTurn } from "./api";
 import { FormEvent, KeyboardEvent, ReactNode, useEffect, useEffectEvent, useRef, useState } from "react";
+import { VoiceTimingPanel } from "../realtime-voice/VoiceTimingPanel";
 import { useSpeechEngineVoice } from "@/features/realtime-voice/use-speech-engine-voice";
 import { canStartVoice, createVoiceCloseScope, VOICE_ERROR_MESSAGES, type VoiceCloseScope, type VoiceLine, type VoicePhase } from "@/features/realtime-voice/voice-state";
 
@@ -1373,6 +1374,8 @@ function VoiceQuestionMode({ active, binding, configured, mockEnabled = false, s
       }}><Icon name="mic" />{phase === "error" ? "다시 연결" : "대화 시작"}</button>
       <button type="button" className="outline-button poc-stop-button" disabled={canStart || phase === "ending"} onClick={() => void activeStop()}>대화 종료</button>
     </div>
+    {process.env.NEXT_PUBLIC_SEJONG_BASE_PATH === "/sejong-review" && !mockEnabled &&
+      <VoiceTimingPanel room={state.conversationId} turn={state.measuredTurn} binding={binding} />}
     {mockEnabled && <div className="poc-actions" style={{ marginTop: "12px", flexWrap: "wrap", alignItems: "center", gap: "8px" }}><input type="text" aria-label="모의 음성 질문 내용" value={mockQuestion} onChange={(event) => setMockQuestion(event.target.value)} disabled={mockPhase !== "listening"} style={{ padding: "6px 10px", borderRadius: "8px", border: "1px solid #cbd5e1", fontSize: "14px" }} /><button type="button" className="outline-button" disabled={mockPhase !== "listening"} onClick={sendMockVoiceEvent}>음성 이벤트 보내기</button><label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "13px" }}><input type="checkbox" checked={delayStop} onChange={(event) => setDelayStop(event.target.checked)} /> 종료 5초 지연</label></div>}
   </section>;
 }

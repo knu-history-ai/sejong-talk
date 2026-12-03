@@ -1,3 +1,4 @@
+import { createTurnMeter } from "./turn-timing";
 import { appPath } from "../../lib/app-scope";
 import { sessionHeaders, type SessionBinding } from "../chat/session-v2";
 import { createLocalBargeIn, readLocalBargeInOptions, type LocalBargeIn, type LocalBargeInConfig } from "./local-barge-in";
@@ -29,8 +30,9 @@ export type SdkCallbacks = {
   onConnect?: (props: { conversationId: string }) => void;
   onDisconnect?: (details: { reason: "error" | "agent" | "user"; message?: string }) => void;
   onError?: (message: string, context?: unknown) => void;
-  onMessage?: (props: { message: string; role?: string; source?: string }) => void;
+  onMessage?: (props: { message: string; role?: string; source?: string; event_id?: number }) => void;
   onModeChange?: (prop: { mode: "speaking" | "listening" }) => void;
+  onAudio?: (audio: string) => void;
   onInterruption?: (props: { event_id: number }) => void;
   /** 엔진이 대화를 시작할 준비를 마쳤다는 신호(conversation_initiation_metadata). 엔진의 client_events에 있어야 온다. */
   onConversationMetadata?: (props: unknown) => void;
@@ -47,6 +49,7 @@ export type SpeechEngineDeps = {
   fetchImpl?: typeof fetch;
   startSession?: StartSession;
   binding?: SessionBinding | null;
+  measureTurns?: boolean;
   now?: () => number;
   /** 준비 신호가 오지 않을 때 '듣는 중'으로 넘어가기까지 기다리는 시간(ms). 테스트에서 줄인다. */
   readyFallbackMs?: number;
@@ -181,6 +184,9 @@ export function startSpeechEngineVoice(onEvent: (event: VoiceEvent) => void, dep
     if (!silent) onEvent(event);
   };
 
+  const meter = deps.measureTurns ? createTurnMeter(turn => dispatch({ type: "measuredTurn", turn })) : null;
+  let sampleTimer: ReturnType<typeof setInterval> | undefined;
+  const stopMeter = () => { clearInterval(sampleTimer); sampleTimer = undefined; };
   dispatch({ type: "start", at: now() });
 
   const ready = (async () => {
@@ -206,24 +212,29 @@ export function startSpeechEngineVoice(onEvent: (event: VoiceEvent) => void, dep
             metadataSeen = true;
             markReady(false);
           },
-          onDisconnect: (details) => dispatch({ type: "disconnected", byUser: stopped || details.reason === "user" }),
+          onDisconnect: (details) => { stopMeter(); dispatch({ type: "disconnected", byUser: stopped || details.reason === "user" }); },
           onError: () => {
+            stopMeter();
             if (!stopped) dispatch({ type: "fail", code: "connectFailed" });
           },
-          onMessage: ({ message, role, source }) => {
+          onMessage: ({ message, role, source, event_id }) => {
             const text = message?.trim();
             if (!text) return;
             const fromUser = role === "user" || source === "user";
             ensureReady();
+            if (fromUser && !stopped) meter?.question(text, event_id, now());
             dispatch(fromUser ? { type: "userFinal", text, at: now() } : { type: "agentText", text });
           },
+          ...(meter ? { onAudio: () => { if (!stopped) meter.output(now()); } } : {}),
           onModeChange: ({ mode }) => {
             ensureReady();
             agentSpeaking = mode === "speaking";
+            if (agentSpeaking && !stopped) meter?.speaking(now());
             bargeIn?.setAgentSpeaking(agentSpeaking);
             dispatch({ type: "mode", mode, at: now() });
           },
           onInterruption: () => {
+            meter?.interrupt();
             ensureReady();
             const localBargeInAt = bargeIn?.engineInterrupted() ?? null;
             dispatch({ type: "interruption", at: now(), localBargeInAt });
@@ -237,6 +248,10 @@ export function startSpeechEngineVoice(onEvent: (event: VoiceEvent) => void, dep
       else {
         session = started;
         attachBargeIn(started);
+        if (meter && started.getInputVolume) {
+          const getInputVolume = started.getInputVolume.bind(started);
+          sampleTimer = setInterval(() => { if (session && !stopped) meter.input(getInputVolume(), now()); }, 25);
+        }
       }
     } catch (error) {
       if (stopped) return;
@@ -245,6 +260,7 @@ export function startSpeechEngineVoice(onEvent: (event: VoiceEvent) => void, dep
   })();
 
   async function close() {
+    stopMeter();
     cancelReadyTimer();
     bargeIn?.dispose();
     bargeIn = null;
