@@ -73,6 +73,11 @@ export function createChatAudioHarness({ playGate, rejectPlay = false } = {}) {
       if (changedDeps(host.slots[index], deps)) host.slots[index] = { fn, deps };
       return host.slots[index].fn;
     },
+    useEffectEvent(handler) {
+      const host = activeHost, index = host.cursor++;
+      host.slots[index] = { handler };
+      return (...args) => host.slots[index].handler(...args);
+    },
     useEffect(create, deps) { effect(create, deps); },
     useImperativeHandle(ref, create, deps) {
       effect(() => {
@@ -171,6 +176,7 @@ export function createChatAudioHarness({ playGate, rejectPlay = false } = {}) {
   const storage = new Map(), listeners = new Map();
   const window = {
     location: { search: "" },
+    history: { state: null, replaceState(state) { this.state = state; } },
     localStorage: { getItem: (key) => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, String(value)), removeItem: (key) => storage.delete(key) },
     addEventListener(type, listener) { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type).add(listener); },
     removeEventListener(type, listener) { listeners.get(type)?.delete(listener); },
@@ -195,6 +201,8 @@ export function createChatAudioHarness({ playGate, rejectPlay = false } = {}) {
       if (name === "react") return react;
       if (name === "react/jsx-runtime") return { jsx, jsxs: jsx, Fragment: Symbol.for("chat-audio-test-fragment") };
       if (name === "next/image") return { __esModule: true, default: "img" };
+      if (name === "@/features/realtime-voice/use-speech-engine-voice") return { useSpeechEngineVoice() { throw new Error("Voice mode is not mounted in chat audio tests"); } };
+      if (name === "@/features/realtime-voice/voice-state") return load(resolve(sourceRoot, "src/features/realtime-voice/voice-state.ts"));
       if (path.endsWith("chat-voice-button.tsx") && name === "./recorder") return { VoiceRecorder, MAX_RECORDING_MS: 20_000 };
       if (path.endsWith("chat-voice-button.tsx") && name === "./transcription") return { serverTranscribe() { throw new Error("Use the controlled recorder"); } };
       if (name.startsWith(".")) return load(resolve(dirname(path), name));

@@ -1,3 +1,6 @@
+import { appPath } from "../../lib/app-scope";
+import { sessionHeaders, type SessionBinding } from "../chat/session-v2";
+import { createLocalBargeIn, readLocalBargeInOptions, type LocalBargeIn, type LocalBargeInConfig } from "./local-barge-in";
 import type { VoiceErrorCode, VoiceEvent } from "./voice-state";
 
 /**
@@ -14,7 +17,13 @@ import type { VoiceErrorCode, VoiceEvent } from "./voice-state";
 export const TOKEN_ENDPOINT = "/api/realtime-poc/token";
 
 /** SDK에서 실제로 쓰는 부분만. 테스트에서 가짜로 바꿀 수 있게 최소로 둔다. */
-export type VoiceSessionHandle = { endSession(): Promise<void> };
+export type VoiceSessionHandle = {
+  endSession(): Promise<void>;
+  /** 마이크 크기(0~1). 로컬 끼어들기 감지에 쓴다. */
+  getInputVolume?(): number;
+  /** 답변 음량(0~1). 로컬 끼어들기 때 줄인다. */
+  setVolume?(options: { volume: number }): void;
+};
 
 export type SdkCallbacks = {
   onConnect?: (props: { conversationId: string }) => void;
@@ -37,11 +46,16 @@ export type SpeechEngineDeps = {
   isSecureContext?: boolean;
   fetchImpl?: typeof fetch;
   startSession?: StartSession;
+  binding?: SessionBinding | null;
   now?: () => number;
   /** 준비 신호가 오지 않을 때 '듣는 중'으로 넘어가기까지 기다리는 시간(ms). 테스트에서 줄인다. */
   readyFallbackMs?: number;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
+  setIntervalFn?: (fn: () => void, ms: number) => unknown;
+  clearIntervalFn?: (handle: unknown) => void;
+  /** 로컬 끼어들기 감지. 비우면 주소(?bargein=off, ?bargeinLevel=)에서 읽고 기본은 켬 */
+  localBargeIn?: { enabled: boolean; config?: Partial<LocalBargeInConfig> };
 };
 
 /** 엔진 설정에서 준비 신호가 빠졌거나 늦을 때 연결 중 화면에 머물지 않도록 하는 대기 시간 */
@@ -74,19 +88,21 @@ export async function checkMicrophone(deps: SpeechEngineDeps): Promise<void> {
   for (const track of stream.getTracks()) track.stop();
 }
 
-export async function fetchConversationToken(fetchImpl: typeof fetch, signal?: AbortSignal): Promise<string> {
+export async function fetchConversationToken(fetchImpl: typeof fetch, signal?: AbortSignal, binding?: SessionBinding | null): Promise<string> {
   let response: Response;
   try {
-    response = await fetchImpl(TOKEN_ENDPOINT, {
+    response = await fetchImpl(appPath(TOKEN_ENDPOINT), {
       method: "POST",
       credentials: "same-origin",
       cache: "no-store",
       signal,
+      ...(binding ? { headers: sessionHeaders(binding) } : {}),
     });
   } catch (error) {
     if (signal?.aborted) throw error;
     throw new VoiceStartError("tokenFailed");
   }
+  if (binding && (response.status === 401 || response.status === 409)) throw new VoiceStartError("sessionExpired");
   if (response.status === 404 || response.status === 503) {
     const body = await response.json().catch(() => null);
     if (body?.code === "REALTIME_POC_DISABLED" || body?.code === "REALTIME_POC_NOT_CONFIGURED") throw new VoiceStartError("pocDisabled");
@@ -136,6 +152,31 @@ export function startSpeechEngineVoice(onEvent: (event: VoiceEvent) => void, dep
   /** 사용자 발화·답변 이벤트가 왔다면 엔진은 이미 준비된 것이다. */
   const ensureReady = () => markReady(!metadataSeen);
 
+  const bargeInOptions =
+    deps.localBargeIn ?? readLocalBargeInOptions(typeof location === "undefined" ? undefined : location.search);
+  let bargeIn: LocalBargeIn | null = null;
+  let agentSpeaking = false;
+  /** 세션이 마이크 크기·음량 조절을 지원할 때만 로컬 끼어들기 감지를 만든다. */
+  const attachBargeIn = (handle: VoiceSessionHandle) => {
+    if (!bargeInOptions.enabled || bargeIn || !handle.getInputVolume || !handle.setVolume) return;
+    const getInputVolume = handle.getInputVolume.bind(handle);
+    const setVolume = handle.setVolume.bind(handle);
+    bargeIn = createLocalBargeIn({
+      getInputVolume,
+      setVolume: (volume) => setVolume({ volume }),
+      now,
+      setIntervalFn: deps.setIntervalFn ?? ((fn, ms) => setInterval(fn, ms)),
+      clearIntervalFn: deps.clearIntervalFn ?? ((handle) => clearInterval(handle as ReturnType<typeof setInterval>)),
+      onDuck: (at) => dispatch({ type: "localBargeIn", at }),
+      onRestore: (at, reason) => {
+        // 엔진 신호 없이 되돌린 경우(에코든, 엔진이 늦었든) 모두 시험 기록의 '잘못 감지'로 센다.
+        if (reason === "falseAlarm" || reason === "noEngineSignal") dispatch({ type: "localBargeInFalse", at });
+      },
+      config: bargeInOptions.config,
+    });
+    if (agentSpeaking) bargeIn.setAgentSpeaking(true);
+  };
+
   const dispatch = (event: VoiceEvent) => {
     if (!silent) onEvent(event);
   };
@@ -148,7 +189,7 @@ export function startSpeechEngineVoice(onEvent: (event: VoiceEvent) => void, dep
       if (stopped) return;
       dispatch({ type: "micGranted" });
       if (!deps.fetchImpl || !deps.startSession) throw new VoiceStartError("connectFailed");
-      const token = await fetchConversationToken(deps.fetchImpl, abort.signal);
+      const token = await fetchConversationToken(deps.fetchImpl, abort.signal, deps.binding);
       if (stopped) return;
       let started: VoiceSessionHandle;
       try {
@@ -178,11 +219,14 @@ export function startSpeechEngineVoice(onEvent: (event: VoiceEvent) => void, dep
           },
           onModeChange: ({ mode }) => {
             ensureReady();
+            agentSpeaking = mode === "speaking";
+            bargeIn?.setAgentSpeaking(agentSpeaking);
             dispatch({ type: "mode", mode, at: now() });
           },
           onInterruption: () => {
             ensureReady();
-            dispatch({ type: "interruption", at: now() });
+            const localBargeInAt = bargeIn?.engineInterrupted() ?? null;
+            dispatch({ type: "interruption", at: now(), localBargeInAt });
           },
         });
       } catch (error) {
@@ -190,7 +234,10 @@ export function startSpeechEngineVoice(onEvent: (event: VoiceEvent) => void, dep
       }
       // 연결 중에 종료를 눌렀다면 여기서 한 번만 닫는다(close()가 다시 닫지 않도록 session에 넣지 않음).
       if (stopped) await started.endSession().catch(() => undefined);
-      else session = started;
+      else {
+        session = started;
+        attachBargeIn(started);
+      }
     } catch (error) {
       if (stopped) return;
       dispatch({ type: "fail", code: error instanceof VoiceStartError ? error.code : "connectFailed" });
@@ -199,6 +246,8 @@ export function startSpeechEngineVoice(onEvent: (event: VoiceEvent) => void, dep
 
   async function close() {
     cancelReadyTimer();
+    bargeIn?.dispose();
+    bargeIn = null;
     abort.abort();
     await ready;
     const current = session;

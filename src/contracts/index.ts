@@ -66,7 +66,7 @@ export interface Answer {
 
 export type ErrorCode =
   | "INVALID_INPUT" | "AUDIO_UNSUPPORTED" | "SESSION_EXPIRED"
-  | "FORBIDDEN" | "REQUEST_NOT_FOUND" | "REQUEST_CONFLICT"
+  | "FORBIDDEN" | "REQUEST_NOT_FOUND" | "REQUEST_CONFLICT" | "CLIENT_UPDATE_REQUIRED"
   | "LIMIT_EXCEEDED" | "UPSTREAM_TIMEOUT" | "UNAVAILABLE";
 export interface ApiError {
   code: ErrorCode;
@@ -87,6 +87,7 @@ export interface CreateSessionResponse {
   intro: string;
   suggestedQuestions: string[];
 }
+export interface SessionStartAttempt { id: string; proof: string }
 export interface DeleteSessionResponse { status: "deleted" }
 export interface TurnRequest { requestId: RequestId; text: string }
 /** Multipart/form-data fields, not a JSON body. */

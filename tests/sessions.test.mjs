@@ -138,6 +138,40 @@ test("excessive rotation preserves replay protection and recovers after retentio
   assert.ok(h.create());
 });
 
+test("scoped delete and restart stop at the retired token cap", t => {
+  const h = harness(t, { maxSessions: 1 });
+  const first = h.create();
+  let current = first;
+  for (let i = 0; i < 1000; i++) {
+    if (i > 0) current = h.create(current.token);
+    h.store.revoke(current.token, current.session.sessionId);
+  }
+  for (let i = 0; i < 3; i++) {
+    assert.throws(() => h.create(current.token), { code: "UNAVAILABLE" });
+    assert.throws(() => h.store.start(current.token, { id: "new-id", proof: "new-proof" }), { code: "UNAVAILABLE" });
+  }
+  assert.throws(() => h.create(first.token), expired, "the oldest tombstone is retained");
+  h.advance(ABSOLUTE_TIMEOUT_MS);
+  assert.ok(h.create(current.token));
+});
+
+test("logical starts are bounded independently of retired token hashes", t => {
+  const h = harness(t, { maxSessions: 1, idleTimeoutMs: 10 });
+  let first;
+  for (let i = 0; i < 1000; i++) {
+    const attempt = { id: "id-" + i, proof: "proof-" + i };
+    const issued = h.store.start(undefined, attempt);
+    if (i === 0) first = issued;
+    h.advance(10);
+  }
+  assert.throws(() => h.store.start(undefined, { id: "extra", proof: "extra" }), { code: "UNAVAILABLE" });
+  assert.throws(() => h.store.start(undefined, { id: "id-0", proof: "proof-0" }), expired);
+  h.advance(ABSOLUTE_TIMEOUT_MS);
+  const newIssuance = h.store.start(undefined, { id: "id-0", proof: "proof-0" });
+  assert.notEqual(newIssuance.token, first.token, "expiration cannot bring an old bearer back");
+  h.store.revoke(newIssuance.token);
+});
+
 test("a fresh store after restart rejects previously issued credentials", t => {
   const h = harness(t); const { token } = h.create();
   const restarted = new SessionStore();
