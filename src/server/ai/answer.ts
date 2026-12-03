@@ -91,10 +91,19 @@ export function validateAnswerDraft(
       return fallbackAnswer(input, answerId);
     }
 
+    let text = draft.text;
+    if (validFactIds.length === 1 && validFactIds[0] === "sejong_nongsajikseol_purpose"
+      && (/언제|몇\s*년|연도|반포|간행|출간|펴\s*냈/.test(input.request.text)
+        || /\d{3,4}\s*년|천\s*사백|세종\s*1[12]년/.test(draft.text))) {
+      // Keep the verified wording when a paraphrase could merge compilation and publication.
+      text = input.reviewedFacts.find(fact => fact.id === "sejong_nongsajikseol_purpose")?.text ?? text;
+      if (text.length > maxTextLength) return fallbackAnswer(input, answerId);
+    }
+
     return {
       answerId,
       kind: "grounded",
-      text: draft.text,
+      text,
       factIds: validFactIds,
       sources: linkedSources,
       personaVersion: input.character.personaVersion,

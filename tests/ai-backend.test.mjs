@@ -497,3 +497,19 @@ for (const [question, factId, sourceId] of [
     assert.deepEqual(answer.sources.map(source => source.id), [sourceId]);
   });
 }
+
+test("Nongsajikseol chronology uses the reviewed wording when the model mixes the dates", async () => {
+  const knowledgeBase = await loadSejongKnowledgeBase();
+  const cases = [
+    ["농사직설은 어떤 책이고 언제 펴냈나요?", "1429년에 펴냈고 1430년에 널리 알렸단다."],
+    ["농사직설은 어떤 책인가요?", "농사직설은 천사백이십구년에 반포했단다."],
+  ];
+  for (const [question, text] of cases) {
+    const request = { requestId: "nongsajikseol_chronology", text: question };
+    const reviewedFacts = selectReviewedFactsForQuestion(knowledgeBase, request.text);
+    const input = buildSejongPromptInput({ knowledgeBase, request, reviewedFacts });
+    const answer = validateAnswerDraft({ kind: "grounded", text, factIds: ["sejong_nongsajikseol_purpose"] }, input);
+    assert.match(answer.text, /1429년[^.]*편찬했고[^.]*1430년[^.]*반포했다/);
+    assert.deepEqual(answer.sources.map(source => source.id), ["source_urihistory_nongsajikseol"]);
+  }
+});
