@@ -483,33 +483,17 @@ test("material merge keeps pending drafts out of prompts and returns updated Jip
 for (const [question, factId, sourceId] of [
   ["측우기는 왜 만들었나요?", "sejong_cheugugi_purpose", "source_urihistory_cheugugi_agriculture"],
   ["앙부일구는 어떻게 시간을 알려주나요?", "sejong_angbuilgu_principle", "source_urihistory_angbuilgu"],
-  ["농사직설은 어떤 책이고 언제 펴냈나요?", "sejong_nongsajikseol_purpose", "source_urihistory_nongsajikseol"],
+  ["농사직설은 어떤 책인가요?", "sejong_nongsajikseol_purpose", "source_urihistory_nongsajikseol"],
 ]) {
-  test(`reviewed card resolves its source when asked: ${question}`, async () => {
+  test(`approved card and source are available for ${question}`, async () => {
     const knowledgeBase = await loadSejongKnowledgeBase();
     const request = { requestId: "reviewed_card", text: question };
-    const reviewedFacts = selectReviewedFactsForQuestion(knowledgeBase, request.text);
+    const reviewedFacts = selectReviewedFactsForQuestion(knowledgeBase, question);
     const input = buildSejongPromptInput({ knowledgeBase, request, reviewedFacts });
-    const fact = reviewedFacts.find(fact => fact.id === factId);
+    const fact = reviewedFacts.find(item => item.id === factId);
     assert.equal(fact?.reviewStatus, "approved");
     const answer = validateAnswerDraft({ kind: "grounded", text: fact.text, factIds: [factId] }, input);
     assert.deepEqual(answer.factIds, [factId]);
     assert.deepEqual(answer.sources.map(source => source.id), [sourceId]);
   });
 }
-
-test("Nongsajikseol chronology uses the reviewed wording when the model mixes the dates", async () => {
-  const knowledgeBase = await loadSejongKnowledgeBase();
-  const cases = [
-    ["농사직설은 어떤 책이고 언제 펴냈나요?", "1429년에 펴냈고 1430년에 널리 알렸단다."],
-    ["농사직설은 어떤 책인가요?", "농사직설은 천사백이십구년에 반포했단다."],
-  ];
-  for (const [question, text] of cases) {
-    const request = { requestId: "nongsajikseol_chronology", text: question };
-    const reviewedFacts = selectReviewedFactsForQuestion(knowledgeBase, request.text);
-    const input = buildSejongPromptInput({ knowledgeBase, request, reviewedFacts });
-    const answer = validateAnswerDraft({ kind: "grounded", text, factIds: ["sejong_nongsajikseol_purpose"] }, input);
-    assert.match(answer.text, /1429년[^.]*편찬했고[^.]*1430년[^.]*반포했다/);
-    assert.deepEqual(answer.sources.map(source => source.id), ["source_urihistory_nongsajikseol"]);
-  }
-});

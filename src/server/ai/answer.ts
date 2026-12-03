@@ -67,6 +67,18 @@ function fallbackAnswer(input: SejongPromptInput, answerId: string): Answer {
   };
 }
 
+const NONGSAJIKSEOL_FACT_ID = "sejong_nongsajikseol_purpose";
+const dateQuestion = /언제(?!나|든)|몇\s*(?:년|월|일)(?!\s*(?:동안|간))|(?:연도|년도|날짜|시점|시기)[은는이가을를도만]?\s*(?:$|뭐|무엇|어떻|어느|알려|말해|궁금|확인)/u;
+const yearConfirmation = /\d{3,4}\s*년(?:\s*에\s*(?:(?:편찬|반포|간행|출간)[됐했되한]+|펴냈|나왔))?\s*(?:인가|나요|죠|이었나요|맞)/u;
+const omitDate = /(?:(?:연도|년도|날짜|시점|시기)[은는을를]?|(?:언제|몇\s*년)[^,]{0,24}?[는은]지[는은]?)\s*(?:빼|말고|생략|제외|없이|(?:말하|알려주)지\s*(?:말|마))/u;
+
+function asksForNongsajikseolDate(question: string): boolean {
+  // A date cue for a different subject should not replace a book description.
+  const clauses = question.split(/[.!?;\n]|[,，]?\s+(?:그리고|또한?)\s+|(?:[,，]|(?<=[고며]))\s+(?=[가-힣]+[은는이가]\s)/u);
+  return clauses.some(clause => /농사\s*직설/u.test(clause) && !omitDate.test(clause)
+    && (dateQuestion.test(clause) || yearConfirmation.test(clause)));
+}
+
 export function validateAnswerDraft(
   draft: AnswerDraft,
   input: SejongPromptInput,
@@ -74,37 +86,34 @@ export function validateAnswerDraft(
 ): Answer {
   const answerId = options.answerId ?? `answer_${randomUUID()}`;
   const maxTextLength = options.maxTextLength ?? 400;
-  const approvedFactIds = new Set(input.reviewedFacts.map((fact) => fact.id));
-  const validFactIds = draft.factIds.filter((factId) => approvedFactIds.has(factId));
-  const linkedSources = input.sources.filter((source) =>
-    input.reviewedFacts
-      .filter((fact) => validFactIds.includes(fact.id))
-      .some((fact) => fact.sourceIds.includes(source.id)),
-  );
-
   if (!draft.text || draft.text.length > maxTextLength) {
     return fallbackAnswer(input, answerId);
   }
 
   if (draft.kind === "grounded") {
-    if (validFactIds.length === 0 || linkedSources.length === 0) {
-      return fallbackAnswer(input, answerId);
-    }
+    const factsById = new Map(input.reviewedFacts.map(fact => [fact.id, fact]));
+    const facts = draft.factIds.flatMap(id => {
+      const fact = factsById.get(id);
+      return fact ? [fact] : [];
+    });
+    if (facts.length === 0) return fallbackAnswer(input, answerId);
 
     let text = draft.text;
-    if (validFactIds.length === 1 && validFactIds[0] === "sejong_nongsajikseol_purpose"
-      && (/언제|몇\s*년|연도|반포|간행|출간|펴\s*냈/.test(input.request.text)
-        || /\d{3,4}\s*년|천\s*사백|세종\s*1[12]년/.test(draft.text))) {
-      // Keep the verified wording when a paraphrase could merge compilation and publication.
-      text = input.reviewedFacts.find(fact => fact.id === "sejong_nongsajikseol_purpose")?.text ?? text;
-      if (text.length > maxTextLength) return fallbackAnswer(input, answerId);
+    const book = factsById.get(NONGSAJIKSEOL_FACT_ID);
+    if (book && asksForNongsajikseolDate(input.request.text.trim())) {
+      if (!facts.includes(book)) facts.push(book);
+      // Replace the whole draft so a compound sentence cannot retain the wrong chronology.
+      // Keep the other topic's reviewed text and sources in the same answer.
+      text = facts.map(fact => fact.text).join(" ");
     }
+    const linkedSources = input.sources.filter(source => facts.some(fact => fact.sourceIds.includes(source.id)));
+    if (text.length > maxTextLength || linkedSources.length === 0) return fallbackAnswer(input, answerId);
 
     return {
       answerId,
       kind: "grounded",
       text,
-      factIds: validFactIds,
+      factIds: facts.map(fact => fact.id),
       sources: linkedSources,
       personaVersion: input.character.personaVersion,
       contentVersion: input.contentVersion,
