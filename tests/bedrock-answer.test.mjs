@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { requestBedrockCandidate, BEDROCK_MODEL, BEDROCK_REGION } from "../src/server/ai/bedrock-request.ts";
+import { requestBedrockCandidate, BedrockError, BEDROCK_MODEL, BEDROCK_REGION } from "../src/server/ai/bedrock-request.ts";
+import { sejongFailureMessage } from "../src/server/ai/failure-message.ts";
 import { createBedrockAnswer, generateBedrockVoiceAnswer } from "../src/server/ai/bedrock-answer.ts";
 
 const usage = { inputTokens: 20, outputTokens: 10, totalTokens: 30 };
@@ -9,6 +10,68 @@ const grounded = { kind: "grounded", text: "훈민정음은 처음에 스물여�
 const candidate = (draft) => async () => ({ text: typeof draft === "string" ? draft : JSON.stringify(draft), usage });
 const response = (text) => ({ output: { message: { role: "assistant", content: [{ text }] } }, stopReason: "end_turn", usage, $metadata: {} });
 const collect = async (generator) => { const pieces = []; for await (const piece of generator) pieces.push(piece); return pieces; };
+
+for (const failure of [{ name: "ServiceUnavailableException" }, { name: "InternalServerException" }, { name: "ModelNotReadyException" }, { code: "ECONNRESET" }]) {
+  test(`transient ${JSON.stringify(failure)} retries once and preserves usage`, async () => {
+    let calls = 0;
+    const metrics = [];
+    const result = await requestBedrockCandidate("private-question", {
+      send: async () => {
+        if (++calls === 1) throw Object.assign(new Error("SECRET"), failure);
+        return response("recovered");
+      }, log: (event) => metrics.push(event),
+    });
+    assert.equal(calls, 2);
+    assert.equal(result.text, "recovered");
+    assert.deepEqual(result.usage, usage);
+    assert.equal(metrics.length, 1);
+    assert.equal(metrics[0].attempts, 2);
+    assert.doesNotMatch(JSON.stringify(metrics), /SECRET|private-question|recovered/);
+  });
+}
+
+test("persistent transient failure stops after two attempts", async () => {
+  let calls = 0;
+  await assert.rejects(requestBedrockCandidate("q", { send: async () => {
+    calls += 1;
+    throw Object.assign(new Error("SECRET"), { name: "ServiceUnavailableException" });
+  } }), { code: "UNAVAILABLE" });
+  assert.equal(calls, 2);
+});
+
+for (const mode of ["cancel", "timeout"]) {
+  test(`${mode} during retry backoff prevents another call`, async () => {
+    const controller = new AbortController();
+    let calls = 0;
+    const metrics = [];
+    await assert.rejects(requestBedrockCandidate("q", {
+      signal: controller.signal, timeoutMs: mode === "timeout" ? 20 : 1000,
+      send: async () => {
+        calls += 1;
+        if (mode === "cancel") setTimeout(() => controller.abort(), 10);
+        throw Object.assign(new Error("SECRET"), { name: "ServiceUnavailableException" });
+      }, log: (event) => metrics.push(event),
+    }), { code: mode === "cancel" ? "CANCELLED" : "UPSTREAM_TIMEOUT" });
+    assert.equal(calls, 1);
+    assert.equal(metrics[0].attempts, 1);
+  });
+}
+
+for (const code of ["UNAVAILABLE", "UPSTREAM_TIMEOUT", "FORBIDDEN", "LIMIT_EXCEEDED"]) {
+  test(`${code} publishes fixed Sejong guidance while retaining failure diagnostics`, async () => {
+    const logs = [];
+    const failingCandidate = async () => { throw new BedrockError(code); };
+    const result = await generateBedrockVoiceAnswer(input("한국인은 왜 만드셨나요?"), { candidate: failingCandidate });
+    assert.equal(result.serverStatus, "failed");
+    assert.equal(result.answer, null);
+    assert.equal(result.blockReason, code);
+    const pieces = await collect(createBedrockAnswer({ candidate: failingCandidate, log: (event) => logs.push(event) })(input()));
+    assert.deepEqual(pieces, [sejongFailureMessage(code)]);
+    assert.match(pieces[0], /구나.*주겠느냐/);
+    assert.equal(logs[0].reason, code);
+    assert.equal(logs[0].status, "failed");
+  });
+}
 
 test("Tokyo Haiku request uses SDK cancellation, bounded output and observed usage", async () => {
   const metrics = [];
@@ -30,6 +93,7 @@ for (const [name, code] of [["AccessDeniedException", "FORBIDDEN"], ["Credential
     const metrics = [];
     await assert.rejects(requestBedrockCandidate("question", { send: async () => { throw Object.assign(new Error("SECRET raw response"), { name }); }, log: (event) => metrics.push(event) }), (error) => error.code === code && !error.message.includes("SECRET") && !error.cause);
     assert.equal(metrics[0].status, "failed");
+    assert.equal(metrics[0].attempts, 1);
     assert.doesNotMatch(JSON.stringify(metrics), /SECRET/);
   });
 }

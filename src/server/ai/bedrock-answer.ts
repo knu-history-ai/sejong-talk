@@ -5,6 +5,7 @@ import { loadSejongKnowledgeBase, selectReviewedFactsForQuestion } from "../cont
 import { buildSejongAnswerPrompt, buildSejongPromptInput } from "./prompt.ts";
 import { parseAnswerDraftFromText, validateAnswerDraft } from "./answer.ts";
 import { BedrockError, requestBedrockCandidate, type BedrockUsage } from "./bedrock-request.ts";
+import { sejongFailureMessage } from "./failure-message.ts";
 
 export interface TranscriptEntry { role: "user" | "agent"; content: string }
 export interface VoiceAnswerResult {
@@ -17,7 +18,6 @@ export interface VoiceAnswerResult {
 }
 const FALLBACK = "이번 답변은 확인을 마치지 못했구나. 준비된 자료로 확인할 수 있는 질문으로 다시 이야기해 보자.";
 const INSUFFICIENT = "준비된 자료로는 그 내용을 확인하기 어렵구나. 다른 질문으로 이야기해 보자.";
-const FAILURE = "AI 답변 생성 서비스를 사용할 수 없습니다.";
 type Candidate = typeof requestBedrockCandidate;
 
 // Evaluation uses the same final answer and status as the voice path; no raw candidate is returned.
@@ -76,6 +76,6 @@ export function createBedrockAnswer(dependencies: { candidate?: Candidate; log?:
     try { dependencies.log?.({ event: "bedrock_publication", requestId: result.requestId, status: result.serverStatus, reason: result.blockReason, usage: result.usage }); } catch { /* no text in logs */ }
     if (input.signal.aborted || result.serverStatus === "cancelled") return;
     if (result.answer) yield result.answer.text;
-    else if (result.blockReason !== "INVALID_INPUT") yield result.blockReason === "LIMIT_EXCEEDED" ? "AI 답변 생성 사용량이 많습니다. 잠시 뒤 다시 시도해 주세요." : FAILURE;
+    else if (result.blockReason !== "INVALID_INPUT") yield sejongFailureMessage(result.blockReason ?? "UNAVAILABLE");
   };
 }
