@@ -2,16 +2,30 @@ import "server-only";
 import { resolve } from "node:path";
 import { UsageError, UsageLedger, type CallOptions, type UsagePolicy, type UsageUnits } from "./ledger.ts";
 
+const TEAM_TEXT_BEDROCK_PLAN = "bedrock:llm_generation";
+
+export function usesTeamTextBedrock(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.NEXT_PUBLIC_SEJONG_BASE_PATH === "/sejong-review" && env.TEAM_TEXT_ANSWER_PROVIDER === "bedrock";
+}
+
 export function readUsagePolicy(env: NodeJS.ProcessEnv = process.env): UsagePolicy {
   let plans;
   try { plans = JSON.parse(env.USAGE_PROVIDER_PLANS || "{}"); }
   catch { throw new UsageError("UNAVAILABLE"); }
   if (!plans || Array.isArray(plans) || typeof plans !== "object") throw new UsageError("UNAVAILABLE");
+  const allowTeamBedrock = usesTeamTextBedrock(env);
+  if (allowTeamBedrock) {
+    const bedrockPlan = plans[TEAM_TEXT_BEDROCK_PLAN];
+    if (bedrockPlan?.mode !== "paid") throw new UsageError("UNAVAILABLE");
+    plans = {
+      ...Object.fromEntries(Object.entries<UsagePolicy["plans"][string]>(plans).filter(([, plan]) => plan?.mode === "free")),
+      [TEAM_TEXT_BEDROCK_PLAN]: bedrockPlan,
+    };
+  }
   const integer = (key: string, fallback: number) => env[key] === undefined || env[key] === "" ? fallback : Number(env[key]);
   return {
-    // Mentor policy: students do not register cards or enable paid services.
-    // No environment variable can turn paid calls on in this version.
-    allowPaid: false, plans,
+    // The isolated team preview uses the already provisioned Bedrock model.
+    allowPaid: allowTeamBedrock, plans,
     dailyBudgetMicros: integer("USAGE_DAILY_BUDGET_MICROS", 0),
     monthlyBudgetMicros: integer("USAGE_MONTHLY_BUDGET_MICROS", 0),
     maxConcurrent: integer("USAGE_MAX_CONCURRENT", 5),

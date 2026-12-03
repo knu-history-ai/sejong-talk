@@ -82,6 +82,31 @@ test("production environment configuration cannot turn paid APIs on", () => {
   assert.throws(() => new UsageLedger(":memory:", readUsagePolicy({ USAGE_MAX_CONCURRENT: "x" })), fails("UNAVAILABLE"));
 });
 
+test("only the team preview can meter the existing paid Bedrock text model", () => {
+  const plan = { mode: "paid", maxCostMicros: 100 };
+  const env = {
+    TEAM_TEXT_ANSWER_PROVIDER: "bedrock",
+    USAGE_PROVIDER_PLANS: JSON.stringify({
+      "bedrock:llm_generation": plan, "other:tts": plan,
+      "ollama:llm_generation": { mode: "free", maxCostMicros: 0 },
+    }),
+    USAGE_DAILY_BUDGET_MICROS: "100",
+    USAGE_MONTHLY_BUDGET_MICROS: "100",
+  };
+  assert.equal(readUsagePolicy(env).allowPaid, false);
+  const teamEnv = { ...env, NEXT_PUBLIC_SEJONG_BASE_PATH: "/sejong-review" };
+  const ledger = new UsageLedger(":memory:", readUsagePolicy(teamEnv));
+  try {
+    assert.throws(() => ledger.reserve({ stage: "tts", provider: "other", model: "other" }), fails("UNAVAILABLE"));
+    const id = ledger.reserve({ stage: "llm_generation", provider: "bedrock", model: "haiku" });
+    ledger.finish(id, "completed", { inputTokens: 100, outputTokens: 10 });
+    assert.throws(() => ledger.reserve({ stage: "llm_generation", provider: "bedrock", model: "haiku" }), fails("LIMIT_EXCEEDED"));
+  } finally {
+    ledger.close();
+  }
+  assert.throws(() => readUsagePolicy({ ...teamEnv, USAGE_PROVIDER_PLANS: "{}" }), fails("UNAVAILABLE"));
+});
+
 test("provider stage quotas are independent and the last concurrency slot is atomic", (t) => {
   const plans = Object.fromEntries(["llm_generation", "llm_verification", "stt", "tts"].map((stage) => [`example:${stage}`, { mode: "free", maxCostMicros: 0 }]));
   let now = Date.UTC(2026, 9, 6); const { ledger, db } = fixture(t, { plans, maxConcurrent: 1, callsPerMinute: 1 }, () => now);

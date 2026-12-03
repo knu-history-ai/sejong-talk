@@ -3,6 +3,7 @@ import "server-only";
 import type { ApprovedTurn, FailedRequest, TurnRequest } from "../../contracts";
 import { loadSejongKnowledgeBase, selectReviewedFactsForQuestion } from "../content/sejong";
 import { parseAnswerDraftFromText, validateAnswerDraft } from "./answer";
+import { BEDROCK_MODEL, requestBedrockCandidate } from "./bedrock-request";
 import { requestOllamaCandidate, readOllamaConfig } from "./ollama-request";
 import {
   buildSejongAnswerPrompt,
@@ -14,7 +15,7 @@ import {
   runCoordinatedSejongTurn as runCoordinatedSejongTurnWithGenerator,
   type RunCoordinatedSejongTurnOptions,
 } from "./turn-runner";
-import { getUsageLedger } from "../usage/runtime.ts";
+import { getUsageLedger, runMeteredCall, usesTeamTextBedrock } from "../usage/runtime.ts";
 
 export interface GenerateSejongTurnOptions {
   request: TurnRequest;
@@ -45,6 +46,19 @@ function failedTurn(requestId: string, error: unknown): FailedRequest {
   };
 }
 
+async function requestTeamBedrockText(prompt: string, signal?: AbortSignal) {
+  return runMeteredCall({ stage: "llm_generation", provider: "bedrock", model: BEDROCK_MODEL }, async report => {
+    const candidate = await requestBedrockCandidate(prompt, { signal });
+    const { inputTokens, outputTokens, totalTokens } = candidate.usage;
+    report({
+      ...(inputTokens === null ? {} : { inputTokens }),
+      ...(outputTokens === null ? {} : { outputTokens }),
+      ...(totalTokens === null ? {} : { totalTokens }),
+    });
+    return candidate;
+  }, signal);
+}
+
 export async function generateSejongTurn({
   request,
   recentConversation = [],
@@ -63,13 +77,14 @@ export async function generateSejongTurn({
       recentConversation,
     });
     const prompt = buildSejongAnswerPrompt(promptInput);
-    const config = readOllamaConfig({
-      OLLAMA_BASE_URL: process.env.OLLAMA_BASE_URL,
-      OLLAMA_MODEL: process.env.OLLAMA_MODEL,
-      OLLAMA_TIMEOUT_MS: process.env.OLLAMA_TIMEOUT_MS,
-      OLLAMA_MAX_ATTEMPTS: process.env.OLLAMA_MAX_ATTEMPTS,
-    });
-    const candidate = await requestOllamaCandidate(prompt, config, fetch, signal);
+    const candidate = usesTeamTextBedrock()
+      ? await requestTeamBedrockText(prompt, signal)
+      : await requestOllamaCandidate(prompt, readOllamaConfig({
+        OLLAMA_BASE_URL: process.env.OLLAMA_BASE_URL,
+        OLLAMA_MODEL: process.env.OLLAMA_MODEL,
+        OLLAMA_TIMEOUT_MS: process.env.OLLAMA_TIMEOUT_MS,
+        OLLAMA_MAX_ATTEMPTS: process.env.OLLAMA_MAX_ATTEMPTS,
+      }), fetch, signal);
     const answer = validateAnswerDraft(
       parseAnswerDraftFromText(candidate.text),
       promptInput,
