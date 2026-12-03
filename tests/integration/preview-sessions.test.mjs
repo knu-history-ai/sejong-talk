@@ -9,8 +9,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { PREVIEW_START_VERSION, PREVIEW_START_VERSION_HEADER } from "../../src/lib/app-scope.ts";
 
-test("preview routes share the browser generation and gate the realtime token", { timeout: 60_000 }, async t => {
+async function isolatedServer(t, prefix) {
   const root = fileURLToPath(new URL("../../", import.meta.url));
   const directory = await mkdtemp(join(tmpdir(), "sejong-preview-session-test-"));
   let stop;
@@ -28,7 +29,6 @@ test("preview routes share the browser generation and gate the realtime token", 
   const port = listener.address().port;
   await new Promise(resolve => listener.close(resolve));
   const origin = "http://127.0.0.1:" + port;
-  const prefix = "/preview-session-test";
   const child = spawn(process.execPath, [
     "node_modules/next/dist/bin/next", "dev", "--webpack", "-H", "127.0.0.1", "-p", String(port),
   ], {
@@ -51,7 +51,6 @@ test("preview routes share the browser generation and gate the realtime token", 
     try { await exited; } finally { clearTimeout(fallback); }
   };
   const browserPath = "/api/sessions/browser";
-  const voicePath = "/api/realtime-poc/token";
   function call(path, method = "GET", { body, cookie, headers = {}, signal } = {}) {
     return fetch(origin + prefix + path, {
       method, signal,
@@ -64,11 +63,18 @@ test("preview routes share the browser generation and gate the realtime token", 
     if (child.exitCode !== null) break;
     try {
       const response = await call(browserPath, "GET", { signal: AbortSignal.timeout(500) });
-      if (response.status === 401) { ready = true; break; }
+      if (response.status === (prefix ? 401 : 404)) { ready = true; break; }
     } catch { /* Waiting for the isolated server. */ }
     await delay(100);
   }
   assert.ok(ready, output);
+  return { call, browserPath, origin };
+}
+
+test("preview routes share the browser generation and gate the realtime token", { timeout: 60_000 }, async t => {
+  const prefix = "/preview-session-test";
+  const { call, browserPath } = await isolatedServer(t, prefix);
+  const voicePath = "/api/realtime-poc/token";
   let reply = await call(voicePath, "POST");
   assert.equal(reply.status, 401);
   assert.equal((await reply.json()).code, "SESSION_EXPIRED");
@@ -82,11 +88,31 @@ test("preview routes share the browser generation and gate the realtime token", 
   const readyBrowser = await reply.json();
   assert.deepEqual(await (await call(browserPath, "GET", { cookie })).json(), readyBrowser);
 
-  const startHeaders = { "x-sejong-generation": readyBrowser.generation, "x-sejong-start-id": randomUUID() };
-  reply = await call("/api/sessions", "POST", { body: { characterId: "sejong" }, cookie, headers: startHeaders });
+  const startHeaders = {
+    "x-sejong-generation": readyBrowser.generation, "x-sejong-start-id": randomUUID(),
+    [PREVIEW_START_VERSION_HEADER]: PREVIEW_START_VERSION,
+  };
+  const character = { characterId: "sejong" };
+  reply = await call("/api/sessions", "POST", { body: character, cookie, headers: startHeaders });
+  assert.equal(reply.status, 409, "a client cannot commit an unprepared attempt");
+  reply = await call("/api/sessions/prepare", "POST", { body: character, cookie, headers: startHeaders });
+  assert.equal(reply.status, 200);
+  assert.equal(reply.headers.get("set-cookie"), null);
+  const proposal = await reply.json();
+  assert.equal(proposal.status, "prepared");
+  assert.deepEqual(await (await call("/api/sessions/prepare", "POST", { body: character, cookie, headers: startHeaders })).json(), proposal);
+  const commitHeaders = { ...startHeaders, "x-sejong-session-id": proposal.sessionId };
+  reply = await call("/api/sessions", "POST", { body: character, cookie, headers: commitHeaders });
   assert.equal(reply.status, 201);
   assert.equal(reply.headers.get("set-cookie"), null);
   const session = await reply.json();
+  assert.equal(session.sessionId, proposal.sessionId);
+  reply = await call("/api/sessions/prepare", "POST", { body: character, cookie, headers: startHeaders });
+  assert.equal(reply.status, 200);
+  assert.deepEqual(await reply.json(), session);
+  reply = await call("/api/sessions", "POST", { body: character, cookie, headers: commitHeaders });
+  assert.equal(reply.status, 201);
+  assert.deepEqual(await reply.json(), session);
   const bound = { "x-sejong-generation": session.generation, "x-sejong-session-id": session.sessionId };
   for (const headers of [
     { "x-sejong-generation": session.generation },
@@ -101,8 +127,44 @@ test("preview routes share the browser generation and gate the realtime token", 
   assert.equal(reply.status, 503);
   assert.equal((await reply.json()).code, "REALTIME_POC_DISABLED");
 
-  reply = await call("/api/sessions/current", "DELETE", { cookie, headers: bound });
+  const replacementHeaders = {
+    ...startHeaders, "x-sejong-generation": session.generation, "x-sejong-start-id": randomUUID(),
+  };
+  reply = await call("/api/sessions/prepare", "POST", { body: character, cookie, headers: replacementHeaders });
+  const replacementProposal = await reply.json();
+  assert.equal(reply.status, 200);
+  assert.equal(replacementProposal.status, "prepared");
+  assert.equal((await call(voicePath, "POST", { cookie, headers: bound })).status, 503);
+  reply = await call("/api/sessions", "POST", { body: character, cookie,
+    headers: { ...replacementHeaders, "x-sejong-session-id": randomUUID() } });
+  assert.equal(reply.status, 409);
+  assert.equal((await call(voicePath, "POST", { cookie, headers: bound })).status, 503);
+  reply = await call("/api/sessions", "POST", { body: character, cookie,
+    headers: { ...replacementHeaders, "x-sejong-session-id": replacementProposal.sessionId } });
+  assert.equal(reply.status, 201);
+  const replacement = await reply.json();
+  assert.equal((await call(voicePath, "POST", { cookie, headers: bound })).status, 401);
+  const replacementBound = { "x-sejong-generation": replacement.generation, "x-sejong-session-id": replacement.sessionId };
+  assert.equal((await call(voicePath, "POST", { cookie, headers: replacementBound })).status, 503);
+
+  reply = await call("/api/sessions/current", "DELETE", { cookie, headers: replacementBound });
   assert.equal(reply.status, 200);
   assert.equal(reply.headers.get("set-cookie"), null);
-  assert.equal((await call(voicePath, "POST", { cookie, headers: bound })).status, 401);
+  assert.equal((await call(voicePath, "POST", { cookie, headers: replacementBound })).status, 401);
+});
+
+test("root HTTP keeps normal session creation and does not expose preview preparation", { timeout: 60_000 }, async t => {
+  const { call } = await isolatedServer(t, "");
+  const body = { characterId: "sejong" };
+  const prepared = await call("/api/sessions/prepare", "POST", { body });
+  assert.equal(prepared.status, 404);
+  assert.equal(prepared.headers.get("set-cookie"), null);
+  const created = await call("/api/sessions", "POST", { body });
+  assert.equal(created.status, 201);
+  assert.equal((await created.json()).status, "created");
+  const cookie = created.headers.get("set-cookie")?.split(";")[0];
+  assert.match(cookie, /^sejong_session=[A-Za-z0-9_-]{43}$/);
+  const replacement = await call("/api/sessions", "POST", { body, cookie });
+  assert.equal(replacement.status, 201);
+  assert.notEqual(replacement.headers.get("set-cookie")?.split(";")[0], cookie);
 });

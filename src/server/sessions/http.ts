@@ -1,6 +1,7 @@
 import "server-only";
 import { NextRequest, NextResponse } from "next/server.js";
 import type { CreateSessionResponse, DeleteSessionResponse, ErrorResponse } from "../../contracts/index.ts";
+import { PREVIEW_START_VERSION, PREVIEW_START_VERSION_HEADER } from "../../lib/app-scope.ts";
 import { SessionError, isSessionError, type SessionStore, type SessionHandle, type SessionSnapshot } from "./store.ts";
 
 export interface SessionHttpConfig {
@@ -152,6 +153,19 @@ function describeSession(session: SessionSnapshot): CreateSessionResponse {
 
 type BrowserSessionResponse = { status: "current"; generation: string; session: CreateSessionResponse | null };
 type BrowserStartResponse = CreateSessionResponse & { generation: string };
+type BrowserPrepareResponse = { status: "prepared"; sessionId: string };
+
+function readPreviewStartHeaders(request: Request): { generation: string; id: string } {
+  // An older tab can read the latest generation even when it cannot open the latest archive.
+  if (request.headers.get(PREVIEW_START_VERSION_HEADER) !== PREVIEW_START_VERSION) {
+    throw new SessionError("CLIENT_UPDATE_REQUIRED", 409, "테스트 버전이 업데이트됐어요. 이 탭을 새로고침해 주세요.");
+  }
+  const generation = request.headers.get("x-sejong-generation");
+  if (!generation) throw new SessionError("REQUEST_CONFLICT", 409, "대화 상태를 다시 확인해 주세요.");
+  const id = request.headers.get("x-sejong-start-id");
+  if (!id || !previewStartUuid.test(id)) throw new SessionError("INVALID_INPUT", 400, creationError);
+  return { generation, id: id.toLowerCase() };
+}
 
 export async function browserSessionResponse(
   request: NextRequest, store: SessionStore, config: SessionHttpConfig,
@@ -194,12 +208,14 @@ export async function createSessionResponse(
     const id = request.headers.get("x-sejong-start-id");
     const previousToken = readToken(request, config);
     if (config.cookiePath) {
-      const generation = request.headers.get("x-sejong-generation");
-      if (!generation) throw new SessionError("REQUEST_CONFLICT", 409, "테스트 버전이 업데이트됐어요. 이 탭을 새로고침해 주세요.");
+      const start = readPreviewStartHeaders(request);
       store.browserStatus(previousToken);
-      if (!id || !previewStartUuid.test(id)) throw new SessionError("INVALID_INPUT", 400, creationError);
+      const candidate = request.headers.get("x-sejong-session-id");
+      if (!candidate || !previewStartUuid.test(candidate)) {
+        throw new SessionError("REQUEST_CONFLICT", 409, "대화 상태를 다시 확인해 주세요.");
+      }
       await readCreationBody(request);
-      const started = store.startBrowserSession(previousToken, generation, id.toLowerCase());
+      const started = store.commitBrowserSession(previousToken, start.generation, start.id, candidate.toLowerCase());
       return NextResponse.json<BrowserStartResponse>({ ...describeSession(started.session), generation: started.generation }, {
         status: 201, headers: { "Cache-Control": "no-store" },
       });
@@ -232,6 +248,27 @@ export async function createSessionResponse(
     });
     setCookie(response, config, token);
     return response;
+  } catch (error) {
+    return sessionErrorResponse(error);
+  }
+}
+
+export async function prepareSessionResponse(
+  request: NextRequest, store: SessionStore, config: SessionHttpConfig,
+): Promise<NextResponse<BrowserPrepareResponse | BrowserStartResponse | ErrorResponse>> {
+  const headers = { "Cache-Control": "no-store" };
+  if (!config.cookiePath) return new NextResponse(null, { status: 404, headers });
+  try {
+    checkSessionOrigin(request, config);
+    const start = readPreviewStartHeaders(request);
+    const token = readToken(request, config);
+    store.browserStatus(token);
+    await readCreationBody(request);
+    const result = store.prepareBrowserSession(token, start.generation, start.id);
+    if (result.status === "prepared") {
+      return NextResponse.json<BrowserPrepareResponse>({ status: "prepared", sessionId: result.sessionId }, { headers });
+    }
+    return NextResponse.json<BrowserStartResponse>({ ...describeSession(result.session), generation: result.generation }, { headers });
   } catch (error) {
     return sessionErrorResponse(error);
   }

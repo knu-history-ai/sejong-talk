@@ -4,8 +4,19 @@ import type { Answer, ApiError } from "@/contracts";
 import type { VoiceLine } from "@/features/realtime-voice/voice-state";
 
 export type ConversationStatus = "loading" | "failed" | "answered" | "cancelled";
-export type Conversation = { question: string; answer: Answer | null; error?: ApiError; status: ConversationStatus; fixed?: boolean; order?: number };
-export type OrderedVoiceLine = VoiceLine & { order: number };
+export type Conversation = { question: string; answer: Answer | null; error?: ApiError; status: ConversationStatus; fixed?: boolean; turnId?: string; requestId?: string; order?: number; observedArchiveOrder?: number };
+export type OrderedVoiceLine = VoiceLine & { order: number; turnId?: string };
+
+export function getHistoryAnswer(item: Conversation): string {
+  if (item.status === "answered") return item.answer?.text ?? "";
+  if (item.status === "failed") {
+    const message = item.error?.message;
+    return typeof message === "string" ? message : "지금은 답변을 가져오지 못했어요.";
+  }
+  if (item.status === "loading") return "이 질문의 답변은 아직 보관되지 않았어요.";
+  return "답변 준비를 멈췄어요.";
+}
+
 export interface SavedChat {
   id: string;
   title: string;
@@ -25,19 +36,23 @@ type StoredChat = { chat: SavedChat; item?: { key: string; raw: string } };
 
 export function mergeConversationTurns(history: Conversation[], voiceLines: OrderedVoiceLine[]): Conversation[] {
   const voiceTurns: Conversation[] = [];
-  let pendingQuestion: OrderedVoiceLine | null = null;
+  let pending: Conversation | undefined;
   for (const line of voiceLines) {
     if (line.role === "user") {
-      if (pendingQuestion) voiceTurns.push({ question: pendingQuestion.text, order: pendingQuestion.order, status: "cancelled", answer: null });
-      pendingQuestion = line;
-    } else if (pendingQuestion) {
-      voiceTurns.push({ question: pendingQuestion.text, order: pendingQuestion.order, status: "answered", answer: {
-        answerId: `voice_${browserUuid()}`, kind: "conversation", text: line.text, factIds: [], sources: [], personaVersion: "voice", contentVersion: "voice",
+      if (pending) voiceTurns.push({ ...pending, status: "cancelled" });
+      pending = {
+        question: line.text, order: line.order, turnId: line.turnId,
+        status: line.turnId ? "loading" : "cancelled", answer: null,
+      };
+    } else if (pending) {
+      voiceTurns.push({ ...pending, status: "answered", answer: {
+        answerId: `voice_${pending.turnId ?? browserUuid()}`, kind: "conversation", text: line.text,
+        factIds: [], sources: [], personaVersion: "voice", contentVersion: "voice",
       } });
-      pendingQuestion = null;
+      pending = undefined;
     }
   }
-  if (pendingQuestion) voiceTurns.push({ question: pendingQuestion.text, order: pendingQuestion.order, status: "cancelled", answer: null });
+  if (pending) voiceTurns.push(pending);
   return [...history, ...voiceTurns].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
 }
 
@@ -58,7 +73,8 @@ export function isValidSavedChat(chat: unknown): chat is SavedChat {
     typeof candidate.savedAt === "string" && Number.isFinite(Date.parse(candidate.savedAt)) &&
     typeof candidate.sample === "boolean" && Array.isArray(candidate.turns) &&
     candidate.turns.every((turn: Conversation) =>
-      turn && typeof turn.question === "string" && ["failed", "answered", "cancelled"].includes(turn.status) &&
+      turn && typeof turn.question === "string" && (["failed", "answered", "cancelled"].includes(turn.status) ||
+        (turn.status === "loading" && typeof turn.turnId === "string")) &&
       (turn.answer === null || (typeof turn.answer?.text === "string" && Array.isArray(turn.answer.sources) &&
         turn.answer.sources.every((source) =>
           source && typeof source.id === "string" && typeof source.title === "string" &&

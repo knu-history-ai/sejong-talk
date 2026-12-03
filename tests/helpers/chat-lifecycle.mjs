@@ -97,7 +97,17 @@ function hookRunner() {
   const slots = [];
   let cursor = 0;
   let dirty = true;
-  let effects = [];
+  const effects = [], layoutEffects = [];
+  function scheduleEffect(effect, deps, queue) {
+    const index = cursor++;
+    const previous = slots[index];
+    if (!previous || deps === undefined || deps.length !== previous.deps?.length || deps.some((value, i) => !Object.is(value, previous.deps[i]))) {
+      queue.push(() => {
+        previous?.cleanup?.();
+        slots[index] = { deps, cleanup: effect() };
+      });
+    }
+  }
   const react = {
     useState(initial) {
       const index = cursor++;
@@ -111,16 +121,13 @@ function hookRunner() {
       if (!slots[index]) slots[index] = { current: initial };
       return slots[index];
     },
-    useEffect(effect, deps) {
+    useEffectEvent(handler) {
       const index = cursor++;
-      const previous = slots[index];
-      if (!previous || deps === undefined || deps.length !== previous.deps?.length || deps.some((value, i) => !Object.is(value, previous.deps[i]))) {
-        effects.push(() => {
-          previous?.cleanup?.();
-          slots[index] = { deps, cleanup: effect() };
-        });
-      }
+      slots[index] = { handler };
+      return (...args) => slots[index].handler(...args);
     },
+    useEffect(effect, deps) { scheduleEffect(effect, deps, effects); },
+    useLayoutEffect(effect, deps) { scheduleEffect(effect, deps, layoutEffects); },
   };
   return {
     react,
@@ -131,9 +138,9 @@ function hookRunner() {
         if (++commits > 50) throw new Error("Hook runner did not settle");
         cursor = 0;
         dirty = false;
-        effects = [];
         tree = component();
-        for (const effect of effects) effect();
+        for (const effect of layoutEffects.splice(0)) effect();
+        for (const effect of effects.splice(0)) effect();
       }
       return tree;
     },

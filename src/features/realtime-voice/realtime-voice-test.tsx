@@ -33,9 +33,16 @@ export function RealtimeVoiceTest() {
     if (!previewSessions) return;
     const current = starter.current ??= createPreviewStarter();
     current.restore();
+    const refresh = () => { void current.observe().catch(() => {}); };
     const leave = () => current.move();
+    refresh();
+    window.addEventListener("focus", refresh);
     window.addEventListener("pagehide", leave);
-    return () => { window.removeEventListener("pagehide", leave); leave(); };
+    return () => {
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener("pagehide", leave);
+      leave();
+    };
   }, []);
   const { state, start, stop } = useSpeechEngineVoice(undefined, previewSessions ? prepare : undefined);
   const error = state.error ? VOICE_ERROR_MESSAGES[state.error] : null;
