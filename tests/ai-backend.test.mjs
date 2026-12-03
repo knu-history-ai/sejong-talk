@@ -451,7 +451,6 @@ test("material merge keeps pending drafts out of prompts and returns updated Jip
   const knowledgeBase = await loadSejongKnowledgeBase();
   const pendingIds = [
     "sejong_hunminjeongeum_creation_year", "sejong_hunminjeongeum_promulgation_year",
-    "sejong_cheugugi_purpose", "sejong_angbuilgu_principle", "sejong_nongsajikseol_purpose",
     "sejong_date_hunminjeongeum_creation_month", "sejong_date_chipyeongyoram_completion_month",
     "sejong_date_uiju_dispatch_month", "sejong_date_uiju_construction_start", "sejong_date_uiju_construction_end",
   ];
@@ -480,3 +479,21 @@ test("material merge keeps pending drafts out of prompts and returns updated Jip
   assert.deepEqual(answer.factIds, ["sejong_jiphyeonjeon_learning"]);
   assert.deepEqual(answer.sources, [{id: source.id, title: source.title, institution: source.institution, url: source.url}]);
 });
+
+for (const [question, factId, sourceId] of [
+  ["측우기는 왜 만들었나요?", "sejong_cheugugi_purpose", "source_urihistory_cheugugi_agriculture"],
+  ["앙부일구는 어떻게 시간을 알려주나요?", "sejong_angbuilgu_principle", "source_urihistory_angbuilgu"],
+  ["농사직설은 어떤 책인가요?", "sejong_nongsajikseol_purpose", "source_urihistory_nongsajikseol"],
+]) {
+  test(`reviewed card resolves its source when asked: ${question}`, async () => {
+    const knowledgeBase = await loadSejongKnowledgeBase();
+    const request = { requestId: "reviewed_card", text: question };
+    const reviewedFacts = selectReviewedFactsForQuestion(knowledgeBase, request.text);
+    const input = buildSejongPromptInput({ knowledgeBase, request, reviewedFacts });
+    const fact = reviewedFacts.find(fact => fact.id === factId);
+    assert.equal(fact?.reviewStatus, "approved");
+    const answer = validateAnswerDraft({ kind: "grounded", text: fact.text, factIds: [factId] }, input);
+    assert.deepEqual(answer.factIds, [factId]);
+    assert.deepEqual(answer.sources.map(source => source.id), [sourceId]);
+  });
+}

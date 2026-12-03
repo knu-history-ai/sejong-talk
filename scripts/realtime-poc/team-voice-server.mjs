@@ -52,12 +52,17 @@ http.on("upgrade", async (req, socket, head) => {
         if (turns.size >= 2500) turns.delete(turns.keys().next().value);
         turns.set(keyOf(room, eventId), row);
       }
-      const answer = createBedrockAnswer({ log(record) {
-        if (record.event === "bedrock_publication") {
-          row.report = { requestId: record.requestId, status: record.status, ...record.timings, firstTextMs: null, finished: false };
-          console.info(JSON.stringify(record));
-        }
-      } });
+      const answer = createBedrockAnswer({
+        log(record) {
+          if (record.event === "bedrock_publication") {
+            row.report = { requestId: record.requestId, status: record.status, ...record.timings, firstTextMs: null, finished: false };
+            console.info(JSON.stringify(record));
+          }
+        },
+        onGrounding(grounding) {
+          if (row.report) row.report.grounding = grounding;
+        },
+      });
       async function* pieces() {
         try {
           for await (const piece of relayAnswer({ transcript, signal, answer })) {

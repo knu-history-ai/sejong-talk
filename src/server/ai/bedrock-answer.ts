@@ -91,13 +91,22 @@ export async function generateBedrockVoiceAnswer({ transcript, signal }: {
   }
 }
 
-export function createBedrockAnswer(dependencies: { candidate?: Candidate; log?: (event: Record<string, unknown>) => void; now?: () => number } = {}) {
+export function createBedrockAnswer(dependencies: {
+  candidate?: Candidate;
+  log?: (event: Record<string, unknown>) => void;
+  now?: () => number;
+  onGrounding?: (grounding: { factIds: string[]; sourceIds: string[] }) => void;
+} = {}) {
   return async function* answer(input: { transcript: TranscriptEntry[]; signal: AbortSignal }) {
     const candidate: Candidate = dependencies.candidate ?? ((prompt, options) => requestBedrockCandidate(prompt, { ...options, log: (metric) => dependencies.log?.({ ...metric }) }));
     const result = await generateBedrockVoiceAnswer(input, { candidate, now: dependencies.now });
     if (input.signal.aborted) { result.serverStatus = "cancelled"; result.answer = null; result.blockReason = "CANCELLED"; }
     try { dependencies.log?.({ event: "bedrock_publication", requestId: result.requestId, status: result.serverStatus, reason: result.blockReason, usage: result.usage, timings: result.timings }); } catch { /* no text in logs */ }
     if (input.signal.aborted || result.serverStatus === "cancelled") return;
+    if (result.serverStatus === "approved" && result.answer?.kind === "grounded" && dependencies.onGrounding) {
+      const { factIds, sources } = result.answer;
+      try { dependencies.onGrounding({ factIds: [...factIds], sourceIds: sources.map(source => source.id) }); } catch { /* Diagnostics must not interrupt playback. */ }
+    }
     if (result.answer) yield result.answer.text;
     else if (result.blockReason !== "INVALID_INPUT") yield result.blockReason === "LIMIT_EXCEEDED" ? "AI 답변 생성 사용량이 많습니다. 잠시 뒤 다시 시도해 주세요." : FAILURE;
   };

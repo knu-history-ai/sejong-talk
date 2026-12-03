@@ -57,7 +57,7 @@
     "sourceIds": [
       "source_urihistory_cheugugi_agriculture"
     ],
-    "reviewStatus": "pending"
+    "reviewStatus": "approved"
   },
   {
     "id": "sejong_angbuilgu_principle",
@@ -67,7 +67,7 @@
     "sourceIds": [
       "source_urihistory_angbuilgu"
     ],
-    "reviewStatus": "pending"
+    "reviewStatus": "approved"
   },
   {
     "id": "sejong_nongsajikseol_purpose",
@@ -77,7 +77,7 @@
     "sourceIds": [
       "source_urihistory_nongsajikseol"
     ],
-    "reviewStatus": "pending"
+    "reviewStatus": "approved"
   },
   {
     "id": "sejong_date_hunminjeongeum_creation_month",

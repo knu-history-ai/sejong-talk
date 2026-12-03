@@ -68,10 +68,16 @@ test("approved answer retains sources and is published once after validation", a
   assert.ok(result.answer.sources.length > 0);
   assert.deepEqual(result.answer.factIds, grounded.factIds);
   const log = [];
-  const answer = createBedrockAnswer({ candidate: candidate(grounded), log: (event) => log.push(event) });
+  const citations = [];
+  const answer = createBedrockAnswer({
+    candidate: candidate(grounded),
+    log: event => log.push(event),
+    onGrounding: grounding => citations.push(grounding),
+  });
   assert.deepEqual(await collect(answer(input())), [grounded.text]);
   assert.equal(log[0].status, "approved");
-  assert.doesNotMatch(JSON.stringify(log), /스물여덟/);
+  assert.doesNotMatch(JSON.stringify(log), /스물여덟|source_urihistory/);
+  assert.deepEqual(citations, [{ factIds: grounded.factIds, sourceIds: result.answer.sources.map(source => source.id) }]);
 });
 
 for (const draft of ["broken SECRET", { ...grounded, factIds: ["unknown"] }, { ...grounded, factIds: [...grounded.factIds, "unknown"] }, { ...grounded, text: "x".repeat(401) }, { kind: "fallback", text: "SECRET", factIds: [] }]) {
