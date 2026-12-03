@@ -796,32 +796,38 @@ export async function readArchive(): Promise<ArchiveSnapshot> {
 }
 
 /** Cleanup receipts can still be read when the chats store is unavailable. */
-export async function readArchiveDeletionState(): Promise<ArchiveDeletionState> {
+export async function readArchiveDeletionState(
+  whileReading?: (state: ArchiveDeletionState, chat?: SavedChat) => void,
+  sessionId?: string,
+): Promise<ArchiveDeletionState> {
   const db = await openOrderDatabase();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(META, "readonly");
+    const tx = db.transaction(sessionId ? [META, CHATS] : META, "readonly");
     const store = tx.objectStore(META);
     const archive = store.get(ARCHIVE);
     const order = store.get(ARCHIVE_ORDER);
+    const row = sessionId ? tx.objectStore(CHATS).get(sessionId) : undefined;
     const cutoffRequest = store.get(CLEAR_CUTOFF);
-    let observed: number;
-    cutoffRequest.onsuccess = () => { observed = ++lastArchiveObservation; };
-    tx.oncomplete = () => {
+    let state: ArchiveDeletionState;
+    cutoffRequest.onsuccess = () => {
       try {
         const meta = readMeta(archive.result);
         if (!meta) throw new Error("Browser archive metadata is missing");
         const instanceId = order.result?.instanceId;
         const cutoff = matchingClearCutoff(cutoffRequest.result, meta.generation, instanceId);
-        resolve({
-          [archiveObservation]: observed,
+        state = {
+          [archiveObservation]: ++lastArchiveObservation,
           ...cutoffSnapshot(cutoff),
           ...(cutoff?.completedReservation ? { completedDeletionId: cutoff.completedReservation.id } : {}),
           ...(cutoff?.survivingStarts ? { survivingStarts: cutoff.survivingStarts } : {}),
           instanceId, generation: meta.generation,
           revision: meta.revision, pendingDeletions: meta.pendingDeletions,
-        });
+        };
+        // A competing delete cannot commit while this readonly transaction holds META.
+        whileReading?.(state, row?.result ? archiveRecord(row.result)?.chat : undefined);
       } catch (error) { reject(error); }
     };
+    tx.oncomplete = () => resolve(state);
     tx.onabort = () => reject(tx.error ?? new Error("Could not read pending archive deletions"));
   });
 }

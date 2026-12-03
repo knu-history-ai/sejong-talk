@@ -15,7 +15,7 @@ export type PreviewTranscript = {
 
 /** Capture the turn's place relative to deletes at the time of the event, before waiting on any other write. */
 export function markTurnActivity(transcript: PreviewTranscript, orders: readonly number[]) {
-  if (!orders.length) return;
+  if (!orders.length) return Promise.resolve(true);
   const observed = observeArchiveOrder().then(position => {
     if (position?.instanceId !== transcript.start.instanceId) throw new Error("Browser archive changed");
     return position.order;
@@ -29,6 +29,7 @@ export function markTurnActivity(transcript: PreviewTranscript, orders: readonly
     transcript.receipts.set(order, receipt);
     void ready.then(value => { receipt.order = value; }, () => {});
   }
+  return observed.then(() => true, () => false);
 }
 
 /** Serialize immutable event snapshots. A Home save can retry the same turn IDs and receipts. */

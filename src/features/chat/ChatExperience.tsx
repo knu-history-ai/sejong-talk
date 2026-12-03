@@ -4,7 +4,7 @@ import Image from "next/image";
 import { appPath, APP_SESSION_CHANGE_KEY } from "../../lib/app-scope";
 import { browserUuid } from "../../lib/browser-uuid";
 import { requestSampleTurn } from "./sample-turn";
-import { CHAT_CLEAR_EVENT_KEY, CHAT_HISTORY_KEY, clearAllSavedChats, mergeConversationTurns, readSavedChats, saveChat, type Conversation, type OrderedVoiceLine, type SavedChat } from "./chat-history";
+import { CHAT_CLEAR_EVENT_KEY, CHAT_HISTORY_KEY, clearAllSavedChats, getHistoryAnswer, mergeConversationTurns, readSavedChats, saveChat, type Conversation, type OrderedVoiceLine, type SavedChat } from "./chat-history";
 import { markTurnActivity, persistPreviewTranscript, useArchiveTurnVisibility, type PreviewTranscript } from "./use-preview-history";
 import { ChatVoiceButton } from "../voice-input/chat-voice-button";
 import {
@@ -13,7 +13,7 @@ import {
 } from "./chat-history-v2";
 import { archiveChangeKey, createPreviewStarter, deletePreviewSession, isPreviewSessionExpired, isPreviewUpdateRequired, notifyPreview, previewChannel, previewSessions, readDeletionPointer, storeDeletionPointer, type SessionBinding } from "./session-v2";
 import { ChatAnswerAudio } from "../voice-output/chat-answer-audio";
-import { ChatTransportError, createChatSession, deleteChatSession, newChatStartAttempt, restorePendingChatStart, storePendingChatStart, requestTurn, cancelTurn } from "./api";
+import { ChatTransportError, createChatSession, deleteChatSession, newChatStartAttempt, restorePendingChatStart, storePendingChatStart, previewContextAnswerIds, requestTurn, cancelTurn } from "./api";
 import { FormEvent, KeyboardEvent, ReactNode, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { useSpeechEngineVoice } from "@/features/realtime-voice/use-speech-engine-voice";
 import { canStartVoice, createVoiceCloseScope, VOICE_ERROR_MESSAGES, type VoiceCloseScope, type VoiceLine, type VoicePhase } from "@/features/realtime-voice/voice-state";
@@ -113,6 +113,8 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   const activeRequest = useRef<AbortController | null>(null);
   const cancelAudio = useRef<(() => void) | null>(null);
   const input = useRef<HTMLTextAreaElement>(null);
+  const cancelButton = useRef<HTMLButtonElement | null>(null);
+  const focusedCancelButton = useRef<HTMLButtonElement | null>(null);
   const dialogue = useRef<HTMLDivElement>(null);
   const sourceCard = useRef<HTMLDivElement>(null);
   const voiceStop = useRef<(() => Promise<void>) | null>(null);
@@ -129,7 +131,9 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     if (turnPublications.current.get(channel) !== entry) return;
     turnPublications.current.delete(channel);
     entry.publish();
-    if (entry.awaitingArchiveRead) setNotice(current => current === archiveConfirmationUnavailable ? "" : current);
+    if (![...turnPublications.current.values()].some(other => other.awaitingArchiveRead)) {
+      setNotice(current => current === archiveConfirmationUnavailable ? "" : current);
+    }
   }
 
   async function checkpoint(owner: PreviewTranscript, changedOrders: number[], channel: "text" | "voice", publish: () => void): Promise<boolean> {
@@ -150,13 +154,19 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     try {
       // The write can commit before another tab clears it, even if its completion arrives later.
       // Reconcile the current cutoff before exposing either the cached rows or live transcript.
-      const observed = await readArchiveDeletionState();
+      const verified = await readArchiveDeletionState();
       if (previewTranscript.current !== owner) return Boolean(snapshot);
-      applyDeletionState(observed);
-      if (previewTranscript.current === owner) {
+      applyDeletionState(verified);
+      if (previewTranscript.current !== owner || turnPublications.current.get(channel) !== entry) return Boolean(snapshot);
+      // A completed verification callback can itself arrive late. Make the decision to
+      // publish inside a fresh read, while another tab cannot commit a newer cutoff.
+      await readArchiveDeletionState(current => {
+        if (previewTranscript.current !== owner || turnPublications.current.get(channel) !== entry) return;
+        applyDeletionState(current);
+        if (previewTranscript.current !== owner) return;
         if (snapshot && !obsoleteArchiveSnapshot(snapshot)) applyArchiveSnapshot(snapshot);
         publishTurn(channel, entry);
-      }
+      });
     } catch {
       if (turnPublications.current.get(channel) === entry) {
         entry.awaitingArchiveRead = true;
@@ -361,20 +371,43 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     return () => cancelAnimationFrame(frame);
   }, [sourceOpen]);
 
+  const fixedQuestionPending = useRef<PreviewTranscript | null>(null);
+  async function acceptFixedQuestion(turn: Conversation, order: number) {
+    const owner = previewTranscript.current;
+    if (owner) {
+      if (fixedQuestionPending.current === owner) return false;
+      fixedQuestionPending.current = owner;
+      try {
+        const observed = await markTurnActivity(owner, [order]);
+        if (previewTranscript.current !== owner || startingRef.current) return false;
+        if (!observed) {
+          owner.receipts.delete(order);
+          setQuestion(turn.question);
+          setNotice("질문을 보내지 못했어요. 입력한 내용은 남아 있으니 다시 보내 주세요.");
+          return false;
+        }
+      } finally {
+        if (fixedQuestionPending.current === owner) fixedQuestionPending.current = null;
+      }
+    }
+    cancelAudio.current?.();
+    setHistoryState(items => [...items, { ...turn, order, turnId: browserUuid() }]);
+    setQuestion("");
+    setSourceOpen(false);
+    setNotice("");
+    return true;
+  }
+
   function ask(event: FormEvent) {
     event.preventDefault();
     const text = question.trim();
-    if (!text || loading || starting || startingRef.current || sessionExpired || voiceBusy || activeRequest.current ||
+    if (!text || loading || starting || startingRef.current || fixedQuestionPending.current || sessionExpired || voiceBusy || activeRequest.current ||
         (previewSessions && !previewTranscript.current)) return;
     const index = historyRef.current.length;
     const order = nextOrder.current++;
     const fixedTurn = makeFixedTurn(text);
     if (fixedTurn) {
-      cancelAudio.current?.();
-      setHistoryState(items => [...items, { ...fixedTurn, order, turnId: browserUuid() }], [order]);
-      setQuestion("");
-      setSourceOpen(false);
-      setNotice("");
+      void acceptFixedQuestion(fixedTurn, order);
       setFailNextAnswer(false);
       return;
     }
@@ -409,29 +442,54 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
         result.status === "answered" ? changedOrders : []);
     };
     try {
+      if (owner && !previous && order !== undefined) {
+        const observed = await markTurnActivity(owner, [order]);
+        if (!current()) return;
+        if (!observed) {
+          owner.receipts.delete(order);
+          setQuestion(text);
+          setNotice("질문을 보내지 못했어요. 입력한 내용은 남아 있으니 다시 보내 주세요.");
+          return;
+        }
+      }
       // A retry still belongs to the original question and its deletion position.
       const write = setHistoryState(items => previous
-        ? items.map((item, position) => position === index ? pending : item) : [...items, pending], previous ? [] : changedOrders);
+        ? items.map((item, position) => position === index ? pending : item) : [...items, pending]);
       if (write && !await write) {
         if (current()) await finish({ status: "failed", error: { requestId, code: "UNAVAILABLE", message: "질문을 저장하지 못했어요. 저장 공간을 확인하고 다시 시도해 주세요.", retryable: true } });
         return;
       }
       if (!current()) return;
+      const send = (contextIds?: string[]) => {
+        cancellation.sent = true;
+        return showSamples
+          ? requestSampleTurn({ requestId, text }, { signal: controller.signal, fail })
+          : requestTurn({ requestId, text }, controller.signal, session, contextIds);
+      };
+      let dispatched: ReturnType<typeof send> | undefined;
       if (owner) {
-        // A durable write may report completion after a different tab has cleared it.
-        // Read the cutoff directly so dispatch does not depend on list refresh or tab events.
-        const observed = await readArchiveDeletionState();
-        if (!current()) return;
-        const archive = applyDeletionState(observed);
-        if (!current()) return;
-        const access = transcriptArchiveAccess(owner, archive);
-        if (access.kind === "expired" ||
-            (access.kind === "trim" && !turnSurvives(order === undefined ? undefined : owner.receipts.get(order)?.order, access.through))) return;
+        // Decide which exchanges the model can see at dispatch, even when a tab
+        // missed the clear notification or a previous archive read finished late.
+        await readArchiveDeletionState((state, row) => {
+          if (!current()) return;
+          const archive = applyDeletionState(state);
+          if (!current()) return;
+          const access = transcriptArchiveAccess(owner, archive);
+          const through = access.kind === "trim" ? access.through : undefined;
+          if (access.kind === "expired" || (through !== undefined &&
+              !turnSurvives(order === undefined ? undefined : owner.receipts.get(order)?.order, through))) return;
+          dispatched = send(previewContextAnswerIds(row?.turns ?? [], through));
+          // The transport may reject before the read transaction's completion event.
+          void dispatched.catch(() => {});
+        }, owner.id).catch(error => {
+          // Once sent, only the transport result can settle this question.
+          if (!dispatched) throw error;
+        });
+      } else {
+        dispatched = send();
       }
-      cancellation.sent = true;
-      const response = showSamples
-        ? await requestSampleTurn({ requestId, text }, { signal: controller.signal, fail })
-        : await requestTurn({ requestId, text }, controller.signal, session);
+      if (!dispatched) return;
+      const response = await dispatched;
       if (!current()) return;
       if (response.status === "approved") {
         await finish({ answer: response.answer, status: "answered" });
@@ -532,6 +590,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   function clearPreviewTranscript() {
     previewTranscript.current = null;
     turnPublications.current.clear();
+    setNotice(current => current === archiveConfirmationUnavailable ? "" : current);
     setVisibleOrders(null);
     cancelAnswer();
     stopFixedAnswerSpeech();
@@ -563,6 +622,12 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       }
     }
     deletionState.current = state;
+    if (archiveSnapshot.current && obsoleteArchiveSnapshot(archiveSnapshot.current)) {
+      archiveSnapshot.current = null;
+      setSavedChats([]);
+      setSelectedChat(null);
+      setArchiveListStatus("unavailable");
+    }
     setDeletionsPending(state.pendingDeletions.length > 0);
     const active = previewTranscript.current;
     if (active) {
@@ -696,9 +761,10 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   async function refreshArchiveList() {
     const read = Symbol();
     archiveListRead.current = read;
-    const awaitingRead = [...turnPublications.current].filter(([, entry]) => entry.awaitingArchiveRead);
-    const publishVerifiedTurns = () => {
-      for (const [channel, entry] of awaitingRead) publishTurn(channel, entry);
+    const publishWaiting = () => {
+      for (const [channel, entry] of turnPublications.current) {
+        if (entry.awaitingArchiveRead) publishTurn(channel, entry);
+      }
     };
     const active = document.activeElement;
     const dialog = active?.closest<HTMLDialogElement>("dialog.history-drawer");
@@ -707,23 +773,38 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     }
     setArchiveListStatus("loading");
     try {
-      const state = await readArchive();
-      if (!archiveListRead.current) return;
-      if (state.readOnlyWithoutInstance && read !== archiveListRead.current) return;
-      applyArchiveSnapshot(state);
-      if (read !== archiveListRead.current) return;
-      publishVerifiedTurns();
-      setArchiveListStatus("ready");
+      // A completed rows read can be delivered after a delete. Validate its
+      // generation at publication, and acquire fresh rows once if the cutoff moved.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const rows = await readArchive();
+        if (read !== archiveListRead.current) return;
+        let accepted = false;
+        await readArchiveDeletionState(current => {
+          if (read !== archiveListRead.current) return;
+          if (rows.generation !== current.generation || rows.instanceId !== current.instanceId) {
+            applyDeletionState(current);
+            return;
+          }
+          if (obsoleteArchiveSnapshot(rows)) return;
+          applyArchiveSnapshot(rows);
+          applyDeletionState(current);
+          publishWaiting();
+          setArchiveListStatus("ready");
+          accepted = true;
+        });
+        if (accepted || read !== archiveListRead.current) return;
+      }
+      throw new Error("Archive changed during both list reads");
     } catch {
       if (read !== archiveListRead.current) return;
       setSelectedChat(null);
       setArchiveListStatus("unavailable");
       try {
-        const state = await readArchiveDeletionState();
-        if (read === archiveListRead.current) {
-          applyDeletionState(state);
-          publishVerifiedTurns();
-        }
+        await readArchiveDeletionState(current => {
+          if (read !== archiveListRead.current) return;
+          applyDeletionState(current);
+          publishWaiting();
+        });
       } catch { /* Keep the last known receipt until storage can confirm completion. */ }
     }
   }
@@ -775,12 +856,12 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     return latest;
   }
 
-  async function finishDeletion(receipts: ArchiveDeletion[]) {
+  async function finishDeletion(receipts: ArchiveDeletion[], verifyBeforeDelete = false) {
     const uncertainMirrors = new Set<string>();
     for (const receipt of receipts) {
       if (receipt.serverPending && receipt.target) {
         try {
-          await deletePreviewSession(receipt.target);
+          await deletePreviewSession(receipt.target, { verifyBeforeDelete });
           await finishArchiveServerDeletion(receipt.id);
           notifyPreview("session");
         } catch { /* Keep the persisted receipt so a retry targets only this session. */ }
@@ -826,7 +907,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       const originalIsMissing = originalClick !== null && !originalWasPersisted &&
         current.completedDeletionId !== originalClick &&
         !pending.some(({ id }) => id === originalClick);
-      const result = await finishDeletion(pending);
+      const result = await finishDeletion(pending, true);
       if (originalIsMissing) setNotice("저장된 삭제 요청을 찾지 못했어요. 이전 대화에서 기록을 확인해 주세요.");
       else if (result === "unverified") setNotice("이전 버전의 기록 사본이 언제 저장됐는지 확인할 수 없어 보존했어요.");
       else setNotice(result === "done" ? "대화 기록 삭제를 마쳤어요." : "삭제 정리가 아직 남아 있어요. 잠시 뒤 다시 시도해 주세요.");
@@ -1233,14 +1314,8 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     if (questionMode === "voice") {
       const fixedTurn = makeFixedTurn(text);
       if (fixedTurn) {
-        cancelAudio.current?.();
         const closing = voiceStop.current?.();
-        const order = nextOrder.current++;
-        setHistoryState(items => [...items, { ...fixedTurn, order, turnId: browserUuid() }], [order]);
-        setQuestion("");
-        setSourceOpen(false);
-        setNotice("");
-        readFixedAnswerAloud(fixedTurn.answer?.text ?? "");
+        if (await acceptFixedQuestion(fixedTurn, nextOrder.current++)) readFixedAnswerAloud(fixedTurn.answer?.text ?? "");
         await closing;
         return;
       }
@@ -1299,13 +1374,33 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     ...voiceLines.map((line, index) => ({ kind: "voice" as const, order: line.order, line, index })),
   ].filter(entry => !visibleOrders || visibleOrders.has(entry.order))
     .sort((a, b) => a.order - b.order);
+  const lastVisibleTurn = orderedTranscript.findLast(entry => entry.kind === "turn");
+  // The pending question can disappear while its request is still cancellable.
+  useLayoutEffect(() => {
+    const previous = focusedCancelButton.current;
+    if (!previous || previous.isConnected) return;
+    if (!started || starting || sessionExpired || document.activeElement !== document.body) {
+      focusedCancelButton.current = null;
+      return;
+    }
+    const target = cancelButton.current ?? input.current;
+    if (!target || target.disabled) return;
+    focusedCancelButton.current = null;
+    target.focus({ preventScroll: true });
+  });
   const cancellableAnswer = answerCancellation.current;
   const answerProgress = <div className="answer-bubble" role="status" aria-live="polite" aria-atomic="true">
     <p>{answerPhase === "saving" ? "문답을 정리하고 있단다." : <>잠시만 기다려 주겠느냐?<br />답변을 준비하고 있단다.</>}</p>
     <span className="typing-dots" aria-hidden="true"><i /><i /><i /></span>
-    {answerPhase === "waiting" && <button type="button" className="outline-button" onClick={() => {
-      if (cancellableAnswer && answerCancellation.current === cancellableAnswer) cancelAnswer();
-    }}>답변 취소</button>}
+    {answerPhase === "waiting" && <button ref={cancelButton} type="button" className="outline-button"
+      onFocus={event => { focusedCancelButton.current = event.currentTarget; }}
+      onBlur={event => { if (event.relatedTarget) focusedCancelButton.current = null; }}
+      onClick={() => {
+        if (cancellableAnswer && answerCancellation.current === cancellableAnswer) {
+          focusedCancelButton.current = cancelButton.current;
+          cancelAnswer();
+        }
+      }}>답변 취소</button>}
   </div>;
   const previewUpdateDialog = previewUpdateMessage && (
     <Overlay titleId="preview-update-title" className="reset-modal" onClose={() => {}} dismissible={false}>
@@ -1398,7 +1493,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
                 {item.status === "loading" && loading && answerProgress}
                 {item.status === "failed" && <div className="answer-bubble error-bubble" role="alert"><p>{item.error?.message ?? "답변을 가져오지 못했어요. 다시 시도해 주세요."}</p><div className="recovery-actions"><button className="primary-button" disabled={loading || starting || sessionExpired || item.error?.retryable === false} onClick={() => retry(index)}>다시 시도</button><button className="outline-button" disabled={loading || starting || sessionExpired} onClick={() => selectQuestion(item.question)}>질문 수정하기</button></div></div>}
                 {item.status === "cancelled" && <div className="answer-bubble cancelled-bubble"><p>답변 준비를 멈췄어요.</p></div>}
-                {item.status === "answered" && index === history.length - 1 && !loading && !sessionExpired && <>
+                {item.status === "answered" && entry === lastVisibleTurn && !loading && !sessionExpired && <>
                 {!item.fixed && <div className="answer-actions">{!showSamples && item.answer?.answerId ? <ChatAnswerAudio key={item.answer.answerId} answerId={item.answer.answerId} binding={binding.current} speed={speed} autoPlay={autoListen} disabled={voiceBusy || sessionExpired || (!previewSessions && starting) || (voiceModeEnabled && questionMode === "voice")} startBlocked={previewSessions && starting} cancelRef={cancelAudio} onSessionExpired={expireVoiceSession} icon={<Icon name="speaker" />} /> : <button className="primary-button listen-button" onClick={() => setNotice("예시 대화에서는 답변 듣기를 사용할 수 없어요.")}><Icon name="speaker" />답변 듣기</button>}<div className="speed-control"><span id="speed-label">재생 속도</span><div role="group" aria-labelledby="speed-label">{[0.8, 1, 1.2].map((value) => <button key={value} aria-pressed={speed === value} onClick={() => setSpeed(value)}>{value}배</button>)}</div></div></div>}
                 <div className="source-card" ref={sourceCard}><button className="source-toggle" aria-expanded={sourceOpen} aria-controls="answer-sources" onClick={() => setSourceOpen(!sourceOpen)}><Icon name="document" /><span>이 이야기의 출처 보기</span><Icon name="chevron" /></button>{sourceOpen && <div id="answer-sources">{item.answer?.sources.length ? <ul>{item.answer.sources.map((source) => <li key={source.id}><strong>{source.title}</strong><p>{source.institution}</p>{/^https?:\/\//i.test(source.url) && <a href={source.url} target="_blank" rel="noopener noreferrer">원문 보기</a>}</li>)}</ul> : <p>이 답변에는 연결된 출처가 없어요.</p>}</div>}</div>
                 </>}
@@ -1559,13 +1654,6 @@ function Scene({ intro = false }: { intro?: boolean }) {
 
 function ChatIcon() { return <Image className="chat-icon" src={appPath("/images/icon-chat.png")} alt="" width={36} height={36} />; }
 function Avatar({ student = false }: { student?: boolean }) { return <Image className="avatar" src={appPath(`/images/avatar-${student ? "student" : "sejong"}.png`)} alt="" width={48} height={48} />; }
-
-function getHistoryAnswer(item: Conversation) {
-  if (item.status === "answered") return item.answer?.text ?? "";
-  if (item.status === "failed") return item.error?.message ?? "지금은 답변을 가져오지 못했어요.";
-  if (item.status === "loading") return "이 질문의 답변은 아직 보관되지 않았어요.";
-  return "답변 준비를 멈췄어요.";
-}
 
 // Native dialog supplies focus trapping, Escape dismissal, and modal semantics.
 function Overlay({ children, titleId, className, onClose, dismissible = true }: { children: ReactNode; titleId: string; className: string; onClose: () => void; dismissible?: boolean }) {
