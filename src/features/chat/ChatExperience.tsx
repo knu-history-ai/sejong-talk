@@ -1,6 +1,7 @@
 "use client";
 
 import Image from "next/image";
+import type { TurnResponse } from "@/contracts";
 import { appPath, APP_SESSION_CHANGE_KEY } from "../../lib/app-scope";
 import { browserUuid } from "../../lib/browser-uuid";
 import { requestSampleTurn } from "./sample-turn";
@@ -139,7 +140,11 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   async function checkpoint(owner: PreviewTranscript, changedOrders: number[], channel: "text" | "voice", publish: () => void): Promise<boolean> {
     const entry = { awaitingArchiveRead: false, publish };
     turnPublications.current.set(channel, entry);
-    markTurnActivity(owner, changedOrders);
+    if (changedOrders.length) {
+      const state = deletionState.current;
+      const access = state && transcriptArchiveAccess(owner, state);
+      markTurnActivity(owner, changedOrders, access?.kind === "trim" ? access.through : undefined);
+    }
     const revision = archiveSnapshot.current?.revision ?? -1;
     let snapshot: ArchiveSnapshot | undefined;
     try {
@@ -466,11 +471,10 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
           ? requestSampleTurn({ requestId, text }, { signal: controller.signal, fail })
           : requestTurn({ requestId, text }, controller.signal, session, contextIds);
       };
-      let dispatched: ReturnType<typeof send> | undefined;
-      if (owner) {
-        // Decide which exchanges the model can see at dispatch, even when a tab
-        // missed the clear notification or a previous archive read finished late.
-        await readArchiveDeletionState((state, row) => {
+      const response = owner ? await new Promise<TurnResponse | undefined>((resolve, reject) => {
+        // Dispatch with the context from the active read transaction. Once sent,
+        // handle the reply immediately; its order is independent of IDB oncomplete.
+        void readArchiveDeletionState((state, row) => {
           if (!current()) return;
           const archive = applyDeletionState(state);
           if (!current()) return;
@@ -478,19 +482,10 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
           const through = access.kind === "trim" ? access.through : undefined;
           if (access.kind === "expired" || (through !== undefined &&
               !turnSurvives(order === undefined ? undefined : owner.receipts.get(order)?.order, through))) return;
-          dispatched = send(previewContextAnswerIds(row?.turns ?? [], through));
-          // The transport may reject before the read transaction's completion event.
-          void dispatched.catch(() => {});
-        }, owner.id).catch(error => {
-          // Once sent, only the transport result can settle this question.
-          if (!dispatched) throw error;
-        });
-      } else {
-        dispatched = send();
-      }
-      if (!dispatched) return;
-      const response = await dispatched;
-      if (!current()) return;
+          resolve(send(previewContextAnswerIds(row?.turns ?? [], through)));
+        }, owner.id).then(() => resolve(undefined), reject); // Settles an unsent question only.
+      }) : await send();
+      if (!response || !current()) return;
       if (response.status === "approved") {
         await finish({ answer: response.answer, status: "answered" });
       } else if (response.status === "failed") {

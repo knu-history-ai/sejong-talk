@@ -14,7 +14,9 @@ export type PreviewTranscript = {
 };
 
 /** Capture the turn's place relative to deletes at the time of the event, before waiting on any other write. */
-export function markTurnActivity(transcript: PreviewTranscript, orders: readonly number[]) {
+export function markTurnActivity(
+  transcript: PreviewTranscript, orders: readonly number[], knownOrderAtDelivery = transcript.start.order,
+) {
   if (!orders.length) return Promise.resolve(true);
   const observed = observeArchiveOrder().then(position => {
     if (position?.instanceId !== transcript.start.instanceId) throw new Error("Browser archive changed");
@@ -22,9 +24,9 @@ export function markTurnActivity(transcript: PreviewTranscript, orders: readonly
   });
   for (const order of orders) {
     const prior = transcript.receipts.get(order);
-    // If this read failed, the preceding event (or the transcript start) is a
-    // conservative lower bound. Never give a late retry a newer delete position.
-    const ready = observed.catch(() => prior?.ready ?? transcript.start.order);
+    // A clear already observed by this transcript precedes this event, even if
+    // the question predates it. A later clear must never advance this fallback.
+    const ready = observed.catch(async () => Math.max(knownOrderAtDelivery, await prior?.ready ?? transcript.start.order));
     const receipt: TurnReceipt = { ready };
     transcript.receipts.set(order, receipt);
     void ready.then(value => { receipt.order = value; }, () => {});
