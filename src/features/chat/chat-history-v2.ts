@@ -27,6 +27,7 @@ export type ArchiveSnapshot = {
   revision: number;
   skipped: number;
   pendingDeletions: ArchiveDeletion[];
+  completedDeletionId?: string;
   readOnlyWithoutInstance?: boolean;
   clearedThrough?: number;
   previousGeneration?: string;
@@ -44,7 +45,8 @@ export type ArchiveDeletion = {
   generation: string;
 };
 export type ArchiveDeletionState = Pick<ArchiveSnapshot,
-  typeof archiveObservation | "instanceId" | "generation" | "revision" | "pendingDeletions">;
+  typeof archiveObservation | "instanceId" | "generation" | "revision" | "pendingDeletions" | "completedDeletionId" |
+  "clearedThrough" | "previousGeneration" | "clearedSessionId" | "clearedSessionStart" | "survivingStarts">;
 
 /** Compare when IndexedDB supplied the data, even if a completion callback arrives late. */
 export function archiveObservationPredates(candidate: ArchiveDeletionState, current: ArchiveDeletionState): boolean {
@@ -598,6 +600,7 @@ function snapshot(meta: ArchiveMeta, chats: SavedChat[], skipped = meta.migratio
     [archiveObservation]: ++lastArchiveObservation,
     chats, generation: meta.generation, revision: meta.revision, skipped, pendingDeletions: meta.pendingDeletions,
     ...cutoffSnapshot(cutoff),
+    ...(cutoff?.completedReservation ? { completedDeletionId: cutoff.completedReservation.id } : {}),
     ...(cutoff?.survivingStarts ? { survivingStarts: cutoff.survivingStarts } : {}),
     ...(instanceId ? { instanceId } : {}),
   };
@@ -800,15 +803,21 @@ export async function readArchiveDeletionState(): Promise<ArchiveDeletionState> 
     const store = tx.objectStore(META);
     const archive = store.get(ARCHIVE);
     const order = store.get(ARCHIVE_ORDER);
+    const cutoffRequest = store.get(CLEAR_CUTOFF);
     let observed: number;
-    order.onsuccess = () => { observed = ++lastArchiveObservation; };
+    cutoffRequest.onsuccess = () => { observed = ++lastArchiveObservation; };
     tx.oncomplete = () => {
       try {
         const meta = readMeta(archive.result);
         if (!meta) throw new Error("Browser archive metadata is missing");
+        const instanceId = order.result?.instanceId;
+        const cutoff = matchingClearCutoff(cutoffRequest.result, meta.generation, instanceId);
         resolve({
           [archiveObservation]: observed,
-          instanceId: order.result?.instanceId, generation: meta.generation,
+          ...cutoffSnapshot(cutoff),
+          ...(cutoff?.completedReservation ? { completedDeletionId: cutoff.completedReservation.id } : {}),
+          ...(cutoff?.survivingStarts ? { survivingStarts: cutoff.survivingStarts } : {}),
+          instanceId, generation: meta.generation,
           revision: meta.revision, pendingDeletions: meta.pendingDeletions,
         });
       } catch (error) { reject(error); }

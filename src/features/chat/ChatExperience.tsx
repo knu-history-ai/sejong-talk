@@ -8,7 +8,7 @@ import { CHAT_CLEAR_EVENT_KEY, CHAT_HISTORY_KEY, clearAllSavedChats, mergeConver
 import { markTurnActivity, persistPreviewTranscript, useArchiveTurnVisibility, type PreviewTranscript } from "./use-preview-history";
 import { ChatVoiceButton } from "../voice-input/chat-voice-button";
 import {
-  abandonArchiveDeletion, archiveAccepts, archiveObservationPredates, archiveSessionBoundary, beginArchiveDeletion, finishArchiveLegacyDeletion, finishArchiveServerDeletion, LegacyArchiveMarkerUnverifiedError, prepareArchiveForStart, readArchive, readArchiveDeletionState, readReservedArchiveDeletion, reserveArchiveDeletion,
+  abandonArchiveDeletion, archiveAccepts, archiveObservationPredates, archiveSessionBoundary, beginArchiveDeletion, finishArchiveLegacyDeletion, finishArchiveServerDeletion, LegacyArchiveMarkerUnverifiedError, prepareArchiveForStart, readArchive, readArchiveDeletionState, readReservedArchiveDeletion, reserveArchiveDeletion, turnSurvives,
   type ArchiveDeletion, type ArchiveDeletionState, type ArchivePosition, type ArchiveSnapshot,
 } from "./chat-history-v2";
 import { archiveChangeKey, createPreviewStarter, deletePreviewSession, isPreviewSessionExpired, isPreviewUpdateRequired, notifyPreview, previewChannel, previewSessions, readDeletionPointer, storeDeletionPointer, type SessionBinding } from "./session-v2";
@@ -126,7 +126,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     try {
       const revision = archiveSnapshot.current?.revision ?? -1;
       const snapshot = await persistPreviewTranscript(owner, historyRef.current, voiceLinesRef.current);
-      if (previewTranscript.current === owner) applyArchiveSnapshot(snapshot);
+      if (previewTranscript.current === owner && !obsoleteArchiveSnapshot(snapshot)) applyArchiveSnapshot(snapshot);
       if (snapshot.revision > revision) notifyPreview("turn");
       return true;
     } catch {
@@ -383,6 +383,12 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
         return;
       }
       if (!current()) return;
+      const archive = deletionState.current;
+      if (owner && archive) {
+        const access = transcriptArchiveAccess(owner, archive);
+        if (access.kind === "expired" ||
+            (access.kind === "trim" && !turnSurvives(order === undefined ? undefined : owner.receipts.get(order)?.order, access.through))) return;
+      }
       const response = showSamples
         ? await requestSampleTurn({ requestId, text }, { signal: controller.signal, fail })
         : await requestTurn({ requestId, text }, controller.signal, session);
@@ -503,37 +509,52 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   function applyDeletionState(state: ArchiveDeletionState) {
     const previous = deletionState.current;
     if (previous) {
-      if (state.instanceId && retiredArchiveInstances.current.has(state.instanceId)) return previous;
-      if (archiveObservationPredates(state, previous)) return previous;
+      if ((state.instanceId && retiredArchiveInstances.current.has(state.instanceId)) ||
+          archiveObservationPredates(state, previous)) return previous;
       if (previous.instanceId && previous.instanceId !== state.instanceId) {
-        // An older client can initialize a replacement before allocating an ID.
-        // Only its freshly initialized, empty deletion state can retire the old ID.
-        if (!state.instanceId && (state.generation === previous.generation ||
-            state.revision !== 0 || state.pendingDeletions.length !== 0)) return previous;
+        // An older client can keep rows after initializing a replacement but cannot
+        // provide a valid server deletion receipt until it allocates an order ID.
+        if (!state.instanceId && (state.generation === previous.generation || state.pendingDeletions.some(receipt => receipt.serverPending))) return previous;
         retiredArchiveInstances.current.add(previous.instanceId);
       }
     }
     deletionState.current = state;
     setDeletionsPending(state.pendingDeletions.length > 0);
+    const active = previewTranscript.current;
+    if (active) {
+      const access = transcriptArchiveAccess(active, state);
+      if (access.kind === "trim") applyTurnCutoff(active, access.through);
+      if (access.kind === "expired") {
+        clearPreviewTranscript();
+        setSessionExpired(true);
+      }
+    }
     return state;
+  }
+
+  function transcriptArchiveAccess(transcript: PreviewTranscript, state: ArchiveDeletionState) {
+    return archiveSessionBoundary(state, transcript.archiveGeneration, transcript.start, transcript.id, transcript.previousSessionId);
+  }
+
+  function obsoleteArchiveSnapshot(candidate: ArchiveDeletionState) {
+    const latest = deletionState.current;
+    return Boolean((candidate.instanceId && retiredArchiveInstances.current.has(candidate.instanceId)) ||
+      (latest && archiveObservationPredates(candidate, latest) &&
+        (candidate.instanceId !== latest.instanceId || candidate.generation !== latest.generation)));
   }
 
   function applyArchiveSnapshot(candidate: ArchiveSnapshot): ArchiveSnapshot {
     const previous = archiveSnapshot.current;
     const latestDeletionState = deletionState.current;
-    if ((candidate.instanceId && retiredArchiveInstances.current.has(candidate.instanceId)) ||
-        (latestDeletionState && archiveObservationPredates(candidate, latestDeletionState) &&
-          (candidate.instanceId !== latestDeletionState.instanceId || candidate.generation !== latestDeletionState.generation))) {
-      // A completed save can return after a clear has already published its
-      // successor snapshot. Keep that snapshot without turning the save into an error.
+    if (obsoleteArchiveSnapshot(candidate)) {
       if (previous && latestDeletionState && previous.instanceId === latestDeletionState.instanceId &&
           previous.generation === latestDeletionState.generation) return previous;
       throw new Error("Browser archive changed after this snapshot was read");
     }
-    // A quota fallback can display legacy rows on first load but cannot replace
-    // a verified archive identity, especially when its read resolves after a clear.
-    if (candidate.readOnlyWithoutInstance && (previous?.instanceId || latestDeletionState?.instanceId) &&
-        (latestDeletionState?.instanceId || latestDeletionState?.generation !== candidate.generation)) {
+    // A newer read can display an older-format replacement under quota. A missing ID
+    // within the same generation or a server cleanup without an ID is inconsistent.
+    if (candidate.readOnlyWithoutInstance && latestDeletionState?.instanceId &&
+        (candidate.generation === latestDeletionState.generation || candidate.pendingDeletions.some(receipt => receipt.serverPending))) {
       throw new Error("Browser archive identity has not been verified");
     }
     if (previous) {
@@ -560,15 +581,6 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
         setDeleteError(archiveAlreadyCleared);
       }
     }
-    const active = previewTranscript.current;
-    if (active) {
-      const access = archiveSessionBoundary(candidate, active.archiveGeneration, active.start, active.id, active.previousSessionId);
-      if (access.kind === "trim") applyTurnCutoff(active, access.through);
-      if (access.kind === "expired") {
-        clearPreviewTranscript();
-        setSessionExpired(true);
-      }
-    }
     return candidate;
   }
 
@@ -580,7 +592,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     try {
       const before = archiveSnapshot.current;
       const state = await persistPreviewTranscript(transcript, currentHistory, currentVoice);
-      applyArchiveSnapshot(state);
+      if (!obsoleteArchiveSnapshot(state)) applyArchiveSnapshot(state);
       if (state.chats.some(chat => chat.id === transcript.id) && state.revision > (before?.revision ?? -1)) {
         notifyPreview("archive");
       }
@@ -743,14 +755,14 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     finishingDeletionRef.current = true;
     setFinishingDeletion(true);
     try {
-      let deletionWasPersisted = requestedIds.size > 0;
+      let originalWasPersisted = originalClick !== null && requestedIds.has(originalClick);
       if (originalClick) {
         const reserved = await readReservedArchiveDeletion(originalClick);
         if (reserved) {
           const state = await beginArchiveDeletion(reserved.expectedGeneration, reserved.target, reserved.id, reserved.position, reserved.targetStart);
           applyArchiveSnapshot(state);
           if (state.deletion) {
-            deletionWasPersisted = true;
+            originalWasPersisted = true;
             notifyPreview("archive");
           }
         }
@@ -759,12 +771,12 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       }
       const current = await readCurrentDeletionState();
       const pending = current.pendingDeletions.filter(({ id }) => requestedIds.has(id));
-      if (!deletionWasPersisted && pending.length === 0) {
-        setNotice("저장된 삭제 요청을 찾지 못했어요. 이전 대화에서 기록을 확인해 주세요.");
-        return;
-      }
+      const originalIsMissing = originalClick !== null && !originalWasPersisted &&
+        current.completedDeletionId !== originalClick &&
+        !pending.some(({ id }) => id === originalClick);
       const result = await finishDeletion(pending);
-      if (result === "unverified") setNotice("이전 버전의 기록 사본이 언제 저장됐는지 확인할 수 없어 보존했어요.");
+      if (originalIsMissing) setNotice("저장된 삭제 요청을 찾지 못했어요. 이전 대화에서 기록을 확인해 주세요.");
+      else if (result === "unverified") setNotice("이전 버전의 기록 사본이 언제 저장됐는지 확인할 수 없어 보존했어요.");
       else setNotice(result === "done" ? "대화 기록 삭제를 마쳤어요." : "삭제 정리가 아직 남아 있어요. 잠시 뒤 다시 시도해 주세요.");
     } catch {
       setNotice("삭제 상태를 확인하지 못했어요. 잠시 뒤 다시 시도해 주세요.");
