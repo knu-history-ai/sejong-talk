@@ -621,8 +621,11 @@ function archiveSnapshot(operation?: ArchiveWrite, database?: IDBDatabase): Prom
     const reservations = operation?.kind === "begin-deletion" ? metaStore.get(DELETE_RESERVATIONS) : undefined;
     read(chatStore.getAll(), (storedRows: unknown[]) => {
       let meta = readMeta(metaRequest.result);
-      const order = orderRequest.result as ArchivePosition | undefined;
-      const instanceId = order?.instanceId;
+      const storedOrder = orderRequest.result as ArchivePosition | undefined;
+      const order = storedOrder ?? { instanceId: browserUuid(), order: 0 };
+      // An empty replacement has its own identity before any new chat allocates an order.
+      if (!storedOrder) metaStore.put(order, ARCHIVE_ORDER);
+      const instanceId = order.instanceId;
       const currentCutoff = matchingClearCutoff(cutoffRequest.result, meta?.generation, instanceId);
       const cutoff = currentCutoff?.position;
       const intent = operation?.kind === "begin-deletion" ? operation : undefined;
@@ -638,7 +641,7 @@ function archiveSnapshot(operation?: ArchiveWrite, database?: IDBDatabase): Prom
         (!intent.id || intent.id !== currentCutoff?.completedReservation?.id) &&
         (!confirmation?.deletionId || confirmation.deletionId === reservation?.id) &&
         (!confirmation || (confirmation.instanceId === instanceId && Number.isSafeInteger(confirmation.order) &&
-          confirmation.order > (cutoff?.order ?? 0) && order && confirmation.order <= order.order));
+          confirmation.order > (cutoff?.order ?? 0) && confirmation.order <= order.order));
       if (operation?.kind === "compat-clear" || (matches && !existingDeletion)) {
         const cleared = beginDeletion(meta, intent?.target ?? null, intent?.id ?? browserUuid());
         const newCutoff: ClearCutoff | undefined = confirmation && {

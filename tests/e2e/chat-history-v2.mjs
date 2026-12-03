@@ -103,7 +103,8 @@ test("failed migration rolls back IndexedDB writes and retains the legacy source
       let failure;
       try {
         IDBObjectStore.prototype.put = function (...args) {
-          if (this.name === "meta") throw new Error("forced migration failure");
+          // Abort after migration has queued the rows and the initial order.
+          if (this.name === "meta" && args[1] === "archive") throw new Error("forced migration failure");
           return put.apply(this, args);
         };
         await archive.readArchive();

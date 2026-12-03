@@ -91,6 +91,8 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   const [savedChats, setSavedChats] = useState<SavedChat[]>([]);
   const [selectedChat, setSelectedChat] = useState<SavedChat | null>(null);
   const [archiveError, setArchiveError] = useState("");
+  const [archiveListError, setArchiveListError] = useState("");
+  const [deleteError, setDeleteError] = useState("");
   const [skippedArchiveRecords, setSkippedArchiveRecords] = useState(false);
   const [deleteConfirm, setDeleteConfirm] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -538,7 +540,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       forgetDeleteClick(intent.id);
       if (!candidate.pendingDeletions.some(deletion => deletion.id === intent.id)) {
         setSelectedChat(null);
-        setArchiveError(archiveAlreadyCleared);
+        setDeleteError(archiveAlreadyCleared);
       }
     }
     const active = previewTranscript.current;
@@ -585,17 +587,12 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     const intent = deleteIntent.current;
     deleteIntent.current = null;
     setDeleteConfirm(false);
+    setDeleteError("");
     if (intent) forgetDeleteClick(intent.id);
     if (intent?.confirmation) {
       // A reservation alone cannot delete records. A later successful clear also removes it.
       void abandonArchiveDeletion(intent.archiveGeneration, intent.id).catch(() => {});
     }
-  }
-
-  function cancelDeleteConfirmation() {
-    if (startingRef.current) return;
-    dismissDeleteIntent();
-    setArchiveError("");
   }
 
   function closeSavedChats() {
@@ -653,13 +650,14 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     dismissDeleteIntent();
     setSelectedChat(null);
     setArchiveError("");
+    setArchiveListError("");
     if (previewSessions) {
       setHistoryOpen(true);
       void refreshArchiveList();
       return;
     }
     try { setSavedChats(readSavedChats(window.localStorage)); }
-    catch { setSavedChats([]); setArchiveError("이 브라우저의 이전 대화를 읽지 못했어요."); }
+    catch { setSavedChats([]); setArchiveListError("이 브라우저의 이전 대화를 읽지 못했어요."); }
     setHistoryOpen(true);
   }
 
@@ -667,7 +665,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     if (previewSessions) {
       const current = archiveSnapshot.current;
       if (!current) {
-        setArchiveError("기록 목록을 먼저 불러온 뒤 다시 시도해 주세요.");
+        setDeleteError("기록 목록을 먼저 불러온 뒤 다시 시도해 주세요.");
         return;
       }
       deleteIntent.current = { id: browserUuid(), archiveGeneration: current.generation, target: binding.current, targetStart: previewTranscript.current?.start };
@@ -754,7 +752,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     startingRef.current = true;
     setStarting(true);
     setDeleting(true);
-    setArchiveError("");
+    setDeleteError("");
     let recordsDeleted = false;
     try {
       // Start shutting down capture independently of whether the archive transaction succeeds.
@@ -769,7 +767,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
         deleteIntent.current = null;
         setDeleteConfirm(false);
         setSelectedChat(null);
-        setArchiveError(archiveAlreadyCleared);
+        setDeleteError(archiveAlreadyCleared);
         await refreshArchiveList();
         return;
       }
@@ -782,7 +780,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       applyArchiveSnapshot(result);
       if (!result.deletion) {
         setSelectedChat(null);
-        setArchiveError(archiveAlreadyCleared);
+        setDeleteError(archiveAlreadyCleared);
         return;
       }
       recordsDeleted = true;
@@ -801,7 +799,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       if (recordsDeleted) setNotice("기록을 삭제했어요. 남은 정리는 ‘삭제 마무리’에서 다시 시도할 수 있어요.");
       else if (deleteIntent.current === intent) {
         if (intent.confirmation) setUnfinishedClick(intent.id);
-        setArchiveError("삭제를 완료하지 못했어요. 저장 상태를 확인하고 다시 시도해 주세요.");
+        setDeleteError("삭제를 완료하지 못했어요. 저장 상태를 확인하고 다시 시도해 주세요.");
       }
     } finally {
       startingRef.current = false;
@@ -823,7 +821,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     startingRef.current = true;
     setStarting(true);
     setDeleting(true);
-    setArchiveError("");
+    setDeleteError("");
     const sessionToDelete = sessionIdRef.current;
     const sessionMarkerBeforeDelete = readSessionChangeMarker();
     try {
@@ -834,6 +832,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       try {
         chatClearToken.current = clearAllSavedChats(window.localStorage, browserUuid());
         storageCleared = true;
+        setArchiveListError("");
       } catch {
         // Even if localStorage is full, still revoke the server session below.
       }
@@ -866,14 +865,14 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       if (sessionToDelete && !sessionChanged) {
         try { await deleteChatSession(sessionToDelete); }
         catch {
-          setArchiveError(storageCleared
+          setDeleteError(storageCleared
             ? "브라우저 기록은 삭제했지만 서버 세션 정리에 실패했어요. 전체 삭제를 다시 시도해 주세요."
             : "기록을 삭제하지 못했어요. 브라우저 저장 공간 설정을 확인하고 다시 시도해 주세요.");
           return;
         }
       }
       if (!storageCleared) {
-        setArchiveError("기록을 삭제하지 못했어요. 브라우저 저장 공간 설정을 확인하고 다시 시도해 주세요.");
+        setDeleteError("기록을 삭제하지 못했어요. 브라우저 저장 공간 설정을 확인하고 다시 시도해 주세요.");
         return;
       }
       sessionIdRef.current = null;
@@ -882,7 +881,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       setStarted(false);
       setNotice("모든 대화 기록을 삭제했어요.");
     } catch {
-      setArchiveError("기록을 삭제하지 못했어요. 브라우저 저장 공간 설정을 확인하고 다시 시도해 주세요.");
+      setDeleteError("기록을 삭제하지 못했어요. 브라우저 저장 공간 설정을 확인하고 다시 시도해 주세요.");
     } finally {
       startingRef.current = false;
       setStarting(false);
@@ -1312,11 +1311,11 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
         {deleteConfirm ? <div role="group" aria-label="모든 대화 기록 삭제 확인">
           <strong>모든 대화 기록을 삭제할까요?</strong>
           <p>보관된 기록과 현재 대화를 지우고 진행 중인 답변을 멈춰요. 삭제한 기록은 되돌릴 수 없어요.</p>
-          <div className="recovery-actions"><button className="outline-button" disabled={deleting} onClick={cancelDeleteConfirmation}>취소</button><button className="primary-button" disabled={deleting || starting} onClick={deleteAllChats}>{deleting ? "삭제 중…" : "모두 삭제하기"}</button></div>
+          <div className="recovery-actions"><button className="outline-button" disabled={deleting} onClick={dismissDeleteIntent}>취소</button><button className="primary-button" disabled={deleting || starting} onClick={deleteAllChats}>{deleting ? "삭제 중…" : "모두 삭제하기"}</button></div>
         </div> : <button className="outline-button" data-archive-focus="delete-all" disabled={starting || archiveListStatus !== "ready"} onClick={confirmDeleteAll}>모든 대화 기록 삭제</button>}
       </div>
-      {archiveError && <p role="alert">{archiveError}</p>}
-      {!archiveError && skippedArchiveRecords && archiveListStatus === "ready" && <p role="status">읽을 수 없는 기록을 제외하고 표시했어요.</p>}
+      {(deleteError || archiveListError || archiveError) && <p role="alert">{deleteError || archiveListError || archiveError}</p>}
+      {!deleteError && !archiveError && skippedArchiveRecords && archiveListStatus === "ready" && <p role="status">읽을 수 없는 기록을 제외하고 표시했어요.</p>}
       {archiveListStatus === "loading" ? <p role="status">이전 대화를 불러오는 중이에요.</p> :
         archiveListStatus === "unavailable" ? <div><p role="alert">이전 대화 목록을 불러오지 못했어요.</p><button className="outline-button" data-archive-focus="reload" onClick={() => void refreshArchiveList()}>목록 다시 불러오기</button></div> :
         selectedChat ? <>
@@ -1329,7 +1328,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
             {!!item.answer?.sources.length && <ul>{item.answer.sources.map((source) => <li key={source.id}><strong>{source.title}</strong><span> · {source.institution} </span>{/^https?:\/\//i.test(source.url) && <a data-archive-focus={JSON.stringify([selectedChat.id, item.turnId ?? item.answer?.answerId ?? item.question, source.id])} href={source.url} target="_blank" rel="noopener noreferrer">원문 보기</a>}</li>)}</ul>}
           </div></div>
         </article>)}</div>
-      </> : savedChats.length === 0 ? <div className="empty-history"><ChatIcon /><strong>보관된 대화가 없어요</strong><p>{previewSessions ? "질문을 나누면 이곳에 대화가 보관돼요." : "질문을 나눈 뒤 새 대화를 시작하면 여기에 보관돼요."}</p></div> :
+      </> : savedChats.length === 0 ? !archiveListError && <div className="empty-history"><ChatIcon /><strong>보관된 대화가 없어요</strong><p>{previewSessions ? "질문을 나누면 이곳에 대화가 보관돼요." : "질문을 나눈 뒤 새 대화를 시작하면 여기에 보관돼요."}</p></div> :
         <div className="saved-chat-list">{savedChats.map((chat) => <button key={chat.id} data-archive-focus={`row:${chat.id}`} onClick={() => setSelectedChat(chat)}><strong>{chat.title}</strong><span>{new Date(chat.savedAt).toLocaleString("ko-KR")}</span><small>{chat.turns.length}개 질문{chat.sample ? " · 예시 대화" : ""}</small></button>)}</div>}
     </Overlay>}
     {resetOpen && <Overlay titleId="reset-title" className="reset-modal" onClose={() => setResetOpen(false)}><h2 id="reset-title">지금 대화를 보관하고<br />새 대화를 시작할까요?</h2><p>지금 대화는 이전 대화에 보관돼요.<br />진행 중인 답변은 멈춰요.</p>{archiveError && <p role="alert">{archiveError}</p>}<div className="modal-actions"><button className="outline-button" onClick={() => setResetOpen(false)}>계속 대화하기</button><button className="primary-button" onClick={reset}>새로 시작하기</button></div></Overlay>}

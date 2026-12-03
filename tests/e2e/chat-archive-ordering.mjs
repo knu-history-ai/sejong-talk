@@ -42,7 +42,7 @@ const model = createHttpServer(async (req, res) => {
   } catch { res.writeHead(400); res.end(); }
 });
 
-async function launchFixture(development = false) {
+async function launchFixture(development = false, mount = prefix) {
   const root = fileURLToPath(new URL("../../", import.meta.url));
   const directory = await mkdtemp(join(tmpdir(), "sejong-archive-ordering-"));
   const fixture = { directory };
@@ -57,10 +57,10 @@ async function launchFixture(development = false) {
   const port = probe.address().port;
   await new Promise(resolve => probe.close(resolve));
   const origin = "http://127.0.0.1:" + port;
-  const address = origin + prefix + "/realtime-poc?bargein=off";
+  const address = origin + mount + "/realtime-poc?bargein=off";
   // Keep the two open documents on a single build while API routes are exercised.
   const next = "node_modules/next/dist/bin/next";
-  const env = { PATH: process.env.PATH, APP_ORIGIN: origin, NEXT_PUBLIC_SEJONG_BASE_PATH: prefix,
+  const env = { PATH: process.env.PATH, APP_ORIGIN: origin, NEXT_PUBLIC_SEJONG_BASE_PATH: mount,
     NEXT_TELEMETRY_DISABLED: "1", REALTIME_POC_ENABLED: "1" };
   if (!development) await promisify(execFile)(process.execPath, [next, "build", "--webpack"], { cwd: directory, env, timeout: 120000 });
   const mode = development ? ["dev", "--webpack"] : ["start"];
@@ -2488,4 +2488,108 @@ test("keyboard focus moves to an available archive control if the current one is
   await page.evaluate(() => window.releaseArchiveListResult());
   await row.waitFor();
   assert.ok(await close.evaluate(element => element === document.activeElement), "refresh must preserve focus the user moved");
+}));
+
+for (const listRecovers of [true, false]) {
+  test(`a metadata-only tab drops completed retries after the archive resets (${listRecovers ? "list restored" : "list unavailable"})`, { timeout: 45000 }, () => withContext(async context => {
+    const a = await context.newPage(), b = await context.newPage();
+    const deletes = trackSessionDeletes(context);
+    await open(a);
+    const original = await startWithBinding(a);
+    await askModel(a, original, modelTurns[0]);
+    const drawer = await list(a);
+    await button(drawer, "모든 대화 기록 삭제").click();
+    await a.route("**/api/sessions/current", route => route.abort("failed"), { times: 1 });
+    await button(drawer, "모두 삭제하기").click();
+    await a.getByText(/기록을 삭제했어요\. 남은 정리는/).waitFor();
+    await b.addInitScript(() => {
+      const getAll = IDBObjectStore.prototype.getAll;
+      IDBObjectStore.prototype.getAll = function (...args) {
+        const req = getAll.apply(this, args);
+        if (this.name === "chats" && this.transaction.db.name.endsWith(":sejong-chat-archive-v2")) this.transaction.abort();
+        return req;
+      };
+      window.restoreListReads = () => { IDBObjectStore.prototype.getAll = getAll; };
+    });
+    await open(b);
+    const retry = button(b, "삭제 마무리");
+    await retry.waitFor(); // B learned about the old receipt using the fallback only.
+    await a.evaluate(() => new Promise((resolve, reject) => {
+      const request = indexedDB.deleteDatabase("sejong-preview:/sejong-review:sejong-chat-archive-v2");
+      request.onsuccess = () => resolve();
+      request.onerror = () => reject(request.error);
+    }));
+    // Let the other tab initialize the new database while B still cannot read rows.
+    await observeNextArchiveListRead(a);
+    await a.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await a.waitForFunction(() => window.archiveListRendered);
+    if (listRecovers) await b.evaluate(() => window.restoreListReads());
+    await b.evaluate(() => window.dispatchEvent(new Event("focus")));
+    let stale = false;
+    try { await retry.waitFor({ state: "detached", timeout: 3000 }); }
+    catch { stale = await retry.isVisible(); }
+    if (stale) {
+      await retry.click();
+      await b.getByText("삭제 상태를 확인하지 못했어요. 잠시 뒤 다시 시도해 주세요.", { exact: true }).waitFor();
+    }
+    const state = await b.evaluate(async () => {
+      const read = req => new Promise((resolve, reject) => {
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      const db = await read(indexedDB.open("sejong-preview:/sejong-review:sejong-chat-archive-v2"));
+      try {
+        const meta = db.transaction("meta").objectStore("meta");
+        const archive = await read(meta.get("archive"));
+        return archive.pendingDeletions.length;
+      } finally { db.close(); }
+    });
+    assert.equal(state, 0);
+    assert.deepEqual(deletes, [original]);
+    await reloadHome(b);
+    assert.equal(await retry.count(), 0);
+    assert.equal(stale, false, "successful empty archive read should remove an obsolete retry");
+  }));
+}
+
+test("cancelling a legacy clear preserves an unrelated list error", { timeout: 60000 }, async () => {
+  const legacy = await launchFixture(false, "");
+  const context = await browser.newContext();
+  try {
+    const page = await context.newPage();
+    await open(page, legacy.address);
+    await start(page);
+    await page.evaluate(() => localStorage.setItem("sejong-chat-history-v1", "{"));
+    const drawer = await list(page);
+    const readError = drawer.getByText("이 브라우저의 이전 대화를 읽지 못했어요.", { exact: true });
+    await readError.waitFor();
+    await button(drawer, "모든 대화 기록 삭제").click();
+    await button(drawer, "취소").click();
+    const retained = await readError.isVisible();
+    const raw = await page.evaluate(() => localStorage.getItem("sejong-chat-history-v1"));
+    assert.equal(raw, "{");
+    assert.ok(retained, "cancel must preserve the unrelated read error");
+    assert.equal(await drawer.getByText("보관된 대화가 없어요", { exact: true }).count(), 0);
+    await page.keyboard.press("Escape");
+    await drawer.waitFor({ state: "detached" });
+    await button(page, "새 대화").click();
+    const next = page.getByRole("dialog").filter({ hasText: "지금 대화를 보관하고" });
+    await next.waitFor();
+    assert.equal(await next.getByText("이 브라우저의 이전 대화를 읽지 못했어요.", { exact: true }).count(), 0);
+  } finally { await context.close(); }
+});
+
+test("Escape dismisses a failed-delete message before the next chat prompt", { timeout: 45000 }, () => withContext(async context => {
+  const page = await context.newPage();
+  await open(page);
+  await askModel(page, await startWithBinding(page), modelTurns[0]);
+  const drawer = await list(page);
+  await button(drawer, "모든 대화 기록 삭제").click();
+  await abortConfirmedClear(page, drawer);
+  await page.keyboard.press("Escape");
+  await drawer.waitFor({ state: "detached" });
+  await button(page, "새 대화").click();
+  const next = page.getByRole("dialog").filter({ hasText: "지금 대화를 보관하고" });
+  await next.waitFor();
+  assert.ok(!(await next.getByText(/삭제를 완료하지 못했어요/).isVisible()));
 }));
