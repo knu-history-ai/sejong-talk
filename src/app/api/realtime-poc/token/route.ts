@@ -2,6 +2,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { checkSessionOrigin, getSessionHttpConfig, requireSession, sessionErrorResponse } from "@/server/sessions/http";
 import { isSessionError, type SessionHandle } from "@/server/sessions/store";
 import { getSessionStore } from "@/server/sessions/runtime";
+import { registerVoiceRoom } from "@/server/realtime-poc/timing-access";
 import { TokenRateLimit, issueConversationToken, readTokenConfig } from "@/server/realtime-poc/token";
 
 export const runtime = "nodejs";
@@ -27,7 +28,8 @@ export async function POST(request: NextRequest) {
   state.sejongRealtimeTokenLimit ??= new TokenRateLimit(config.perMinute);
   const result = await issueConversationToken(config, state.sejongRealtimeTokenLimit);
   try {
-    session?.assertActive();
+    const active = session?.assertActive();
+    if (active && result.ok && process.env.TEAM_VOICE_TIMING === "1") registerVoiceRoom(result.body.token, active.sessionId);
     return NextResponse.json(result.body, { status: result.status, headers });
   } catch (error) {
     return sessionErrorResponse(error);

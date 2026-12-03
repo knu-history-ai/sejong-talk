@@ -66,6 +66,7 @@ export function useSpeechEngineVoice(
         isSecureContext: window.isSecureContext,
         fetchImpl: fetch.bind(window),
         binding: expected,
+        measureTurns: process.env.NEXT_PUBLIC_SEJONG_BASE_PATH === "/sejong-review",
         startSession,
       });
     } finally {
