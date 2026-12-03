@@ -520,6 +520,11 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
 
   function applyArchiveSnapshot(candidate: ArchiveSnapshot): ArchiveSnapshot {
     const previous = archiveSnapshot.current;
+    // A quota fallback can display legacy rows on first load but cannot replace
+    // a verified archive identity, especially when its read resolves after a clear.
+    if (candidate.readOnlyWithoutInstance && (previous?.instanceId || deletionState.current?.instanceId)) {
+      throw new Error("Browser archive identity has not been verified");
+    }
     if (previous) {
       if (candidate.instanceId && retiredArchiveInstances.current.has(candidate.instanceId)) return previous;
       if (candidate.instanceId === previous.instanceId && candidate.revision < previous.revision) return previous;
@@ -632,6 +637,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     try {
       const state = await readArchive();
       if (!archiveListRead.current) return;
+      if (state.readOnlyWithoutInstance && read !== archiveListRead.current) return;
       applyArchiveSnapshot(state);
       if (read !== archiveListRead.current) return;
       setArchiveListStatus("ready");

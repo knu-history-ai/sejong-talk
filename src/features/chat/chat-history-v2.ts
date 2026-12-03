@@ -24,6 +24,7 @@ export type ArchiveSnapshot = {
   revision: number;
   skipped: number;
   pendingDeletions: ArchiveDeletion[];
+  readOnlyWithoutInstance?: boolean;
   clearedThrough?: number;
   previousGeneration?: string;
   survivingStarts?: SurvivorStart[];
@@ -70,6 +71,7 @@ type ArchiveTransactionResult = { snapshot: ArchiveSnapshot; deletion: ArchiveDe
 type RequestHandler = <T>(request: IDBRequest<T>, handle: (value: T) => void) => void;
 
 export class LegacyArchiveMarkerUnverifiedError extends Error {}
+class UninitializedArchiveError extends Error {}
 
 function isNewerThanClear(start: ArchivePosition | undefined, cutoff: ArchivePosition | undefined): boolean {
   return !!start && !!cutoff && start.instanceId === cutoff.instanceId &&
@@ -532,11 +534,12 @@ async function updateArchiveOrder(
 async function runArchive<T>(
   run: (stores: { metaStore: IDBObjectStore; chatStore: IDBObjectStore }, read: RequestHandler, done: (result: T) => void) => void,
   database?: IDBDatabase,
+  mode: "readonly" | "readwrite" = "readwrite",
 ): Promise<T> {
   const db = database ?? await openArchive();
   try {
     return await new Promise<T>((resolve, reject) => {
-      const transaction = db.transaction([META, CHATS], "readwrite");
+      const transaction = db.transaction([META, CHATS], mode);
       const metaStore = transaction.objectStore(META);
       const chatStore = transaction.objectStore(CHATS);
       let result: T;
@@ -612,7 +615,8 @@ function matchingClearCutoff(value: unknown, generation?: string, instanceId?: s
     Number.isSafeInteger(boundary.position?.order) ? boundary : undefined;
 }
 
-function archiveSnapshot(operation?: ArchiveWrite, database?: IDBDatabase): Promise<ArchiveTransactionResult> {
+function archiveSnapshot(operation?: ArchiveWrite, database?: IDBDatabase,
+  mode: "readonly" | "readwrite" = "readwrite"): Promise<ArchiveTransactionResult> {
   return runArchive(({ metaStore, chatStore }, read, done) => {
     const metaRequest = metaStore.get(ARCHIVE);
     const orderRequest = metaStore.get(ARCHIVE_ORDER);
@@ -622,10 +626,10 @@ function archiveSnapshot(operation?: ArchiveWrite, database?: IDBDatabase): Prom
     read(chatStore.getAll(), (storedRows: unknown[]) => {
       let meta = readMeta(metaRequest.result);
       const storedOrder = orderRequest.result as ArchivePosition | undefined;
-      const order = storedOrder ?? { instanceId: browserUuid(), order: 0 };
+      const order = storedOrder ?? (mode === "readwrite" ? { instanceId: browserUuid(), order: 0 } : undefined);
       // An empty replacement has its own identity before any new chat allocates an order.
-      if (!storedOrder) metaStore.put(order, ARCHIVE_ORDER);
-      const instanceId = order.instanceId;
+      if (!storedOrder && order) metaStore.put(order, ARCHIVE_ORDER);
+      const instanceId = order?.instanceId;
       const currentCutoff = matchingClearCutoff(cutoffRequest.result, meta?.generation, instanceId);
       const cutoff = currentCutoff?.position;
       const intent = operation?.kind === "begin-deletion" ? operation : undefined;
@@ -641,7 +645,7 @@ function archiveSnapshot(operation?: ArchiveWrite, database?: IDBDatabase): Prom
         (!intent.id || intent.id !== currentCutoff?.completedReservation?.id) &&
         (!confirmation?.deletionId || confirmation.deletionId === reservation?.id) &&
         (!confirmation || (confirmation.instanceId === instanceId && Number.isSafeInteger(confirmation.order) &&
-          confirmation.order > (cutoff?.order ?? 0) && confirmation.order <= order.order));
+          confirmation.order > (cutoff?.order ?? 0) && order && confirmation.order <= order.order));
       if (operation?.kind === "compat-clear" || (matches && !existingDeletion)) {
         const cleared = beginDeletion(meta, intent?.target ?? null, intent?.id ?? browserUuid());
         const newCutoff: ClearCutoff | undefined = confirmation && {
@@ -684,6 +688,7 @@ function archiveSnapshot(operation?: ArchiveWrite, database?: IDBDatabase): Prom
       const initialize = meta === undefined;
       if (!meta) {
         if (rows.length) throw new Error("Browser archive metadata is missing");
+        if (mode === "readonly") throw new UninitializedArchiveError("Browser archive has not been initialized");
         const legacy = readLegacyArchive(window.localStorage);
         meta = { generation: browserUuid(), migrationSkipped: legacy.skipped, revision: 0, pendingDeletions: [] };
         rows = legacy.chats;
@@ -733,9 +738,11 @@ function archiveSnapshot(operation?: ArchiveWrite, database?: IDBDatabase): Prom
       for (const chat of evicted) chatStore.delete(chat.id);
       if (put || evicted.length) meta.revision += 1;
       if (initialize || put || evicted.length) metaStore.put(meta, ARCHIVE);
-      done({ snapshot: snapshot(meta, retained, skipped, currentCutoff, instanceId), deletion: existingDeletion ?? null });
+      const result = snapshot(meta, retained, skipped, currentCutoff, instanceId);
+      if (mode === "readonly" && !instanceId) result.readOnlyWithoutInstance = true;
+      done({ snapshot: result, deletion: existingDeletion ?? null });
     });
-  }, database);
+  }, database, mode);
 }
 
 /** Check storage before changing a server session and reuse the checked connection for confirmation. */
@@ -761,7 +768,18 @@ export async function prepareArchiveForStart() {
 
 export async function readArchive(): Promise<ArchiveSnapshot> {
   await openOrderDatabase();
-  return (await archiveSnapshot()).snapshot;
+  try {
+    return (await archiveSnapshot()).snapshot;
+  } catch (error) {
+    if (!(error instanceof DOMException) || error.name !== "QuotaExceededError") throw error;
+    // Existing records can be displayed without writing an identity or running migration.
+    try {
+      return (await archiveSnapshot(undefined, undefined, "readonly")).snapshot;
+    } catch (readError) {
+      // A rollback left nothing to read. Keep the original reason migration failed.
+      throw readError instanceof UninitializedArchiveError ? error : readError;
+    }
+  }
 }
 
 /** Cleanup receipts can still be read when the chats store is unavailable. */

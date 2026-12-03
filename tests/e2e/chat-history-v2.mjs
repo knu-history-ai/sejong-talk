@@ -996,3 +996,90 @@ test("an archived successor evicted from the start cache retains only post-click
     assert.deepEqual(result.replay, result.cleared);
   } finally { await page.close(); }
 });
+
+for (const failureMode of ["synchronous", "asynchronous"]) {
+  test(`a readable existing archive remains available when writing its first order is refused (${failureMode})`, async () => {
+    const page = await openTab();
+    try {
+      const result = await page.evaluate(async failureMode => {
+        const read = request => new Promise((resolve, reject) => {
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error);
+        });
+        const oldRow = chat("before-this-commit");
+        const first = indexedDB.open(dbName, 5);
+        first.onupgradeneeded = () => {
+          first.result.createObjectStore("chats", { keyPath: "id" }).put(oldRow);
+          first.result.createObjectStore("meta").put({
+            generation: crypto.randomUUID(), migrationSkipped: 0, revision: 0, pendingDeletions: [],
+          }, "archive");
+        };
+        const old = await read(first);
+        old.close();
+        const put = IDBObjectStore.prototype.put;
+        let denied = 0;
+        let listing;
+        let instanceDuringQuota;
+        try {
+          IDBObjectStore.prototype.put = function(value, key) {
+            if (this.name === "meta" && key === "operation-order") {
+              denied += 1;
+              const quota = new DOMException("Simulated storage quota exhaustion", "QuotaExceededError");
+              if (failureMode === "synchronous") throw quota;
+              const transaction = this.transaction;
+              const request = put.call(this, value, key);
+              request.addEventListener("success", () => {
+                // Exercise delivery through transaction.error rather than a thrown put().
+                Object.defineProperty(transaction, "error", { value: quota });
+                transaction.abort();
+              });
+              return request;
+            }
+            return put.call(this, value, key);
+          };
+          try {
+            const snapshot = await archive.readArchive();
+            listing = { rows: snapshot.chats.map(({ id }) => id) };
+            instanceDuringQuota = snapshot.instanceId;
+          }
+          catch (error) { listing = { error: error.name }; }
+        } finally { IDBObjectStore.prototype.put = put; }
+        const db = await read(indexedDB.open(dbName));
+        const stored = await read(db.transaction("chats").objectStore("chats").get(oldRow.id));
+        db.close();
+        const reopened = await archive.readArchive();
+        return { listing, denied, stored, instanceDuringQuota, rowAfterRecovery: reopened.chats[0], instanceAfterRecovery: reopened.instanceId };
+      }, failureMode);
+      assert.deepEqual(result.rowAfterRecovery, result.stored);
+      assert.equal(result.denied, 1);
+      assert.equal(result.instanceDuringQuota, undefined);
+      assert.ok(result.instanceAfterRecovery);
+      assert.deepEqual(result.listing, { rows: ["before-this-commit"] });
+    } finally { await page.close(); }
+  });
+}
+
+test("quota during initial migration preserves the cause and the legacy copy", async () => {
+  const page = await openTab();
+  try {
+    const result = await page.evaluate(async () => {
+      const key = legacy.CHAT_HISTORY_KEY;
+      const value = JSON.stringify([chat("preserved-during-quota")]);
+      localStorage.setItem(key, value);
+      const put = IDBObjectStore.prototype.put;
+      let errorName;
+      try {
+        IDBObjectStore.prototype.put = function (row, key) {
+          if (this.name === "meta" && key === "archive") throw new DOMException("Storage full", "QuotaExceededError");
+          return put.call(this, row, key);
+        };
+        try { await archive.readArchive(); }
+        catch (error) { errorName = error.name; }
+      } finally { IDBObjectStore.prototype.put = put; }
+      const rawPreserved = localStorage.getItem(key) === value;
+      const reopened = await archive.readArchive();
+      return { errorName, rawPreserved, rows: reopened.chats.map(({ id }) => id) };
+    });
+    assert.deepEqual(result, { errorName: "QuotaExceededError", rawPreserved: true, rows: ["preserved-during-quota"] });
+  } finally { await page.close(); }
+});

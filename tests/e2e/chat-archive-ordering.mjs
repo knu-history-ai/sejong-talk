@@ -2593,3 +2593,83 @@ test("Escape dismisses a failed-delete message before the next chat prompt", { t
   await next.waitFor();
   assert.ok(!(await next.getByText(/삭제를 완료하지 못했어요/).isVisible()));
 }));
+
+test("a late read-only quota fallback cannot restore deleted records", { timeout: 60000 }, () => withContext(async context => {
+  const reader = await context.newPage(), writer = await context.newPage();
+  const [old, fresh, next] = modelTurns;
+  await open(reader);
+  await askModel(reader, await startWithBinding(reader), old);
+  const drawer = await list(reader);
+  await drawer.getByRole("button").filter({ hasText: old.question }).waitFor();
+  const [row] = await reader.evaluate(readArchiveRows);
+
+  await reader.evaluate(async row => {
+    const name = "sejong-preview:/sejong-review:sejong-chat-archive-v2";
+    const read = req => new Promise((resolve, reject) => {
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    await read(indexedDB.deleteDatabase(name));
+    const open = indexedDB.open(name, 5);
+    open.onupgradeneeded = () => {
+      open.result.createObjectStore("chats", { keyPath: "id" }).put(row);
+      open.result.createObjectStore("meta").put({
+        generation: crypto.randomUUID(), migrationSkipped: 0, revision: 0, pendingDeletions: [],
+      }, "archive");
+    };
+    (await read(open)).close();
+
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function(value, key) {
+      if (this.name === "meta" && key === "operation-order") throw new DOMException("Storage full", "QuotaExceededError");
+      return put.call(this, value, key);
+    };
+    const getAll = IDBObjectStore.prototype.getAll;
+    IDBObjectStore.prototype.getAll = function(...args) {
+      const req = getAll.apply(this, args);
+      const tx = this.transaction;
+      if (this.name === "chats" && tx.mode === "readonly" && tx.db.name === name) {
+        IDBObjectStore.prototype.getAll = getAll;
+        IDBObjectStore.prototype.put = put;
+        const complete = tx.oncomplete;
+        // Release the readonly snapshot only after the writer has published a clear.
+        tx.oncomplete = event => {
+          window.fallbackWasHoldingOldRow = req.result.some(record => record.id === row.id);
+          window.releaseQuotaFallback = () => {
+            window.releaseQuotaFallback = undefined;
+            complete.call(tx, event);
+          };
+        };
+      }
+      return req;
+    };
+    window.dispatchEvent(new Event("focus"));
+  }, row);
+
+  try {
+    await reader.waitForFunction(() => window.fallbackWasHoldingOldRow && !!window.releaseQuotaFallback);
+    await open(writer);
+    await start(writer);
+    const history = await list(writer);
+    await history.getByRole("button").filter({ hasText: old.question }).waitFor();
+    await button(history, "모든 대화 기록 삭제").click();
+    await button(history, "모두 삭제하기").click();
+    await writer.getByText("모든 대화 기록을 삭제했어요.", { exact: true }).waitFor();
+    const live = await startWithBinding(writer);
+    await askModel(writer, live, fresh);
+
+    const hasListedQuestion = (question) => reader.waitForFunction(text =>
+      [...document.querySelectorAll(".saved-chat-list button")].some(entry => entry.textContent.includes(text)), question);
+    await hasListedQuestion(fresh.question);
+    await reader.evaluate(() => window.releaseQuotaFallback());
+    await reader.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.ok(!(await drawer.locator(".saved-chat-list button").allTextContents()).some(text => text.includes(old.question)));
+    await askModel(writer, live, next);
+    await reader.waitForFunction(text =>
+      [...document.querySelectorAll(".saved-chat-list button")].some(entry =>
+        entry.textContent.includes(text) && entry.querySelector("small")?.textContent.includes("2개 질문")), fresh.question);
+    await reloadHome(writer);
+    await assertCurrent(context, live);
+    await assertArchivedTurns(writer, [fresh, next]);
+  } finally { await reader.evaluate(() => window.releaseQuotaFallback?.()).catch(() => {}); }
+}));
