@@ -341,19 +341,85 @@ export function createPreviewStarter() {
   return { start, begin, prepare, commit, confirm, observe, restore, move, capture: () => entry, assertEntry, settle };
 }
 
-export async function deletePreviewSession(binding: SessionBinding): Promise<void> {
-  const remove = () => callSession("/api/sessions/current", { method: "DELETE", headers: sessionHeaders(binding) });
-  try {
-    await remove();
-  } catch (error) {
-    if (error instanceof SessionApiError && error.status === 409) return;
-    if (!isPreviewSessionExpired(error)) throw error;
-    // A missing cookie does not prove the old session is gone. Restore browser identity
-    // and let the server compare the original target again.
-    await prepareBrowser(false);
-    try { await remove(); }
-    catch (retryError) {
-      if (!(retryError instanceof SessionApiError) || retryError.status !== 409) throw retryError;
+export async function deletePreviewSession(
+  binding: SessionBinding, { verifyBeforeDelete = false }: { verifyBeforeDelete?: boolean } = {},
+): Promise<void> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(new Error("대화 삭제 상태를 확인하지 못했어요.")), 5000);
+  const stopped = new Promise<never>((_, reject) => {
+    controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true });
+  });
+  const read = async () => {
+    const state = await callSession<BrowserStatus>("/api/sessions/browser", { signal: controller.signal });
+    if (state?.status !== "current" || typeof state.generation !== "string" ||
+        !(state.session === null || isSession(state.session))) {
+      throw new Error("대화 상태를 확인하지 못했어요. 다시 시도해 주세요.");
     }
+    return state;
+  };
+  let checking: Promise<BrowserStatus> | undefined;
+  let checks = 0;
+  const current = () => {
+    if (!checking && checks >= 3) return Promise.reject(new Error("대화 상태를 확인하지 못했어요."));
+    if (!checking) checks += 1;
+    checking ??= (async () => {
+      try { return await read(); }
+      catch (error) {
+        if (!isPreviewSessionExpired(error)) throw error;
+        // A missing cookie is not proof of deletion. Restore only the existing identity.
+        const bootstrapId = await browserBootstrapId(false);
+        controller.signal.throwIfAborted();
+        await callSession("/api/sessions/browser", {
+          method: "POST", signal: controller.signal,
+          headers: { "Content-Type": "application/json" }, body: JSON.stringify({ bootstrapId }),
+        });
+        return read();
+      }
+    })().finally(() => { checking = undefined; });
+    return checking;
+  };
+  const isTarget = (state: BrowserStatus) =>
+    state.generation === binding.generation && state.session?.sessionId === binding.sessionId;
+  const remove = () => callSession("/api/sessions/current", {
+    method: "DELETE", headers: sessionHeaders(binding), signal: controller.signal,
+  });
+  const attempt = async () => {
+    try { await remove(); }
+    catch (error) {
+      controller.signal.throwIfAborted();
+      if (error instanceof SessionApiError && error.status === 409) return;
+      if (isPreviewSessionExpired(error)) {
+        if (!isTarget(await current())) return;
+        try { await remove(); }
+        catch (retryError) {
+          controller.signal.throwIfAborted();
+          if (retryError instanceof SessionApiError && retryError.status === 409) return;
+          try { if (!isTarget(await current())) return; } catch { /* Keep the original failure and receipt. */ }
+          throw retryError;
+        }
+        return;
+      }
+      // A failed response can follow a successful server-side delete.
+      try { if (!isTarget(await current())) return; } catch { /* Keep the original failure and receipt. */ }
+      throw error;
+    }
+  };
+  const observe = async () => {
+    // Fast deletes need no extra status request. Check only a delayed response,
+    // with a bounded number of reads while retaining the original target.
+    for (const delay of [250, 500, 1000]) {
+      await new Promise<void>(resolve => setTimeout(resolve, delay));
+      controller.signal.throwIfAborted();
+      try { if (!isTarget(await current())) return; } catch { /* The receipt remains pending while status is unknown. */ }
+    }
+    return stopped;
+  };
+  try {
+    // A retry checks the original binding first, so a lost reply does not resend a completed delete.
+    if (verifyBeforeDelete && !isTarget(await Promise.race([current(), stopped]))) return;
+    await Promise.race([attempt(), observe(), stopped]);
+  } finally {
+    clearTimeout(timeout);
+    controller.abort();
   }
 }

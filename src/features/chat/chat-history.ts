@@ -6,6 +6,17 @@ import type { VoiceLine } from "@/features/realtime-voice/voice-state";
 export type ConversationStatus = "loading" | "failed" | "answered" | "cancelled";
 export type Conversation = { question: string; answer: Answer | null; error?: ApiError; status: ConversationStatus; fixed?: boolean; turnId?: string; requestId?: string; order?: number; observedArchiveOrder?: number };
 export type OrderedVoiceLine = VoiceLine & { order: number; turnId?: string };
+
+export function getHistoryAnswer(item: Conversation): string {
+  if (item.status === "answered") return item.answer?.text ?? "";
+  if (item.status === "failed") {
+    const message = item.error?.message;
+    return typeof message === "string" ? message : "지금은 답변을 가져오지 못했어요.";
+  }
+  if (item.status === "loading") return "이 질문의 답변은 아직 보관되지 않았어요.";
+  return "답변 준비를 멈췄어요.";
+}
+
 export interface SavedChat {
   id: string;
   title: string;

@@ -173,7 +173,10 @@ test("request transition cancels a pending old speech response even if the turn 
   const turn = api.defer("POST", "/api/turns");
   app.type("다음 질문"); app.submit();
   assert.equal(speech.signal.aborted, true);
+  const pendingTurn = api.calls.findLast(call => call.url === "/api/turns");
   app.click("답변 취소");
+  assert.equal(pendingTurn.signal.aborted, true);
+  assert.equal(api.count(`/api/requests/${pendingTurn.input.requestId}`), 1);
   download.resolve(new Response(new Blob(["old"]), { headers: { "content-type": "audio/wav" } }));
   turn.resolve({ status: "cancelled" }); await app.settle();
   assert.equal(audios.length, 0); assert.equal(urls.size, 0);
