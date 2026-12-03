@@ -361,7 +361,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     const controller = new AbortController();
     activeRequest.current = controller;
     const requestId = browserUuid();
-    requestIdRef.current = requestId;
+    requestIdRef.current = null;
     setLoading(true);
     setSourceOpen(false);
     setNotice("");
@@ -374,21 +374,29 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     const changedOrders = order === undefined ? [] : [order];
     const current = () => activeRequest.current === controller && !controller.signal.aborted && previewTranscript.current === owner;
     const finish = (result: Partial<Conversation>) => setHistoryState(items =>
-      items.map(item => item.requestId === requestId ? { ...item, ...result } : item), changedOrders);
+      items.map(item => item.requestId === requestId ? { ...item, ...result } : item),
+      result.status === "answered" ? changedOrders : []);
     try {
+      // A retry still belongs to the original question and its deletion position.
       const write = setHistoryState(items => previous
-        ? items.map((item, position) => position === index ? pending : item) : [...items, pending], changedOrders);
+        ? items.map((item, position) => position === index ? pending : item) : [...items, pending], previous ? [] : changedOrders);
       if (write && !await write) {
         if (current()) await finish({ status: "failed", error: { requestId, code: "UNAVAILABLE", message: "질문을 저장하지 못했어요. 저장 공간을 확인하고 다시 시도해 주세요.", retryable: true } });
         return;
       }
       if (!current()) return;
-      const archive = deletionState.current;
-      if (owner && archive) {
+      if (owner) {
+        // A durable write may report completion after a different tab has cleared it.
+        // Read the cutoff directly so dispatch does not depend on list refresh or tab events.
+        const observed = await readArchiveDeletionState();
+        if (!current()) return;
+        const archive = applyDeletionState(observed);
+        if (!current()) return;
         const access = transcriptArchiveAccess(owner, archive);
         if (access.kind === "expired" ||
             (access.kind === "trim" && !turnSurvives(order === undefined ? undefined : owner.receipts.get(order)?.order, access.through))) return;
       }
+      requestIdRef.current = requestId;
       const response = showSamples
         ? await requestSampleTurn({ requestId, text }, { signal: controller.signal, fail })
         : await requestTurn({ requestId, text }, controller.signal, session);
@@ -1345,6 +1353,11 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
               </div></div>
             </div>;
             })}
+            {loading && !orderedTranscript.some(entry => entry.kind === "turn" && entry.item.status === "loading") &&
+              <div className="answer-bubble" role="status">
+                <p>답변을 준비하고 있단다.</p>
+                <button type="button" className="outline-button" onClick={() => cancelAnswer()}>답변 취소</button>
+              </div>}
           </div>
           {notice && <div className="service-notice" role="status"><Icon name="info" /><p>{notice}</p><button aria-label="안내 닫기" onClick={() => setNotice("")}><Icon name="close" /></button></div>}
         </section>

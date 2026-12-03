@@ -2883,14 +2883,15 @@ test("a question saved after the delete click still reaches the model when its s
   }
 }));
 
-for (const afterDelete of [true, false]) {
-  test(`a delayed question saved ${afterDelete ? "after" : "before"} the delete click follows readable clear metadata`, { timeout: 45000 }, () => withContext(async context => {
+for (const [afterDelete, receivedNotice] of [[true, true], [false, true], [true, false], [false, false]]) {
+  test(`a delayed question saved ${afterDelete ? "after" : "before"} the delete click follows clear metadata ${receivedNotice ? "after notification" : "without notification"}`, { timeout: 45000 }, () => withContext(async context => {
     const owner = await context.newPage(), survivor = await context.newPage();
     const [before, crossing, followup] = modelTurns;
     const sent = [];
     context.on("request", req => {
       if (req.method() === "POST" && req.url().endsWith("/api/turns")) sent.push(req.postDataJSON().text);
     });
+    if (!receivedNotice) await controlArchiveNotifications(survivor);
     await open(owner);
     const target = await startWithBinding(owner);
     await ask(owner);
@@ -2909,7 +2910,8 @@ for (const afterDelete of [true, false]) {
       await survivor.waitForFunction(() => !!window.releaseArchiveListResult);
       if (!afterDelete) await stallConfirmedDeletion(owner, survivor, target.sessionId);
       await failArchiveListReads(survivor);
-      await survivor.evaluate(() => {
+      if (!receivedNotice) await survivor.evaluate(() => { window.holdClearNotice = true; });
+      else await survivor.evaluate(() => {
         const get = IDBObjectStore.prototype.get;
         IDBObjectStore.prototype.get = function (key) {
           const req = get.call(this, key), tx = this.transaction;
@@ -2924,7 +2926,8 @@ for (const afterDelete of [true, false]) {
         };
       });
       await finishPredecessorClear(owner, target, () => owner.evaluate(() => window.releaseArchiveDelete()));
-      await survivor.waitForFunction(() => window.observedCleanupWithoutRows && window.failedListReads > 0);
+      if (receivedNotice) await survivor.waitForFunction(() => window.observedCleanupWithoutRows && window.failedListReads > 0);
+      else await survivor.waitForFunction(() => window.sawWithheldClear);
       await survivor.evaluate(() => window.restoreListReads());
       if (afterDelete) {
         const reply = survivor.waitForResponse(turnResponse, { timeout: 4000 }).catch(() => null);
@@ -2934,17 +2937,87 @@ for (const afterDelete of [true, false]) {
         await verifyModelReply(survivor, response, live, crossing, callsBefore);
       } else {
         await survivor.evaluate(() => window.releaseArchiveListResult());
-        await survivor.waitForFunction(() => !document.querySelector(".dialogue .typing-dots"));
-        await survivor.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        await survivor.locator("textarea#question:enabled").waitFor();
       }
-      assert.equal(sent.filter(text => text === crossing.question).length, afterDelete ? 1 : 0);
       assert.equal(await survivor.getByText("질문을 저장하지 못했어요. 저장 공간을 확인하고 다시 시도해 주세요.", { exact: true }).count(), 0);
       await askModel(survivor, live, followup);
+      assert.equal(sent.filter(text => text === crossing.question).length, afterDelete ? 1 : 0);
       await reloadHome(survivor);
       await assertArchivedTurns(survivor, afterDelete ? [crossing, followup] : [followup]);
     } finally {
       resume.resolve();
       await survivor.evaluate(() => window.releaseArchiveListResult?.()).catch(() => {});
+      await owner.evaluate(() => window.releaseArchiveDelete?.()).catch(() => {});
+    }
+  }));
+}
+
+for (const [action, description] of [
+  ["retry", "discard a stale retry without a clear notice"],
+  ["cancel", "cancel its hidden answer after a clear"],
+  ["failure", "recover from a late failed answer without reviving its cleared question"],
+]) {
+  test(`a successor can ${description} and continue in the same session`, { timeout: 45000 }, () => withContext(async context => {
+    const owner = await context.newPage(), survivor = await context.newPage();
+    const [before, crossing, followup] = modelTurns;
+    const retry = action === "retry";
+    const sent = [];
+    survivor.on("request", req => {
+      if (req.method() === "POST" && req.url().endsWith("/api/turns")) sent.push(req.postDataJSON().text);
+    });
+    if (retry) await controlArchiveNotifications(survivor);
+    await open(owner);
+    const target = await startWithBinding(owner);
+    await ask(owner);
+    const drawer = await list(owner);
+    await button(drawer, "모든 대화 기록 삭제").click();
+    const resume = Promise.withResolvers(), releaseAnswer = Promise.withResolvers(), heldAnswer = Promise.withResolvers();
+    await owner.route("**/api/sessions/browser", async route => { await resume.promise; await route.continue().catch(() => {}); });
+    try {
+      await open(survivor);
+      const live = await startWithBinding(survivor);
+      await askModel(survivor, live, before);
+      await survivor.route("**/api/turns", async route => {
+        if (retry) return route.abort("connectionreset");
+        const response = await route.fetch();
+        heldAnswer.resolve(response.status());
+        await releaseAnswer.promise;
+        if (action === "failure") return route.abort("connectionreset").catch(() => {});
+        await route.fulfill({ response }).catch(() => {});
+      }, { times: 1 });
+      await submitQuestion(survivor, crossing.question);
+      if (retry) {
+        await button(chat(survivor), "다시 시도").waitFor();
+        await survivor.evaluate(() => { window.holdClearNotice = true; });
+      } else {
+        assert.equal(await withinPhase(heldAnswer.promise, "holding the model answer"), 200);
+        await button(chat(survivor), "답변 취소").waitFor();
+      }
+      await stallConfirmedDeletion(owner, survivor, target.sessionId);
+      await finishPredecessorClear(owner, target, () => owner.evaluate(() => window.releaseArchiveDelete()));
+      if (retry) {
+        await survivor.waitForFunction(() => window.sawWithheldClear);
+        await button(chat(survivor), "다시 시도").click();
+      } else if (action === "cancel") {
+        await chat(survivor).getByText(crossing.question, { exact: true }).waitFor({ state: "detached" });
+        assert.ok(await survivor.locator("textarea#question").isDisabled());
+        const cancel = button(chat(survivor), "답변 취소");
+        assert.ok(await cancel.isVisible(), "a cleared question must not take away the in-flight cancellation control");
+        await cancel.click();
+      } else {
+        await chat(survivor).getByText(crossing.question, { exact: true }).waitFor({ state: "detached" });
+        releaseAnswer.resolve();
+      }
+      await survivor.locator("textarea#question:enabled").waitFor();
+      await askModel(survivor, live, followup);
+      releaseAnswer.resolve();
+      assert.equal(sent.filter(text => text === crossing.question).length, 1);
+      await reloadHome(survivor);
+      await assertCurrent(context, live);
+      await assertArchivedTurns(survivor, [followup]);
+    } finally {
+      resume.resolve();
+      releaseAnswer.resolve();
       await owner.evaluate(() => window.releaseArchiveDelete?.()).catch(() => {});
     }
   }));
