@@ -17,8 +17,11 @@ const DELETE_RESERVATIONS = "delete-reservations";
 const START_POSITIONS = "accepted-start-positions";
 const MAX_START_POSITIONS = 32;
 let orderDatabase: Promise<IDBDatabase> | undefined;
+const archiveObservation = Symbol("archive observation");
+let lastArchiveObservation = 0;
 
 export type ArchiveSnapshot = {
+  [archiveObservation]: number;
   chats: SavedChat[];
   generation: string;
   revision: number;
@@ -40,7 +43,13 @@ export type ArchiveDeletion = {
   legacyPending: boolean;
   generation: string;
 };
-export type ArchiveDeletionState = Pick<ArchiveSnapshot, "instanceId" | "revision" | "pendingDeletions">;
+export type ArchiveDeletionState = Pick<ArchiveSnapshot,
+  typeof archiveObservation | "instanceId" | "generation" | "revision" | "pendingDeletions">;
+
+/** Compare when IndexedDB supplied the data, even if a completion callback arrives late. */
+export function archiveObservationPredates(candidate: ArchiveDeletionState, current: ArchiveDeletionState): boolean {
+  return candidate[archiveObservation] < current[archiveObservation];
+}
 type ArchiveMeta = Pick<ArchiveSnapshot, "generation" | "revision" | "pendingDeletions"> & {
   migrationSkipped: number;
   legacyMarker?: string | null;
@@ -586,6 +595,7 @@ function cutoffSnapshot(cutoff?: ClearCutoff): ArchiveBoundary {
 
 function snapshot(meta: ArchiveMeta, chats: SavedChat[], skipped = meta.migrationSkipped, cutoff?: ClearCutoff, instanceId?: string): ArchiveSnapshot {
   return {
+    [archiveObservation]: ++lastArchiveObservation,
     chats, generation: meta.generation, revision: meta.revision, skipped, pendingDeletions: meta.pendingDeletions,
     ...cutoffSnapshot(cutoff),
     ...(cutoff?.survivingStarts ? { survivingStarts: cutoff.survivingStarts } : {}),
@@ -790,11 +800,17 @@ export async function readArchiveDeletionState(): Promise<ArchiveDeletionState> 
     const store = tx.objectStore(META);
     const archive = store.get(ARCHIVE);
     const order = store.get(ARCHIVE_ORDER);
+    let observed: number;
+    order.onsuccess = () => { observed = ++lastArchiveObservation; };
     tx.oncomplete = () => {
       try {
         const meta = readMeta(archive.result);
         if (!meta) throw new Error("Browser archive metadata is missing");
-        resolve({ instanceId: order.result?.instanceId, revision: meta.revision, pendingDeletions: meta.pendingDeletions });
+        resolve({
+          [archiveObservation]: observed,
+          instanceId: order.result?.instanceId, generation: meta.generation,
+          revision: meta.revision, pendingDeletions: meta.pendingDeletions,
+        });
       } catch (error) { reject(error); }
     };
     tx.onabort = () => reject(tx.error ?? new Error("Could not read pending archive deletions"));

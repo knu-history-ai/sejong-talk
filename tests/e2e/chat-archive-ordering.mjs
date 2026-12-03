@@ -71,6 +71,8 @@ async function launchFixture(development = false, mount = prefix) {
     env: { ...env,
       OLLAMA_BASE_URL: "http://127.0.0.1:" + model.address().port, OLLAMA_MODEL: "qwen3.5:4b-q4_K_M",
       OLLAMA_MAX_ATTEMPTS: "1", USAGE_DB_PATH: join(directory, "usage.sqlite"),
+      // All browser cases share this local model and can exceed the default service-wide rate in one minute.
+      USAGE_CALLS_PER_MINUTE: "400",
       USAGE_PROVIDER_PLANS: JSON.stringify({ "ollama:llm_generation": { mode: "free", maxCostMicros: 0 } }) },
   });
   fixture.app = app;
@@ -1583,7 +1585,7 @@ async function submitQuestion(page, question) {
 const turnResponse = reply => reply.url() === origin + prefix + "/api/turns" && reply.request().method() === "POST";
 
 async function verifyModelReply(page, response, binding, turn, modelCallIndex) {
-  assert.equal(response.status(), 200);
+  assert.equal(response.status(), 200, response.ok() ? undefined : await response.text());
   const request = response.request();
   assert.equal(request.postDataJSON().text, turn.question);
   assert.equal(request.headers()["x-sejong-session-id"], binding.sessionId);
@@ -2098,6 +2100,12 @@ for (const [scenario, title] of [
       await confirm.waitFor({ state: "detached" });
       assert.ok(await button(second, "모든 대화 기록 삭제").isEnabled());
       assert.equal(await second.locator(".saved-chat-list button").count(), 0);
+      if (!failedRead) {
+        await button(second, "모든 대화 기록 삭제").click();
+        await confirm.waitFor();
+        assert.equal(await second.getByRole("alert").count(), 0);
+        await button(second, "취소").click();
+      }
       if (withheld) await b.evaluate(() => { window.holdClearNotice = false; });
       await assertCurrent(context, active);
       await button(second, "닫기").click();
@@ -2490,8 +2498,10 @@ test("keyboard focus moves to an available archive control if the current one is
   assert.ok(await close.evaluate(element => element === document.activeElement), "refresh must preserve focus the user moved");
 }));
 
-for (const listRecovers of [true, false]) {
-  test(`a metadata-only tab drops completed retries after the archive resets (${listRecovers ? "list restored" : "list unavailable"})`, { timeout: 45000 }, () => withContext(async context => {
+for (const [scenario, listRecovers, legacyReplacement] of [
+  ["list restored", true, false], ["list unavailable", false, false], ["replacement initialized by an old tab", false, true],
+]) {
+  test(`a metadata-only tab drops completed retries after the archive resets (${scenario})`, { timeout: 45000 }, () => withContext(async context => {
     const a = await context.newPage(), b = await context.newPage();
     const deletes = trackSessionDeletes(context);
     await open(a);
@@ -2514,15 +2524,21 @@ for (const listRecovers of [true, false]) {
     await open(b);
     const retry = button(b, "삭제 마무리");
     await retry.waitFor(); // B learned about the old receipt using the fallback only.
-    await a.evaluate(() => new Promise((resolve, reject) => {
-      const request = indexedDB.deleteDatabase("sejong-preview:/sejong-review:sejong-chat-archive-v2");
-      request.onsuccess = () => resolve();
-      request.onerror = () => reject(request.error);
-    }));
-    // Let the other tab initialize the new database while B still cannot read rows.
-    await observeNextArchiveListRead(a);
-    await a.evaluate(() => window.dispatchEvent(new Event("focus")));
-    await a.waitForFunction(() => window.archiveListRendered);
+    if (legacyReplacement) {
+      // Neither tab can create an order while the current tab's list reads are unavailable.
+      await failArchiveListReads(a);
+      await replaceBrowserArchive(a, []);
+    } else {
+      await a.evaluate(() => new Promise((resolve, reject) => {
+        const request = indexedDB.deleteDatabase("sejong-preview:/sejong-review:sejong-chat-archive-v2");
+        request.onsuccess = () => resolve();
+        request.onerror = () => reject(request.error);
+      }));
+      // Let the other tab initialize the new database while B still cannot read rows.
+      await observeNextArchiveListRead(a);
+      await a.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await a.waitForFunction(() => window.archiveListRendered);
+    }
     if (listRecovers) await b.evaluate(() => window.restoreListReads());
     await b.evaluate(() => window.dispatchEvent(new Event("focus")));
     let stale = false;
@@ -2672,4 +2688,197 @@ test("a late read-only quota fallback cannot restore deleted records", { timeout
     await assertCurrent(context, live);
     await assertArchivedTurns(writer, [fresh, next]);
   } finally { await reader.evaluate(() => window.releaseQuotaFallback?.()).catch(() => {}); }
+}));
+
+async function replaceBrowserArchive(page, legacyRows) {
+  await page.evaluate(rows => new Promise((resolve, reject) => {
+    const name = "sejong-preview:/sejong-review:sejong-chat-archive-v2";
+    const deleted = indexedDB.deleteDatabase(name);
+    deleted.onerror = () => reject(deleted.error);
+    deleted.onsuccess = () => {
+      const opened = indexedDB.open(name, 5);
+      opened.onerror = () => reject(opened.error);
+      opened.onupgradeneeded = () => {
+        const chats = opened.result.createObjectStore("chats", { keyPath: "id" });
+        for (const row of rows) chats.put(row);
+        opened.result.createObjectStore("meta").put({
+          generation: crypto.randomUUID(), migrationSkipped: 0, revision: rows.length ? 1 : 0, pendingDeletions: [],
+        }, "archive");
+      };
+      opened.onsuccess = () => { opened.result.close(); resolve(); };
+    };
+  }), legacyRows);
+}
+
+test("the landing page opens older saved chats even when the first order write fails", { timeout: 45000 }, () => withContext(async context => {
+  const oldTab = await context.newPage(), reader = await context.newPage();
+  await open(oldTab);
+  const original = await startWithBinding(oldTab);
+  const [saved] = modelTurns;
+  await askModel(oldTab, original, saved);
+  const [row] = await oldTab.evaluate(readArchiveRows);
+  await replaceBrowserArchive(oldTab, [row]);
+  await reader.addInitScript(() => {
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (value, key) {
+      if (this.name === "meta" && key === "operation-order") {
+        window.rejectedOrderWrites = (window.rejectedOrderWrites || 0) + 1;
+        throw new DOMException("Storage full", "QuotaExceededError");
+      }
+      return put.call(this, value, key);
+    };
+  });
+  await reader.setViewportSize({ width: 390, height: 844 });
+  await open(reader);
+  await reader.waitForFunction(() => window.rejectedOrderWrites > 0);
+  const history = button(reader, "이전 대화");
+  await history.waitFor({ timeout: 3000 });
+  await history.click();
+  const drawer = visibleArchive(reader);
+  await drawer.getByRole("button").filter({ hasText: saved.question }).click();
+  await drawer.getByText(saved.answer, { exact: true }).waitFor();
+  await reader.keyboard.press("Escape");
+  await drawer.waitFor({ state: "detached" });
+  assert.ok(await history.evaluate(element => element === document.activeElement));
+  assert.ok(await reader.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await assertCurrent(context, original);
+  await assertSavedExchanges(reader, [[original, saved]]);
+
+  await failArchiveListReads(oldTab);
+  await replaceBrowserArchive(oldTab, []);
+  await history.click();
+  await drawer.getByText("보관된 대화가 없어요", { exact: true }).waitFor();
+  assert.equal(await drawer.locator(".saved-chat-list button").count(), 0);
+  assert.deepEqual(await reader.evaluate(readArchiveRows), []);
+}));
+
+test("an older first full read cannot retire the replacement or show erased records", { timeout: 45000 }, () => withContext(async context => {
+  const writer = await context.newPage(), reader = await context.newPage();
+  const [old, fresh, followup] = modelTurns;
+  await open(writer);
+  await askModel(writer, await startWithBinding(writer), old);
+  await reader.addInitScript(() => {
+    const getAll = IDBObjectStore.prototype.getAll;
+    IDBObjectStore.prototype.getAll = function (...args) {
+      const request = getAll.apply(this, args);
+      const tx = this.transaction;
+      if (this.name === "chats" && tx.db.name.endsWith(":sejong-chat-archive-v2")) {
+        IDBObjectStore.prototype.getAll = getAll;
+        const complete = tx.oncomplete;
+        tx.oncomplete = event => {
+          window.firstReadRows = request.result.map(row => row.title);
+          window.releaseFirstRead = () => {
+            window.releaseFirstRead = undefined;
+            complete.call(tx, event);
+          };
+        };
+      }
+      return request;
+    };
+  });
+  await open(reader);
+  await reader.waitForFunction(() => !!window.releaseFirstRead);
+  assert.deepEqual(await reader.evaluate(() => window.firstReadRows), [old.question]);
+  try {
+    await replaceBrowserArchive(writer, []);
+    await reloadHome(writer);
+    const replacement = await startWithBinding(writer);
+    await askModel(writer, replacement, fresh);
+    const live = await startWithBinding(reader);
+    let drawer = await list(reader);
+    await drawer.getByRole("button").filter({ hasText: fresh.question }).waitFor();
+    await reader.evaluate(() => window.releaseFirstRead());
+    await reader.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await drawer.getByRole("button").filter({ hasText: old.question }).count(), 0);
+    await button(drawer, "닫기").click();
+    await askModel(reader, live, followup);
+    drawer = await list(reader);
+    await drawer.getByRole("button").filter({ hasText: followup.question }).waitFor();
+    assert.equal(await drawer.locator(".saved-chat-list button").count(), 2);
+    assert.equal(await drawer.getByRole("button").filter({ hasText: old.question }).count(), 0);
+    await reloadHome(reader);
+    await assertCurrent(context, live);
+    await assertSavedExchanges(reader, [[live, followup], [replacement, fresh]]);
+  } finally { await reader.evaluate(() => window.releaseFirstRead?.()).catch(() => {}); }
+}));
+
+test("a failed reservation that cannot be restored does not report a completed deletion", { timeout: 45000 }, () => withContext(async context => {
+  const page = await context.newPage();
+  const deletes = trackSessionDeletes(context);
+  await open(page);
+  const original = await startWithBinding(page);
+  await askModel(page, original, modelTurns[0]);
+  const drawer = await list(page);
+  await button(drawer, "모든 대화 기록 삭제").click();
+  await page.evaluate(() => {
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function(value, key) {
+      if (this.name === "meta" && key === "delete-reservations") {
+        IDBObjectStore.prototype.put = put;
+        throw new DOMException("Storage full", "QuotaExceededError");
+      }
+      return put.call(this, value, key);
+    };
+  });
+  await button(drawer, "모두 삭제하기").click();
+  await drawer.getByText(/삭제를 완료하지 못했어요/).waitFor();
+  await page.addInitScript(() => {
+    const get = IDBObjectStore.prototype.get;
+    IDBObjectStore.prototype.get = function (key) {
+      const request = get.call(this, key);
+      const tx = this.transaction;
+      if (this.name === "meta" && key === "delete-reservations" && tx.mode === "readonly") tx.abort();
+      return request;
+    };
+    window.restoreReservationReads = () => { IDBObjectStore.prototype.get = get; };
+  });
+  await reloadHome(page);
+  const finish = button(page, "삭제 마무리");
+  await finish.waitFor();
+  await page.evaluate(() => window.restoreReservationReads());
+  await finish.click();
+  await finish.waitFor({ state: "detached" });
+  await assertSavedExchanges(page, [[original, modelTurns[0]]]);
+  assert.deepEqual(deletes, []);
+  assert.equal(await page.getByText("대화 기록 삭제를 마쳤어요.", { exact: true }).count(), 0, "an uncommitted deletion cannot be reported complete");
+  await page.getByText("저장된 삭제 요청을 찾지 못했어요. 이전 대화에서 기록을 확인해 주세요.", { exact: true }).waitFor();
+}));
+
+test("a question saved after the delete click still reaches the model when its save completes late", { timeout: 45000 }, () => withContext(async context => {
+  const owner = await context.newPage(), survivor = await context.newPage();
+  const [before, crossing, followup] = modelTurns;
+  await open(owner);
+  const target = await startWithBinding(owner);
+  await ask(owner);
+  const drawer = await list(owner);
+  await button(drawer, "모든 대화 기록 삭제").click();
+  const resume = Promise.withResolvers();
+  await owner.route("**/api/sessions/browser", async route => {
+    await resume.promise;
+    await route.continue().catch(() => {});
+  });
+  try {
+    await open(survivor);
+    const live = await startWithBinding(survivor);
+    await askModel(survivor, live, before);
+    await stallConfirmedDeletion(owner, survivor, target.sessionId);
+    await holdArchiveListResult(survivor);
+    const beforeCalls = modelPrompts.length;
+    await submitQuestion(survivor, crossing.question);
+    await survivor.waitForFunction(() => !!window.releaseArchiveListResult);
+    await finishPredecessorClear(owner, target, () => owner.evaluate(() => window.releaseArchiveDelete()));
+    await chat(survivor).getByText(before.question, { exact: true }).waitFor({ state: "detached" });
+
+    const response = survivor.waitForResponse(turnResponse, { timeout: 5000 });
+    await survivor.evaluate(() => window.releaseArchiveListResult());
+    await verifyModelReply(survivor, await response, live, crossing, beforeCalls);
+    await askModel(survivor, live, followup);
+    await reloadHome(survivor);
+    await assertCurrent(context, live);
+    await assertArchivedTurns(survivor, [crossing, followup]);
+  } finally {
+    resume.resolve();
+    await survivor.evaluate(() => window.releaseArchiveListResult?.()).catch(() => {});
+    await owner.evaluate(() => window.releaseArchiveDelete?.()).catch(() => {});
+  }
 }));
