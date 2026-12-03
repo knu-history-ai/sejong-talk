@@ -88,7 +88,8 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   const [archiveListStatus, setArchiveListStatus] = useState<"loading" | "ready" | "unavailable">(previewSessions ? "loading" : "ready");
   const [savedChats, setSavedChats] = useState<SavedChat[]>([]);
   const [selectedChat, setSelectedChat] = useState<SavedChat | null>(null);
-  const [archiveError, setArchiveError] = useState("");
+  const [archiveMessage, setArchiveMessage] = useState<{ text: string; scope: "drawer" | "save" } | null>(null);
+  const saveError = archiveMessage?.scope === "save" ? archiveMessage.text : "";
   const [deleteConfirm, setDeleteConfirm] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const archiveId = useRef<string | null>(null);
@@ -469,7 +470,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       return true;
     } catch {
       const message = "대화를 보관하지 못했어요. 브라우저 저장 공간과 설정을 확인해 주세요. 현재 대화는 유지됩니다.";
-      setArchiveError(message);
+      setArchiveError(message, "save");
       setNotice(message);
       return false;
     }
@@ -547,7 +548,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       return true;
     } catch {
       const message = "대화를 보관하지 못했어요. 브라우저 저장 공간과 설정을 확인해 주세요. 현재 대화는 유지됩니다.";
-      setArchiveError(message);
+      setArchiveError(message, "save");
       setNotice(message);
       return false;
     }
@@ -568,6 +569,10 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       // A reservation alone cannot delete records. A later successful clear also removes it.
       void abandonArchiveDeletion(intent.archiveGeneration, intent.id).catch(() => {});
     }
+  }
+
+  function setArchiveError(text: string, scope: "drawer" | "save" = "drawer") {
+    setArchiveMessage(text ? { text, scope } : null);
   }
 
   function closeSavedChats() {
@@ -1241,7 +1246,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
           <div className="recovery-actions"><button className="outline-button" disabled={deleting} onClick={dismissDeleteIntent}>취소</button><button className="primary-button" disabled={deleting || starting} onClick={deleteAllChats}>{deleting ? "삭제 중…" : "모두 삭제하기"}</button></div>
         </div> : <button className="outline-button" disabled={starting || archiveListStatus !== "ready"} onClick={confirmDeleteAll}>모든 대화 기록 삭제</button>}
       </div>
-      {archiveError && archiveListStatus !== "unavailable" && <p role="alert">{archiveError}</p>}
+      {archiveMessage && archiveListStatus !== "unavailable" && <p role="alert">{archiveMessage.text}</p>}
       {archiveListStatus === "loading" ? <p role="status">이전 대화를 불러오는 중이에요.</p> :
         archiveListStatus === "unavailable" ? <div><p role="alert">이전 대화 목록을 불러오지 못했어요.</p><button className="outline-button" onClick={() => void refreshArchiveList()}>목록 다시 불러오기</button></div> :
         selectedChat ? <>
@@ -1257,10 +1262,10 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       </> : savedChats.length === 0 ? <div className="empty-history"><ChatIcon /><strong>보관된 대화가 없어요</strong><p>{previewSessions ? "질문을 나누면 이곳에 대화가 보관돼요." : "질문을 나눈 뒤 새 대화를 시작하면 여기에 보관돼요."}</p></div> :
         <div className="saved-chat-list">{savedChats.map((chat) => <button key={chat.id} onClick={() => setSelectedChat(chat)}><strong>{chat.title}</strong><span>{new Date(chat.savedAt).toLocaleString("ko-KR")}</span><small>{chat.turns.length}개 질문{chat.sample ? " · 예시 대화" : ""}</small></button>)}</div>}
     </Overlay>}
-    {resetOpen && <Overlay titleId="reset-title" className="reset-modal" onClose={() => setResetOpen(false)}><h2 id="reset-title">지금 대화를 보관하고<br />새 대화를 시작할까요?</h2><p>지금 대화는 이전 대화에 보관돼요.<br />진행 중인 답변은 멈춰요.</p>{archiveError && <p role="alert">{archiveError}</p>}<div className="modal-actions"><button className="outline-button" onClick={() => setResetOpen(false)}>계속 대화하기</button><button className="primary-button" onClick={reset}>새로 시작하기</button></div></Overlay>}
-    {homeConfirm && <Overlay titleId="home-confirm-title" className="reset-modal" onClose={() => setHomeConfirm(false)}><h2 id="home-confirm-title">첫 화면으로 돌아갈까요?</h2><p>현재 대화는 이전 대화에 보관돼요.</p>{archiveError && <p role="alert">{archiveError}</p>}<div className="modal-actions"><button className="outline-button" onClick={() => setHomeConfirm(false)}>계속 대화하기</button><button className="primary-button" onClick={() => void returnHome()}>보관하고 돌아가기</button></div></Overlay>}
+    {resetOpen && <Overlay titleId="reset-title" className="reset-modal" onClose={() => setResetOpen(false)}><h2 id="reset-title">지금 대화를 보관하고<br />새 대화를 시작할까요?</h2><p>지금 대화는 이전 대화에 보관돼요.<br />진행 중인 답변은 멈춰요.</p>{saveError && <p role="alert">{saveError}</p>}<div className="modal-actions"><button className="outline-button" onClick={() => setResetOpen(false)}>계속 대화하기</button><button className="primary-button" onClick={reset}>새로 시작하기</button></div></Overlay>}
+    {homeConfirm && <Overlay titleId="home-confirm-title" className="reset-modal" onClose={() => setHomeConfirm(false)}><h2 id="home-confirm-title">첫 화면으로 돌아갈까요?</h2><p>현재 대화는 이전 대화에 보관돼요.</p>{saveError && <p role="alert">{saveError}</p>}<div className="modal-actions"><button className="outline-button" onClick={() => setHomeConfirm(false)}>계속 대화하기</button><button className="primary-button" onClick={() => void returnHome()}>보관하고 돌아가기</button></div></Overlay>}
     {previewUpdateDialog}
-    {sessionExpired && !previewUpdateMessage && <Overlay titleId="expired-title" className="reset-modal session-expired-modal" onClose={() => {}} dismissible={false}><Icon name="clock" /><h2 id="expired-title">대화 시간이 만료되었어요</h2><p>새 대화를 시작하면<br />세종대왕과 다시 이야기할 수 있어요.</p>{archiveError && <p role="alert">{archiveError}</p>}<div className="modal-actions single-action"><button className="primary-button" onClick={reset}>새 대화 시작하기</button></div></Overlay>}
+    {sessionExpired && !previewUpdateMessage && <Overlay titleId="expired-title" className="reset-modal session-expired-modal" onClose={() => {}} dismissible={false}><Icon name="clock" /><h2 id="expired-title">대화 시간이 만료되었어요</h2><p>새 대화를 시작하면<br />세종대왕과 다시 이야기할 수 있어요.</p>{saveError && <p role="alert">{saveError}</p>}<div className="modal-actions single-action"><button className="primary-button" onClick={reset}>새 대화 시작하기</button></div></Overlay>}
   </main>;
 }
 

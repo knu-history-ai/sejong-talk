@@ -2101,6 +2101,13 @@ for (const [scenario, title] of [
       if (withheld) await b.evaluate(() => { window.holdClearNotice = false; });
       await assertCurrent(context, active);
       await button(second, "닫기").click();
+      if (scenario === "notified") {
+        await button(b, "새 대화").click();
+        const resetDialog = b.getByRole("dialog").filter({ hasText: "지금 대화를 보관하고" });
+        await resetDialog.waitFor();
+        assert.equal(await resetDialog.getByRole("alert").count(), 0);
+        await button(resetDialog, "계속 대화하기").click();
+      }
       await askModel(b, active, followup);
       await b.reload();
       await waitForHome(b);
