@@ -500,8 +500,16 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
 
   function applyDeletionState(state: ArchiveDeletionState) {
     const previous = deletionState.current;
-    if (previous && ((state.instanceId && retiredArchiveInstances.current.has(state.instanceId)) ||
-        (previous.instanceId === state.instanceId && previous.revision > state.revision))) return previous;
+    if (previous) {
+      if (state.instanceId && retiredArchiveInstances.current.has(state.instanceId)) return previous;
+      if (previous.instanceId === state.instanceId && previous.revision > state.revision) return previous;
+      if (previous.instanceId && previous.instanceId !== state.instanceId) {
+        // A full snapshot can establish a reset before a new instance ID exists.
+        // A metadata-only read without an ID cannot supersede a known instance.
+        if (!state.instanceId && !retiredArchiveInstances.current.has(previous.instanceId)) return previous;
+        retiredArchiveInstances.current.add(previous.instanceId);
+      }
+    }
     const { pendingDeletions, instanceId, revision } = state;
     deletionState.current = { pendingDeletions, instanceId, revision };
     setDeletionsPending(pendingDeletions.length > 0);
@@ -584,6 +592,12 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     }
   }
 
+  function cancelDeleteConfirmation() {
+    if (startingRef.current) return;
+    dismissDeleteIntent();
+    setArchiveError("");
+  }
+
   function closeSavedChats() {
     if (startingRef.current) return;
     dismissDeleteIntent();
@@ -596,10 +610,16 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     if (archiveListStatus === "loading") return;
     const saved = archiveFocus.current;
     archiveFocus.current = null;
-    if (!saved?.dialog.open || !historyOpen ||
-        (document.activeElement !== document.body && document.activeElement !== saved.dialog)) return;
-    const matches = saved.dialog.querySelectorAll<HTMLElement>(`[data-archive-focus="${CSS.escape(saved.key)}"]`);
-    const control = matches.length === 1 ? matches[0] : saved.dialog.querySelector<HTMLElement>("[data-archive-fallback]");
+    if (!saved?.dialog.open || !historyOpen) return;
+    const active = document.activeElement;
+    const selector = `[data-archive-focus="${CSS.escape(saved.key)}"]`;
+    if (active !== document.body && active !== saved.dialog &&
+        !(active && saved.dialog.contains(active) && active.matches(`${selector}:disabled`))) return;
+
+    const matches = saved.dialog.querySelectorAll<HTMLElement>(selector);
+    const matchingControl = matches.length === 1 && !matches[0].matches(":disabled") ? matches[0] : null;
+    const retryControl = saved.dialog.querySelector<HTMLElement>('[data-archive-focus="reload"]:not(:disabled)');
+    const control = matchingControl ?? retryControl ?? saved.dialog.querySelector<HTMLElement>("[data-archive-fallback]");
     control?.focus({ preventScroll: true });
   }, [historyOpen, archiveListStatus]);
 
@@ -665,7 +685,10 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       state = await readArchiveDeletionState();
     }
     const latest = applyDeletionState(state);
-    if (latest.instanceId !== state.instanceId || latest.revision !== state.revision) {
+    // Another tab can publish a newer snapshot while this read is returning.
+    // Within the same archive, use its current cleanup receipts.
+    if (latest.instanceId !== state.instanceId ||
+        (state.instanceId && retiredArchiveInstances.current.has(state.instanceId))) {
       throw new Error("Browser archive changed while checking cleanup");
     }
     return latest;
@@ -1289,7 +1312,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
         {deleteConfirm ? <div role="group" aria-label="모든 대화 기록 삭제 확인">
           <strong>모든 대화 기록을 삭제할까요?</strong>
           <p>보관된 기록과 현재 대화를 지우고 진행 중인 답변을 멈춰요. 삭제한 기록은 되돌릴 수 없어요.</p>
-          <div className="recovery-actions"><button className="outline-button" disabled={deleting} onClick={dismissDeleteIntent}>취소</button><button className="primary-button" disabled={deleting || starting} onClick={deleteAllChats}>{deleting ? "삭제 중…" : "모두 삭제하기"}</button></div>
+          <div className="recovery-actions"><button className="outline-button" disabled={deleting} onClick={cancelDeleteConfirmation}>취소</button><button className="primary-button" disabled={deleting || starting} onClick={deleteAllChats}>{deleting ? "삭제 중…" : "모두 삭제하기"}</button></div>
         </div> : <button className="outline-button" data-archive-focus="delete-all" disabled={starting || archiveListStatus !== "ready"} onClick={confirmDeleteAll}>모든 대화 기록 삭제</button>}
       </div>
       {archiveError && <p role="alert">{archiveError}</p>}

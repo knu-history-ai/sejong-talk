@@ -2328,4 +2328,164 @@ test("archive refresh preserves a deletion failure notice when a record is unrea
   assert.ok(await drawer.getByText(/삭제를 완료하지 못했어요/).isVisible(), "refresh must preserve the actionable deletion error");
   assert.ok(await button(page, "삭제 마무리").isVisible());
   await drawer.getByRole("button").filter({ hasText: modelTurns[0].question }).waitFor();
+
+  await button(drawer, "취소").click();
+  await button(page, "삭제 마무리").waitFor({ state: "detached" });
+  await observeNextArchiveListRead(page);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.waitForFunction(() => window.archiveListRendered);
+  assert.ok(!(await drawer.getByText(/삭제를 완료하지 못했어요/).isVisible()), "cancelling must dismiss the deletion error");
+  assert.ok(await drawer.getByText("읽을 수 없는 기록을 제외하고 표시했어요.", { exact: true }).isVisible());
+  await drawer.getByRole("button").filter({ hasText: modelTurns[0].question }).waitFor();
+}));
+
+async function holdArchiveListResult(page) {
+  await page.evaluate(() => {
+    const getAll = IDBObjectStore.prototype.getAll;
+    IDBObjectStore.prototype.getAll = function (...args) {
+      const request = getAll.apply(this, args);
+      const tx = this.transaction;
+      if (this.name === "chats" && tx.db.name.endsWith(":sejong-chat-archive-v2")) {
+        IDBObjectStore.prototype.getAll = getAll;
+        const complete = tx.oncomplete;
+        // Hold delivery to the UI, not the transaction or another tab's writes.
+        tx.oncomplete = event => {
+          window.releaseArchiveListResult = () => {
+            window.releaseArchiveListResult = undefined;
+            complete.call(tx, event);
+          };
+        };
+      }
+      return request;
+    };
+  });
+}
+
+async function observeArchivedAnswer(page, answer) {
+  await page.evaluate(answer => {
+    const getAll = IDBObjectStore.prototype.getAll;
+    IDBObjectStore.prototype.getAll = function (...args) {
+      const request = getAll.apply(this, args);
+      const tx = this.transaction;
+      if (this.name === "chats" && tx.db.name.endsWith(":sejong-chat-archive-v2")) {
+        tx.addEventListener("complete", () => {
+          if (!request.result.some(row => row.turns.some(turn => turn.answer?.text === answer))) return;
+          IDBObjectStore.prototype.getAll = getAll;
+          requestAnimationFrame(() => requestAnimationFrame(() => { window.appliedArchivedAnswer = true; }));
+        });
+      }
+      return request;
+    };
+  }, answer);
+}
+
+for (const checkpoint of ["pending receipts", "final status", "cleanup completed in the other tab"]) {
+  test(`a response saved during deletion retry does not interrupt ${checkpoint}`, { timeout: 45000 }, () => withContext(async context => {
+    const owner = await context.newPage(), survivor = await context.newPage();
+    const deletes = trackSessionDeletes(context);
+    await open(owner);
+    const old = await startWithBinding(owner);
+    await askModel(owner, old, modelTurns[0]);
+    const drawer = await list(owner);
+    await button(drawer, "모든 대화 기록 삭제").click();
+
+    const observe = Promise.withResolvers(), deliverCleanup = Promise.withResolvers();
+    await owner.route("**/api/sessions/browser", async route => {
+      await observe.promise;
+      await route.continue().catch(() => {});
+    });
+    try {
+      await open(survivor);
+      const live = await startWithBinding(survivor);
+      await owner.route("**/api/sessions/current", route => route.abort("failed"), { times: 1 });
+      await button(drawer, "모두 삭제하기").click();
+      await owner.getByText(/기록을 삭제했어요\. 남은 정리는/).waitFor();
+      await owner.unroute("**/api/sessions/browser");
+      observe.resolve();
+      await reloadHome(owner);
+      const retry = button(owner, "삭제 마무리");
+      await retry.waitFor();
+      await observeNextArchiveListRead(owner);
+      await owner.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await owner.waitForFunction(() => window.archiveListRendered);
+
+      if (checkpoint === "final status") {
+        const reachedServer = Promise.withResolvers();
+        await owner.route("**/api/sessions/current", async route => {
+          const response = await route.fetch();
+          assert.equal(response.status(), 409);
+          reachedServer.resolve();
+          await deliverCleanup.promise;
+          await route.fulfill({ response });
+        }, { times: 1 });
+        await retry.click();
+        await withinPhase(reachedServer.promise, "the original cleanup retry reached the server");
+        await holdArchiveListResult(owner);
+        deliverCleanup.resolve();
+      } else {
+        await holdArchiveListResult(owner);
+        await retry.click();
+      }
+
+      await owner.waitForFunction(() => !!window.releaseArchiveListResult);
+      if (checkpoint === "cleanup completed in the other tab") {
+        const otherRetry = button(survivor, "삭제 마무리");
+        await otherRetry.click();
+        await otherRetry.waitFor({ state: "detached" });
+        assert.deepEqual(deletes, [old, old]);
+      }
+      await observeArchivedAnswer(owner, modelTurns[1].answer);
+      await askModel(survivor, live, modelTurns[1]);
+      await owner.waitForFunction(() => window.appliedArchivedAnswer);
+      await owner.evaluate(() => window.releaseArchiveListResult());
+      const done = owner.getByText("대화 기록 삭제를 마쳤어요.", { exact: true });
+      const error = owner.getByText("삭제 상태를 확인하지 못했어요. 잠시 뒤 다시 시도해 주세요.", { exact: true });
+      await done.or(error).waitFor();
+      assert.ok(await done.isVisible(), "one click must complete the original delete and report success");
+      await retry.waitFor({ state: "detached" });
+
+      await askModel(survivor, live, modelTurns[2]);
+      await Promise.all([reloadHome(owner), reloadHome(survivor)]);
+      assert.equal(await retry.count(), 0);
+      await assertCurrent(context, live);
+      await assertArchivedTurns(survivor, modelTurns.slice(1));
+      assert.deepEqual(deletes, [old, old]);
+    } finally {
+      observe.resolve();
+      deliverCleanup.resolve();
+      await owner.evaluate(() => window.releaseArchiveListResult?.()).catch(() => {});
+    }
+  }));
+}
+
+test("keyboard focus moves to an available archive control if the current one is disabled", { timeout: 45000 }, () => withContext(async context => {
+  const page = await context.newPage();
+  await open(page);
+  await askModel(page, await startWithBinding(page), modelTurns[0]);
+  const drawer = await list(page);
+  const row = drawer.getByRole("button").filter({ hasText: modelTurns[0].question });
+  await row.waitFor();
+  const clear = button(drawer, "모든 대화 기록 삭제");
+  await clear.focus();
+  assert.ok(await clear.evaluate(element => element === document.activeElement));
+  await failArchiveListReads(page);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  const reload = button(drawer, "목록 다시 불러오기");
+  await reload.waitFor();
+  assert.ok(await clear.isDisabled());
+  assert.ok(await reload.evaluate(element => element === document.activeElement), "focus must reach the available list retry");
+  await page.evaluate(() => window.restoreListReads());
+  await page.keyboard.press("Enter");
+  await row.waitFor();
+  const close = button(drawer, "닫기");
+  assert.ok(await close.evaluate(element => element === document.activeElement));
+
+  await row.focus();
+  await holdArchiveListResult(page);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.waitForFunction(() => !!window.releaseArchiveListResult);
+  await close.focus();
+  await page.evaluate(() => window.releaseArchiveListResult());
+  await row.waitFor();
+  assert.ok(await close.evaluate(element => element === document.activeElement), "refresh must preserve focus the user moved");
 }));
