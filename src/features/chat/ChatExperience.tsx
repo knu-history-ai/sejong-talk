@@ -73,7 +73,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   const startAttempt = useRef<ReturnType<typeof newChatStartAttempt> | null>(null);
   const [intro, setIntro] = useState(welcome);
   const [recommended, setRecommended] = useState(suggestions);
-  const requestIdRef = useRef<string | null>(null);
+  const answerCancellation = useRef<{ requestId: string; sent: boolean } | null>(null);
   const [started, setStarted] = useState(false);
   const [showSamples, setShowSamples] = useState(false);
   const [question, setQuestion] = useState("");
@@ -217,7 +217,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
         archiveId.current = null;
         activeRequest.current?.abort();
         activeRequest.current = null;
-        requestIdRef.current = null;
+        answerCancellation.current = null;
         setAnswerPhase(null);
         setQuestion("");
         setHistoryOpen(false);
@@ -238,6 +238,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       cancelAudio.current?.();
       const controller = activeRequest.current;
       activeRequest.current = null;
+      answerCancellation.current = null;
       controller?.abort();
       setAnswerPhase(null);
       setLegacyHistory(items => items.map((item) => item.status === "loading" ? { ...item, status: "cancelled" } : item));
@@ -362,7 +363,8 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     const controller = new AbortController();
     activeRequest.current = controller;
     const requestId = browserUuid();
-    requestIdRef.current = null;
+    const cancellation = { requestId, sent: false };
+    answerCancellation.current = cancellation;
     setAnswerPhase("waiting");
     setSourceOpen(false);
     setNotice("");
@@ -375,6 +377,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     const changedOrders = order === undefined ? [] : [order];
     const current = () => activeRequest.current === controller && !controller.signal.aborted && previewTranscript.current === owner;
     const finish = (result: Partial<Conversation>) => {
+      answerCancellation.current = null;
       setAnswerPhase("saving");
       return setHistoryState(items => items.map(item => item.requestId === requestId ? { ...item, ...result } : item),
         result.status === "answered" ? changedOrders : []);
@@ -399,7 +402,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
         if (access.kind === "expired" ||
             (access.kind === "trim" && !turnSurvives(order === undefined ? undefined : owner.receipts.get(order)?.order, access.through))) return;
       }
-      requestIdRef.current = requestId;
+      cancellation.sent = true;
       const response = showSamples
         ? await requestSampleTurn({ requestId, text }, { signal: controller.signal, fail })
         : await requestTurn({ requestId, text }, controller.signal, session);
@@ -417,6 +420,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     } finally {
       if (activeRequest.current === controller) {
         activeRequest.current = null;
+        answerCancellation.current = null;
         setAnswerPhase(null);
       }
     }
@@ -426,8 +430,10 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     cancelAudio.current?.();
     const controller = activeRequest.current;
     const transcript = previewTranscript.current;
-    if (notifyServer && controller && requestIdRef.current && !showSamples) {
-      void cancelTurn(requestIdRef.current, binding.current).catch(() => {
+    const cancellation = answerCancellation.current;
+    answerCancellation.current = null;
+    if (notifyServer && controller && cancellation?.sent && !showSamples) {
+      void cancelTurn(cancellation.requestId, binding.current).catch(() => {
         if (previewSessions && (!transcript || previewTranscript.current !== transcript)) return;
         setNotice("취소 확인에 실패했어요. 새 대화로 초기화할 수 있어요.");
       });
@@ -891,7 +897,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       const controller = activeRequest.current;
       activeRequest.current = null;
       controller?.abort();
-      requestIdRef.current = null;
+      answerCancellation.current = null;
       archiveId.current = null;
       setSavedChats([]);
       setSelectedChat(null);
@@ -1258,11 +1264,12 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     ...voiceLines.map((line, index) => ({ kind: "voice" as const, order: line.order, line, index })),
   ].filter(entry => !visibleOrders || visibleOrders.has(entry.order))
     .sort((a, b) => a.order - b.order);
+  const cancellableAnswer = answerCancellation.current;
   const answerProgress = <div className="answer-bubble" role="status" aria-live="polite" aria-atomic="true">
     <p>{answerPhase === "saving" ? "문답을 정리하고 있단다." : <>잠시만 기다려 주겠느냐?<br />답변을 준비하고 있단다.</>}</p>
     <span className="typing-dots" aria-hidden="true"><i /><i /><i /></span>
     {answerPhase === "waiting" && <button type="button" className="outline-button" onClick={() => {
-      if (historyRef.current.some(item => item.status === "loading")) cancelAnswer();
+      if (cancellableAnswer && answerCancellation.current === cancellableAnswer) cancelAnswer();
     }}>답변 취소</button>}
   </div>;
   const previewUpdateDialog = previewUpdateMessage && (
