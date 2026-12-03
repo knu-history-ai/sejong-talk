@@ -82,7 +82,8 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   const [sessionExpired, setSessionExpired] = useState(false);
   const [previewUpdateMessage, setPreviewUpdateMessage] = useState("");
   const [failNextAnswer, setFailNextAnswer] = useState(false);
-  const [loading, setLoading] = useState(false);
+  const [answerPhase, setAnswerPhase] = useState<"waiting" | "saving" | null>(null);
+  const loading = answerPhase !== null;
   const [sourceOpen, setSourceOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const archiveListRead = useRef<symbol | null>(null);
@@ -217,7 +218,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
         activeRequest.current?.abort();
         activeRequest.current = null;
         requestIdRef.current = null;
-        setLoading(false);
+        setAnswerPhase(null);
         setQuestion("");
         setHistoryOpen(false);
         setDeleteConfirm(false);
@@ -238,7 +239,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       const controller = activeRequest.current;
       activeRequest.current = null;
       controller?.abort();
-      setLoading(false);
+      setAnswerPhase(null);
       setLegacyHistory(items => items.map((item) => item.status === "loading" ? { ...item, status: "cancelled" } : item));
       setSessionExpired(true);
       setSourceOpen(false);
@@ -362,7 +363,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     activeRequest.current = controller;
     const requestId = browserUuid();
     requestIdRef.current = null;
-    setLoading(true);
+    setAnswerPhase("waiting");
     setSourceOpen(false);
     setNotice("");
     const owner = previewTranscript.current;
@@ -373,9 +374,11 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     const pending: Conversation = { question: text, answer: null, status: "loading", order, requestId, turnId };
     const changedOrders = order === undefined ? [] : [order];
     const current = () => activeRequest.current === controller && !controller.signal.aborted && previewTranscript.current === owner;
-    const finish = (result: Partial<Conversation>) => setHistoryState(items =>
-      items.map(item => item.requestId === requestId ? { ...item, ...result } : item),
-      result.status === "answered" ? changedOrders : []);
+    const finish = (result: Partial<Conversation>) => {
+      setAnswerPhase("saving");
+      return setHistoryState(items => items.map(item => item.requestId === requestId ? { ...item, ...result } : item),
+        result.status === "answered" ? changedOrders : []);
+    };
     try {
       // A retry still belongs to the original question and its deletion position.
       const write = setHistoryState(items => previous
@@ -414,7 +417,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     } finally {
       if (activeRequest.current === controller) {
         activeRequest.current = null;
-        setLoading(false);
+        setAnswerPhase(null);
       }
     }
   }
@@ -431,7 +434,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     }
     activeRequest.current = null;
     controller?.abort();
-    setLoading(false);
+    setAnswerPhase(null);
     setHistoryState(items => items.some(item => item.status === "loading")
       ? items.map(item => item.status === "loading" ? { ...item, status: "cancelled" } : item) : items);
   }
@@ -445,7 +448,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
 
   function expireSession() {
     cancelAnswer();
-    setLoading(false);
+    setAnswerPhase(null);
     setHistoryState((items) => items.map((item) => item.status === "loading" ? { ...item, status: "cancelled" } : item));
     setSessionExpired(true);
     setSourceOpen(false);
@@ -899,7 +902,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       setQuestionMode("text");
       setVoiceRevision((value) => value + 1);
       setQuestion("");
-      setLoading(false);
+      setAnswerPhase(null);
       setSourceOpen(false);
       setResetOpen(false);
       setSessionExpired(false);
@@ -988,7 +991,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       setStarting(false);
     }
     setQuestion("");
-    setHistoryState([]); setLoading(false); setSourceOpen(false);
+    setHistoryState([]); setAnswerPhase(null); setSourceOpen(false);
     voiceLinesRef.current = []; nextOrder.current = 0;
     setVoiceLines([]); setVoiceRevision((value) => value + 1); setQuestionMode("text");
     archiveId.current = null;
@@ -1255,6 +1258,13 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     ...voiceLines.map((line, index) => ({ kind: "voice" as const, order: line.order, line, index })),
   ].filter(entry => !visibleOrders || visibleOrders.has(entry.order))
     .sort((a, b) => a.order - b.order);
+  const answerProgress = <div className="answer-bubble" role="status" aria-live="polite" aria-atomic="true">
+    <p>{answerPhase === "saving" ? "문답을 정리하고 있단다." : <>잠시만 기다려 주겠느냐?<br />답변을 준비하고 있단다.</>}</p>
+    <span className="typing-dots" aria-hidden="true"><i /><i /><i /></span>
+    {answerPhase === "waiting" && <button type="button" className="outline-button" onClick={() => {
+      if (historyRef.current.some(item => item.status === "loading")) cancelAnswer();
+    }}>답변 취소</button>}
+  </div>;
   const previewUpdateDialog = previewUpdateMessage && (
     <Overlay titleId="preview-update-title" className="reset-modal" onClose={() => {}} dismissible={false}>
       <h2 id="preview-update-title">테스트 버전이 바뀌었어요</h2>
@@ -1343,7 +1353,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
               <div className="message sejong-message"><Avatar /><div className="answer-content">
                 <strong className="speaker-name">세종대왕</strong>
                 {item.status === "answered" && <div className="answer-bubble"><p>{item.answer?.text}</p></div>}
-                {item.status === "loading" && <div className="answer-bubble" role="status" aria-live="polite" aria-atomic="true"><p>잠시만 기다려 주겠느냐?<br />답변을 준비하고 있단다.</p><span className="typing-dots" aria-label="답변 준비 중"><i /><i /><i /></span><button type="button" className="outline-button" onClick={() => cancelAnswer()}>답변 취소</button></div>}
+                {item.status === "loading" && answerProgress}
                 {item.status === "failed" && <div className="answer-bubble error-bubble" role="alert"><p>{item.error?.message ?? "답변을 가져오지 못했어요. 다시 시도해 주세요."}</p><div className="recovery-actions"><button className="primary-button" disabled={loading || starting || sessionExpired || item.error?.retryable === false} onClick={() => retry(index)}>다시 시도</button><button className="outline-button" disabled={loading || starting || sessionExpired} onClick={() => selectQuestion(item.question)}>질문 수정하기</button></div></div>}
                 {item.status === "cancelled" && <div className="answer-bubble cancelled-bubble"><p>답변 준비를 멈췄어요.</p></div>}
                 {item.status === "answered" && index === history.length - 1 && !loading && !sessionExpired && <>
@@ -1353,11 +1363,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
               </div></div>
             </div>;
             })}
-            {loading && !orderedTranscript.some(entry => entry.kind === "turn" && entry.item.status === "loading") &&
-              <div className="answer-bubble" role="status">
-                <p>답변을 준비하고 있단다.</p>
-                <button type="button" className="outline-button" onClick={() => cancelAnswer()}>답변 취소</button>
-              </div>}
+            {loading && !orderedTranscript.some(entry => entry.kind === "turn" && entry.item.status === "loading") && answerProgress}
           </div>
           {notice && <div className="service-notice" role="status"><Icon name="info" /><p>{notice}</p><button aria-label="안내 닫기" onClick={() => setNotice("")}><Icon name="close" /></button></div>}
         </section>

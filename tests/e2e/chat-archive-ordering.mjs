@@ -2956,6 +2956,7 @@ for (const [action, description] of [
   ["retry", "discard a stale retry without a clear notice"],
   ["cancel", "cancel its hidden answer after a clear"],
   ["failure", "recover from a late failed answer without reviving its cleared question"],
+  ["save", "finish saving a received answer without offering cancellation"],
 ]) {
   test(`a successor can ${description} and continue in the same session`, { timeout: 45000 }, () => withContext(async context => {
     const owner = await context.newPage(), survivor = await context.newPage();
@@ -2977,6 +2978,7 @@ for (const [action, description] of [
       await open(survivor);
       const live = await startWithBinding(survivor);
       await askModel(survivor, live, before);
+      const beforeCalls = modelPrompts.length;
       await survivor.route("**/api/turns", async route => {
         if (retry) return route.abort("connectionreset");
         const response = await route.fetch();
@@ -3004,9 +3006,21 @@ for (const [action, description] of [
         const cancel = button(chat(survivor), "답변 취소");
         assert.ok(await cancel.isVisible(), "a cleared question must not take away the in-flight cancellation control");
         await cancel.click();
-      } else {
+      } else if (action === "failure") {
         await chat(survivor).getByText(crossing.question, { exact: true }).waitFor({ state: "detached" });
         releaseAnswer.resolve();
+      } else {
+        await chat(survivor).getByText(crossing.question, { exact: true }).waitFor({ state: "detached" });
+        await holdArchiveListResult(survivor);
+        const response = survivor.waitForResponse(turnResponse);
+        releaseAnswer.resolve();
+        await survivor.waitForFunction(() => !!window.releaseArchiveListResult);
+        const rows = await survivor.evaluate(readArchiveRows);
+        assert.equal(rows[0]?.turns[0]?.answer?.text, crossing.answer);
+        assert.ok(await survivor.locator("textarea#question").isDisabled());
+        assert.equal(await button(chat(survivor), "답변 취소").count(), 0, "a received answer can no longer be cancelled while being saved");
+        await survivor.evaluate(() => window.releaseArchiveListResult());
+        await verifyModelReply(survivor, await response, live, crossing, beforeCalls);
       }
       await survivor.locator("textarea#question:enabled").waitFor();
       await askModel(survivor, live, followup);
@@ -3014,10 +3028,11 @@ for (const [action, description] of [
       assert.equal(sent.filter(text => text === crossing.question).length, 1);
       await reloadHome(survivor);
       await assertCurrent(context, live);
-      await assertArchivedTurns(survivor, [followup]);
+      await assertArchivedTurns(survivor, action === "save" ? [crossing, followup] : [followup]);
     } finally {
       resume.resolve();
       releaseAnswer.resolve();
+      await survivor.evaluate(() => window.releaseArchiveListResult?.()).catch(() => {});
       await owner.evaluate(() => window.releaseArchiveDelete?.()).catch(() => {});
     }
   }));
