@@ -3839,8 +3839,8 @@ test("a read abort after dispatch still settles the original model request", { t
   await assertArchivedTurns(page, [first, followup]);
 }));
 
-async function failNextTurnOrderRead(page) {
-  await page.evaluate(() => {
+async function failNextTurnOrderRead(page, beforeResult = false) {
+  await page.evaluate(beforeResult => {
     const get = IDBObjectStore.prototype.get;
     const seen = new WeakSet();
     IDBObjectStore.prototype.get = function(key, ...args) {
@@ -3849,15 +3849,17 @@ async function failNextTurnOrderRead(page) {
       if (!seen.has(tx) && this.name === "meta" && key === "operation-order" && tx.mode === "readonly" &&
           tx.objectStoreNames.length === 1 && tx.db.name.endsWith(":sejong-chat-archive-v2")) {
         IDBObjectStore.prototype.get = get;
-        request.addEventListener("success", () => {
+        const fail = () => {
           window.failedTurnOrderRead = true;
           tx.abort();
-        }, { once: true });
+        };
+        if (beforeResult) fail();
+        else request.addEventListener("success", fail, { once: true });
       }
       seen.add(tx);
       return request;
     };
-  });
+  }, beforeResult);
 }
 
 test("a fixed question keeps its draft after a successor's first post-clear order read fails", { timeout: 45000 }, () => withContext(async context => {
@@ -4113,4 +4115,93 @@ for (const failOrderRead of [false, true]) {
       await b.evaluate(() => window.releaseDispatchCompletion?.()).catch(() => {});
     }
   }));
+}
+
+async function checkDelayedArchiveAcknowledgement(context, { afterClear, missedNotice, failOrderRead, beforeResult = false }) {
+  const owner = await context.newPage(), survivor = await context.newPage();
+  const [old, crossing, followup] = modelTurns;
+  const releaseStatus = Promise.withResolvers(), releaseReply = Promise.withResolvers(), replyReady = Promise.withResolvers();
+  await controlArchiveNotifications(survivor);
+  await open(owner);
+  const target = await startWithBinding(owner);
+  await ask(owner);
+  const drawer = await list(owner);
+  await button(drawer, "모든 대화 기록 삭제").click();
+  await owner.route("**/api/sessions/browser", async route => {
+    await releaseStatus.promise;
+    await route.continue().catch(() => {});
+  });
+
+  async function clearPredecessor() {
+    await finishPredecessorClear(owner, target, () => button(drawer, "모두 삭제하기").click());
+    if (missedNotice) await survivor.waitForFunction(() => window.sawWithheldClear);
+    else await chat(survivor).getByText(crossing.question, { exact: true }).waitFor({ state: "detached" });
+  }
+
+  try {
+    await open(survivor);
+    const live = await startWithBinding(survivor);
+    await askModel(survivor, live, old);
+    await survivor.route("**/api/turns", async route => {
+      const response = await route.fetch();
+      replyReady.resolve(response.status());
+      await releaseReply.promise;
+      await route.fulfill({ response }).catch(() => {});
+    }, { times: 1 });
+    await submitQuestion(survivor, crossing.question);
+    assert.equal(await withinPhase(replyReady.promise, "waiting for the held model reply"), 200);
+    await chat(survivor).getByText(crossing.question, { exact: true }).waitFor();
+    if (missedNotice) await survivor.evaluate(() => { window.holdClearNotice = true; });
+    if (afterClear) await clearPredecessor();
+
+    await holdArchiveListResult(survivor);
+    if (failOrderRead) await failNextTurnOrderRead(survivor, beforeResult);
+    const delivered = survivor.waitForResponse(turnResponse);
+    releaseReply.resolve();
+    assert.equal((await (await delivered).json()).answer.text, crossing.answer);
+    await survivor.waitForFunction(() => !!window.releaseArchiveListResult);
+    if (failOrderRead) assert.equal(await survivor.evaluate(() => window.failedTurnOrderRead), true);
+    if (!afterClear) {
+      await watchForDeletedAnswer(survivor, crossing.answer);
+      await clearPredecessor();
+    }
+
+    await survivor.evaluate(() => window.releaseArchiveListResult());
+    await survivor.locator("textarea#question:enabled").waitFor();
+    const expectedCount = afterClear ? 1 : 0;
+    for (const text of [crossing.question, crossing.answer]) {
+      assert.equal(await chat(survivor).getByText(text, { exact: true }).count(), expectedCount, text);
+    }
+    const prompt = await askModel(survivor, live, followup);
+    const history = prompt.split("[사용자 질문]")[0];
+    for (const text of [old.question, old.answer]) assert.ok(!history.includes(text), text);
+    for (const text of [crossing.question, crossing.answer]) {
+      assert.equal(history.split(text).length - 1, expectedCount, text);
+    }
+    if (!afterClear) assert.equal(await survivor.evaluate(() => window.deletedAnswerAppeared), false);
+
+    await reloadHome(survivor);
+    await assertCurrent(context, live);
+    await assertArchivedTurns(survivor, afterClear ? [crossing, followup] : [followup]);
+  } finally {
+    releaseReply.resolve();
+    releaseStatus.resolve();
+    await survivor.evaluate(() => window.releaseArchiveListResult?.()).catch(() => {});
+  }
+}
+
+for (const afterClear of [false, true]) {
+  for (const missedNotice of [false, true]) {
+    for (const failOrderRead of [false, true]) {
+      const name = `delayed archive acknowledgement: reply ${afterClear ? "after" : "before"} clear, notice ${missedNotice ? "missed" : "received"}, order read ${failOrderRead ? "fails once" : "succeeds"}`;
+      test(name, { timeout: 45000 }, () => withContext(context =>
+        checkDelayedArchiveAcknowledgement(context, { afterClear, missedNotice, failOrderRead })));
+    }
+  }
+}
+
+for (const afterClear of [false, true]) {
+  test(`missed clear and a read aborted before any result: reply ${afterClear ? "after" : "before"} clear`,
+    { timeout: 45000 }, () => withContext(context =>
+      checkDelayedArchiveAcknowledgement(context, { afterClear, missedNotice: true, failOrderRead: true, beforeResult: true })));
 }

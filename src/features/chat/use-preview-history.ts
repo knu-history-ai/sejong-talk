@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { mergeConversationTurns, type Conversation, type OrderedVoiceLine } from "./chat-history";
-import { observeArchiveOrder, saveArchive, turnSurvives, type ArchivePosition, type ArchiveSnapshot } from "./chat-history-v2";
+import { observeArchiveOrder, observeReceivedTurnOrder, saveArchive, turnSurvives, type ArchivePosition, type ArchiveSnapshot } from "./chat-history-v2";
 
 type TurnReceipt = { ready: Promise<number>; order?: number };
 export type PreviewTranscript = {
@@ -15,10 +15,11 @@ export type PreviewTranscript = {
 
 /** Capture the turn's place relative to deletes at the time of the event, before waiting on any other write. */
 export function markTurnActivity(
-  transcript: PreviewTranscript, orders: readonly number[], knownOrderAtDelivery = transcript.start.order,
+  transcript: PreviewTranscript, orders: readonly number[], receivedTurn?: { knownCutoff?: number },
 ) {
   if (!orders.length) return Promise.resolve(true);
-  const observed = observeArchiveOrder().then(position => {
+  const knownOrderAtDelivery = receivedTurn?.knownCutoff ?? transcript.start.order;
+  const observed = (receivedTurn ? observeReceivedTurnOrder() : observeArchiveOrder()).then(position => {
     if (position?.instanceId !== transcript.start.instanceId) throw new Error("Browser archive changed");
     return position.order;
   });

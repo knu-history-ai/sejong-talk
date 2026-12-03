@@ -1083,3 +1083,147 @@ test("quota during initial migration preserves the cause and the legacy copy", a
     assert.deepEqual(result, { errorName: "QuotaExceededError", rawPreserved: true, rows: ["preserved-during-quota"] });
   } finally { await page.close(); }
 });
+
+test("a delayed read failure cannot move a received turn past a later delete reservation", { timeout: 15000 }, async () => {
+  const page = await openTab();
+  try {
+    const result = await page.evaluate(async () => {
+      const { generation } = await archive.readArchive();
+      const before = await archive.reserveArchiveOrder();
+      const get = IDBObjectStore.prototype.get;
+      const aborted = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      IDBObjectStore.prototype.get = function (key) {
+        const request = get.call(this, key);
+        if (this.name === "meta" && key === "operation-order") {
+          IDBObjectStore.prototype.get = get;
+          const tx = this.transaction;
+          request.addEventListener("success", () => {
+            const onabort = tx.onabort;
+            tx.onabort = event => {
+              aborted.resolve();
+              void release.promise.then(() => onabort.call(tx, event));
+            };
+            tx.abort();
+          });
+        }
+        return request;
+      };
+      try {
+        const received = archive.observeReceivedTurnOrder();
+        await aborted.promise;
+        const deletion = await archive.reserveArchiveDeletion(generation, null, "later-clear");
+        release.resolve();
+        return { before, deletion, received: await received };
+      } finally {
+        IDBObjectStore.prototype.get = get;
+        release.resolve();
+      }
+    });
+    assert.ok(result.deletion.order > result.before.order);
+    assert.deepEqual(result.received, result.before);
+  } finally { await page.close(); }
+});
+
+test("a received turn retries one recoverable request error in the same readonly transaction", { timeout: 15000 }, async () => {
+  const page = await openTab();
+  try {
+    const result = await page.evaluate(async () => {
+      const before = await archive.reserveArchiveOrder();
+      const get = IDBObjectStore.prototype.get;
+      const transactions = [];
+      let cancelled = false;
+      IDBObjectStore.prototype.get = function (key) {
+        const request = get.call(this, key);
+        if (this.name !== "meta" || key !== "operation-order") return request;
+        transactions.push(this.transaction);
+        if (transactions.length === 1) {
+          // Deliver a cancelable request error while the native readonly transaction is active.
+          request.addEventListener("success", success => {
+            success.stopImmediatePropagation();
+            const error = new Event("error", { bubbles: true, cancelable: true });
+            cancelled = !request.dispatchEvent(error);
+            if (!cancelled) this.transaction.abort();
+          }, { once: true });
+        }
+        return request;
+      };
+      try {
+        const received = await archive.observeReceivedTurnOrder();
+        return { before, received, cancelled, attempts: transactions.length,
+          same: transactions[0] === transactions[1], mode: transactions[0]?.mode };
+      } finally { IDBObjectStore.prototype.get = get; }
+    });
+    assert.equal(result.cancelled, true);
+    assert.equal(result.attempts, 2);
+    assert.equal(result.same, true);
+    assert.equal(result.mode, "readonly");
+    assert.deepEqual(result.received, result.before);
+  } finally { await page.close(); }
+});
+
+for (const commitSecond of [false, true]) {
+  test(`an early received-turn abort ${commitSecond ? "cannot promote a previous generation's marker" : "recovers only the completed cutoff across a later reservation"}`, { timeout: 15000 }, async () => {
+    const page = await openTab();
+    try {
+      const result = await page.evaluate(async commitSecond => {
+        const { generation } = await archive.readArchive();
+        const first = await archive.reserveArchiveDeletion(generation, null, "first");
+        const snapshot = await archive.beginArchiveDeletion(generation, null, "first", first);
+        await archive.finishArchiveLegacyDeletion("first");
+        const markerAtDelivery = localStorage.getItem(legacy.CHAT_CLEAR_EVENT_KEY);
+        const get = IDBObjectStore.prototype.get;
+        const failureDelivered = Promise.withResolvers();
+        const release = Promise.withResolvers();
+        let requestFailure, sawSuccess = false;
+        IDBObjectStore.prototype.get = function (key) {
+          const request = get.call(this, key);
+          if (this.name !== "meta" || key !== "operation-order") return request;
+          IDBObjectStore.prototype.get = get;
+          const tx = this.transaction;
+          request.addEventListener("success", () => { sawSuccess = true; });
+          // Abort before IndexedDB can deliver a result. Delay both failure callbacks,
+          // leaving the database free to reserve or commit the next deletion.
+          request.addEventListener("error", event => {
+            requestFailure = request.error.name;
+            const handler = request.onerror;
+            request.onerror = null;
+            void release.promise.then(() => handler?.call(request, event));
+          }, { once: true });
+          tx.addEventListener("abort", event => {
+            const handler = tx.onabort;
+            tx.onabort = null;
+            failureDelivered.resolve();
+            void release.promise.then(() => handler?.call(tx, event));
+          }, { once: true });
+          tx.abort();
+          return request;
+        };
+        try {
+          const received = archive.observeReceivedTurnOrder();
+          await failureDelivered.promise;
+          const second = await archive.reserveArchiveDeletion(snapshot.generation, null, "second");
+          if (commitSecond) {
+            await archive.beginArchiveDeletion(snapshot.generation, null, "second", second);
+            await archive.finishArchiveLegacyDeletion("second");
+          }
+          const markerAtRecovery = localStorage.getItem(legacy.CHAT_CLEAR_EVENT_KEY);
+          release.resolve();
+          return { first, second, generation: snapshot.generation, markerAtDelivery, markerAtRecovery,
+            requestFailure, sawSuccess, received: await received };
+        } finally {
+          release.resolve();
+          IDBObjectStore.prototype.get = get;
+        }
+      }, commitSecond);
+      assert.equal(result.requestFailure, "AbortError");
+      assert.equal(result.sawSuccess, false);
+      assert.equal(result.markerAtDelivery, "v2:" + result.generation);
+      assert.equal(result.markerAtDelivery !== result.markerAtRecovery, commitSecond);
+      assert.ok(result.second.order > result.first.order);
+      assert.deepEqual(result.received, commitSecond ? undefined : {
+        instanceId: result.first.instanceId, order: result.first.order,
+      });
+    } finally { await page.close(); }
+  });
+}

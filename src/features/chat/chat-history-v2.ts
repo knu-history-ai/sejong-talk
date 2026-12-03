@@ -17,6 +17,7 @@ const DELETE_RESERVATIONS = "delete-reservations";
 const START_POSITIONS = "accepted-start-positions";
 const MAX_START_POSITIONS = 32;
 let orderDatabase: Promise<IDBDatabase> | undefined;
+let readyOrderDatabase: IDBDatabase | undefined;
 const archiveObservation = Symbol("archive observation");
 let lastArchiveObservation = 0;
 
@@ -332,8 +333,11 @@ function openArchive(): Promise<IDBDatabase> {
 
 function openOrderDatabase(): Promise<IDBDatabase> {
   orderDatabase ??= openArchive().then(db => {
+    readyOrderDatabase = db;
     const forget = () => {
       db.close();
+      if (readyOrderDatabase !== db) return;
+      readyOrderDatabase = undefined;
       orderDatabase = undefined;
     };
     db.onversionchange = forget;
@@ -346,15 +350,49 @@ function openOrderDatabase(): Promise<IDBDatabase> {
   return orderDatabase;
 }
 
-/** Observe the order at delivery, independently of when the transcript is archived. */
-export async function observeArchiveOrder(): Promise<ArchivePosition | undefined> {
-  const db = await openOrderDatabase();
+function readArchiveOrder(db: IDBDatabase, received: boolean): Promise<ArchivePosition | undefined> {
   return new Promise((resolve, reject) => {
     const transaction = db.transaction(META);
-    const request = transaction.objectStore(META).get(ARCHIVE_ORDER);
-    transaction.oncomplete = () => resolve(request.result);
+    const store = transaction.objectStore(META);
+    const request = store.get(ARCHIVE_ORDER);
     transaction.onabort = () => reject(transaction.error ?? new Error("Could not read browser archive order"));
+    if (!received) {
+      transaction.oncomplete = () => resolve(request.result);
+      return;
+    }
+
+    // This transaction only reads. A successful request already saw a committed
+    // position, even if the transaction later aborts. Retry a request error once
+    // inside the same snapshot so a newer clear cannot advance this answer.
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = event => {
+      event.preventDefault();
+      try {
+        const retry = store.get(ARCHIVE_ORDER);
+        retry.onsuccess = () => resolve(retry.result);
+      } catch (error) { reject(error); }
+    };
   });
+}
+
+export async function observeArchiveOrder(): Promise<ArchivePosition | undefined> {
+  return readArchiveOrder(await openOrderDatabase(), false);
+}
+
+/** Capture evidence at receipt, before waiting for either a connection or a failed transaction. */
+export async function observeReceivedTurnOrder(): Promise<ArchivePosition | undefined> {
+  let clearAtDelivery: string | null = null;
+  try { clearAtDelivery = window.localStorage.getItem(CHAT_CLEAR_EVENT_KEY); }
+  catch { /* The primary observation does not need the rollback mirror. */ }
+  if (readyOrderDatabase) {
+    try { return await readArchiveOrder(readyOrderDatabase, true); }
+    catch { /* No snapshot was obtained. Only a clear witnessed at delivery is safe. */ }
+  }
+  if (!clearAtDelivery) return;
+  const state = await readArchiveDeletionState();
+  if (clearAtDelivery === `v2:${state.generation}` && state.instanceId && state.clearedThrough !== undefined) {
+    return { instanceId: state.instanceId, order: state.clearedThrough };
+  }
 }
 
 /** Reserve an operation before opening the potentially delayed records transaction. */

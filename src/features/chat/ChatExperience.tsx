@@ -143,7 +143,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     if (changedOrders.length) {
       const state = deletionState.current;
       const access = state && transcriptArchiveAccess(owner, state);
-      markTurnActivity(owner, changedOrders, access?.kind === "trim" ? access.through : undefined);
+      markTurnActivity(owner, changedOrders, { knownCutoff: access?.kind === "trim" ? access.through : undefined });
     }
     const revision = archiveSnapshot.current?.revision ?? -1;
     let snapshot: ArchiveSnapshot | undefined;
