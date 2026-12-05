@@ -12,6 +12,10 @@ import { chromium } from "playwright";
 import { fixed, typed } from "../fixtures/integrated-conversation.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
+const basePath = process.env.SEJONG_BROWSER_BASE_PATH ?? "";
+const preview = basePath !== "";
+const requirePreviewContext = process.env.SEJONG_BROWSER_REQUIRE_PREVIEW_CONTEXT === "1";
+assert.ok(!requirePreviewContext || preview, "The preview context contract requires a nonempty base path");
 let directory;
 let app;
 let stub;
@@ -125,6 +129,7 @@ async function startApp(stubOrigin) {
       NODE_ENV: "development",
       NEXT_TELEMETRY_DISABLED: "1",
       REALTIME_POC_ENABLED: "1",
+      NEXT_PUBLIC_SEJONG_BASE_PATH: basePath,
       APP_ORIGIN: origin,
       OLLAMA_BASE_URL: stubOrigin,
       OLLAMA_MODEL: "qwen3.5:4b-q4_K_M",
@@ -140,7 +145,7 @@ async function startApp(stubOrigin) {
   for (let attempt = 0; attempt < 120; attempt++) {
     if (app.exitCode !== null || app.signalCode !== null) throw new Error("Isolated Next server exited during startup");
     try {
-      const response = await fetch(origin + "/realtime-poc", { signal: AbortSignal.timeout(2000) });
+      const response = await fetch(origin + basePath + "/realtime-poc", { signal: AbortSignal.timeout(2000) });
       if (response.ok) return origin;
     } catch { /* Server is still starting. */ }
     await delay(500);
@@ -159,9 +164,18 @@ async function setupContext(origin, { allowApi, allowSource }) {
       sourceNavigations++;
       return route.fulfill({ contentType: "text/html; charset=utf-8", body: "<h1>모의 사료 원문</h1>" });
     }
-    if (url.origin === origin && (!url.pathname.startsWith("/api/") ||
-      (allowApi && request.method() === "POST" && ["/api/sessions", "/api/turns"].includes(url.pathname)))) {
-      return route.continue();
+    // Next's development font middleware uses a root URL even with basePath.
+    if (url.origin === origin && url.pathname.startsWith("/__nextjs_font/") &&
+      request.method() === "GET" && request.resourceType() === "font") return route.continue();
+    if (url.origin === origin && url.pathname.startsWith(basePath + "/")) {
+      const path = url.pathname.slice(basePath.length);
+      const method = request.method();
+      const readsPreviewSession = preview && path === "/api/sessions/browser" && method === "GET";
+      const startsOrAsks = allowApi && method === "POST" && (
+        ["/api/sessions", "/api/turns"].includes(path) ||
+        (preview && ["/api/sessions/browser", "/api/sessions/prepare"].includes(path))
+      );
+      if (!path.startsWith("/api/") || readsPreviewSession || startsOrAsks) return route.continue();
     }
     unexpected.push(request.method() + " " + url.origin + url.pathname);
     return route.abort();
@@ -182,8 +196,8 @@ async function enter(page) {
   const start = button(page, "세종대왕 만나기");
   try {
     await start.waitFor({ state: "visible", timeout: 8000 });
-  } catch {
-    throw new Error("#114 통합 대화 화면을 찾지 못했습니다. #114가 포함된 체크아웃인지 확인하세요.");
+  } catch (cause) {
+    throw new Error("통합 대화의 ‘세종대왕 만나기’ 버튼을 찾지 못했습니다: " + page.url(), { cause });
   }
   await start.click();
 }
@@ -194,7 +208,7 @@ async function testSample(origin) {
   try {
     const page = await context.newPage();
     watchPage(page, errors);
-    const response = await page.goto(origin + "/realtime-poc?sample=1");
+    const response = await page.goto(origin + basePath + "/realtime-poc?sample=1");
     assert.equal(response.status(), 200);
     await enter(page);
     await page.getByText("예시 대화", { exact: true }).waitFor();
@@ -260,26 +274,52 @@ async function testTypedApi(origin) {
   try {
     const page = await context.newPage();
     watchPage(page, errors);
-    const response = await page.goto(origin + "/realtime-poc");
+    const response = await page.goto(origin + basePath + "/realtime-poc");
     assert.equal(response.status(), 200);
-    const sessionPromise = page.waitForResponse((item) => item.url() === origin + "/api/sessions" && item.request().method() === "POST");
-    await enter(page);
-    const session = await sessionPromise;
+    const postResponse = (path) => page.waitForResponse((item) =>
+      item.url() === origin + basePath + path && item.request().method() === "POST");
+    const [session, preparation] = await Promise.all([
+      postResponse("/api/sessions"),
+      preview ? postResponse("/api/sessions/prepare") : undefined,
+      enter(page),
+    ]);
     assert.equal(session.status(), 201, "Session HTTP status");
-    assert.deepEqual(session.request().postDataJSON(), { characterId: "sejong" });
-    assert.equal((await session.json()).status, "created");
+    const sessionRequest = session.request();
+    assert.deepEqual(sessionRequest.postDataJSON(), { characterId: "sejong" });
+    const activeSession = await session.json();
+    assert.equal(activeSession.status, "created");
+    if (preparation) {
+      assert.equal(preparation.status(), 200, "Session preparation HTTP status");
+      const prepared = await preparation.json();
+      assert.equal(prepared.status, "prepared");
+      assert.equal(prepared.sessionId, activeSession.sessionId);
+      assert.equal(sessionRequest.headers()["x-sejong-session-id"], prepared.sessionId);
+      const startId = sessionRequest.headers()["x-sejong-start-id"];
+      assert.match(startId ?? "", /^[A-Za-z0-9_-]{1,128}$/);
+      assert.equal(startId, preparation.request().headers()["x-sejong-start-id"]);
+    }
     assert.equal(await page.getByText("예시 대화", { exact: true }).count(), 0);
 
     const conversation = page.getByRole("region", { name: "세종대왕과 이야기하기" });
     const turn = conversation.locator(".conversation-turn").filter({ hasText: typed.question });
     await page.getByRole("textbox", { name: "이어서 궁금한 점을 물어보세요" }).fill(typed.question);
     const [turnResponse] = await Promise.all([
-      page.waitForResponse((item) => item.url() === origin + "/api/turns" && item.request().method() === "POST"),
+      postResponse("/api/turns"),
       button(page, "질문 보내기").click(),
     ]);
     assert.equal(turnResponse.status(), 200, "Turn HTTP status");
-    const sent = turnResponse.request().postDataJSON();
+    const turnRequest = turnResponse.request();
+    const { contextAnswerIds, ...sent } = turnRequest.postDataJSON();
     assert.deepEqual(Object.keys(sent).sort(), ["requestId", "text"]);
+    if (preview) {
+      assert.ok(activeSession.generation && activeSession.sessionId);
+      assert.equal(turnRequest.headers()["x-sejong-session-id"], activeSession.sessionId);
+      assert.equal(turnRequest.headers()["x-sejong-generation"], activeSession.generation);
+    }
+    // The deployed preview sends retained answer IDs. A first turn has none.
+    if (preview && (requirePreviewContext || contextAnswerIds !== undefined)) {
+      assert.deepEqual(contextAnswerIds, [], "The first scoped turn must send an empty contextAnswerIds list");
+    } else assert.equal(contextAnswerIds, undefined);
     assert.equal(sent.text, typed.question);
     assert.match(sent.requestId, /^[A-Za-z0-9_-]{1,128}$/);
     const result = await turnResponse.json();
@@ -314,6 +354,7 @@ try {
     headless: true,
     ...(process.env.SEJONG_BROWSER_EXECUTABLE_PATH ? { executablePath: process.env.SEJONG_BROWSER_EXECUTABLE_PATH } : {}),
   });
+  console.log("Checking integrated browser flows at " + (basePath || "/"));
   await testSample(origin);
   await testTypedApi(origin);
 } catch (error) {

@@ -16,9 +16,19 @@ concurrency:
 
 jobs:
   browser-check:
-    name: browser-check
+    name: ${{ matrix.name }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: browser-check
+            base-path: ""
+          - name: browser-check (team path)
+            base-path: /sejong-review
+    env:
+      SEJONG_BROWSER_BASE_PATH: ${{ matrix.base-path }}
     steps:
       - uses: actions/checkout@v7
         with:
