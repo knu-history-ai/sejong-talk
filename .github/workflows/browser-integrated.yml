@@ -1,0 +1,45 @@
+name: Integrated browser
+
+on:
+  pull_request:
+    branches: [dev, main]
+  push:
+    branches: [dev, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: browser-integrated-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  browser-check:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: browser-check
+            base-path: ""
+          - name: browser-check (team path)
+            base-path: /sejong-review
+    env:
+      SEJONG_BROWSER_BASE_PATH: ${{ matrix.base-path }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Install locked dependencies
+        run: npm ci
+      - name: Install pinned Playwright Chromium and Linux dependencies
+        run: npx --no-install playwright install --with-deps --only-shell chromium
+      - name: Exercise integrated UI and real local API
+        run: npm run test:browser:integrated

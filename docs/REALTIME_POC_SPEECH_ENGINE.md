@@ -86,6 +86,24 @@ npm run build
 npm run test:http         # WS 서버 통합 테스트 포함. ElevenLabs 역할을 흉내 냄
 ```
 
+#### 글·모의 음성 대화 브라우저 테스트
+
+실시간 음성과 글 대화를 전환할 수 있는 통합 화면이 있는 체크아웃에서 실행합니다. 브라우저 CI는 기본 경로와 팀 테스트 경로 `/sejong-review`에서 각각 같은 검사를 실행합니다.
+
+```bash
+node --version             # Node 24
+npm ci
+npx --no-install playwright install --only-shell chromium
+npm run test:browser:integrated
+SEJONG_BROWSER_BASE_PATH=/sejong-review npm run test:browser:integrated
+```
+
+`playwright`는 lockfile에 고정되어 있으며 설치 명령은 해당 버전에 맞는 Chromium 헤드리스 셸을 받습니다. CI는 Linux 시스템 의존성도 함께 설치합니다. 각 실행은 임시 디렉터리와 임의의 로컬 포트에서 Next 개발 서버와 Ollama 스텁을 띄우고 종료 시 정리합니다. 로컬 개발 설정과 테스트용 DB는 격리됩니다.
+
+예시 화면에서는 고정 글 답변의 핵심 내용, 모의 음성 문답, 출처 탭, 홈 복귀와 새로고침 후 이전 대화를 확인합니다. 별도의 일반 화면에서는 고정 답변에 해당하지 않는 창제 목적 질문으로 실제 `/api/sessions`와 `/api/turns`의 요청·응답, 검토 완료 사실 카드가 포함된 스텁 요청, 화면의 답변·출처와 URL을 확인합니다. 팀 경로에서는 세션 준비에서 만든 ID가 시작 응답과 글 질문에 이어지는지도 확인합니다. 팀 배포본의 첫 질문에 문맥 ID 필드가 있는지도 검사하려면 팀 경로 명령 앞에 `SEJONG_BROWSER_REQUIRE_PREVIEW_CONTEXT=1`을 추가합니다. 출처 원문은 외부에 접속하지 않고 탭 동작만 모의합니다. API 키, 실제 마이크 또는 외부 음성·모델 연결은 필요 없습니다. 이는 실제 모델의 답변 품질이나 실제 음성 연결을 검증하는 시험이 아닙니다.
+
+오프라인 로컬 확인에서 이미 설치한 브라우저를 사용해야 할 때만 `SEJONG_BROWSER_EXECUTABLE_PATH`에 실행 파일의 절대 경로를 지정할 수 있습니다. 이 경우 고정된 Chromium 설치 자체를 검증한 결과는 아니며, CI는 이 옵션을 사용하지 않습니다.
+
 ### B. 실제 엔진으로 하는 시험 (유료 계정, 실행 전 담당과 확인)
 
 1. `.env.local`에 `REALTIME_POC_ENABLED=1`, `ELEVENLABS_API_KEY`를 넣습니다.
