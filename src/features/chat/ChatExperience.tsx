@@ -44,6 +44,7 @@ const FIXED_ANSWERS: Record<string, { text: string; sources: { id: string; title
 };
 
 function makeFixedTurn(question: string): Conversation | null {
+  if (process.env.NEXT_PUBLIC_SEJONG_PTT_HAIKU === "1") return null;
   const fixed = FIXED_ANSWERS[question.replace(/\s+/g, "")];
   if (!fixed) return null;
   return { question, fixed: true, status: "answered", answer: {

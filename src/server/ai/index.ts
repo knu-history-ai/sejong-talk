@@ -4,6 +4,7 @@ import type { ApprovedTurn, FailedRequest, TurnRequest } from "../../contracts";
 import { loadSejongKnowledgeBase, selectReviewedFactsForQuestion } from "../content/sejong";
 import { parseAnswerDraftFromText, validateAnswerDraft } from "./answer";
 import { requestOllamaCandidate, readOllamaConfig } from "./ollama-request";
+import { requestBedrockCandidate } from "./bedrock-request";
 import {
   buildSejongAnswerPrompt,
   buildSejongPromptInput,
@@ -69,7 +70,9 @@ export async function generateSejongTurn({
       OLLAMA_TIMEOUT_MS: process.env.OLLAMA_TIMEOUT_MS,
       OLLAMA_MAX_ATTEMPTS: process.env.OLLAMA_MAX_ATTEMPTS,
     });
-    const candidate = await requestOllamaCandidate(prompt, config, fetch, signal);
+    const candidate = process.env.SEJONG_PTT_HAIKU === "1"
+      ? await requestBedrockCandidate(prompt, { signal })
+      : await requestOllamaCandidate(prompt, config, fetch, signal);
     const answer = validateAnswerDraft(
       parseAnswerDraftFromText(candidate.text),
       promptInput,

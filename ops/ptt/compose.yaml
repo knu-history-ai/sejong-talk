@@ -1,0 +1,23 @@
+services:
+  web:
+    image: ${PTT_IMAGE:?Set the PTT image tag}
+    restart: unless-stopped
+    env_file:
+      - /opt/sejong-poc-ops/private/ptt.env
+    environment:
+      APP_ORIGIN: https://13.193.31.177
+      NEXT_PUBLIC_SEJONG_BASE_PATH: /ptt
+      NEXT_PUBLIC_SEJONG_PTT_HAIKU: "1"
+      SEJONG_PTT_HAIKU: "1"
+      STT_PROVIDER: azure
+      USAGE_DB_PATH: /app/private/usage/ledger.sqlite
+    volumes:
+      - /opt/sejong-poc-ops/private/ptt-usage:/app/private/usage
+    networks:
+      default:
+        aliases:
+          - sejong-ptt-web
+networks:
+  default:
+    external: true
+    name: sejong-poc_default
