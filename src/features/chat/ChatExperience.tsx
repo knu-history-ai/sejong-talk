@@ -1108,6 +1108,11 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     fixedSpeech.current = null;
   }
 
+  function handleAutoListenChange(checked: boolean) {
+    setAutoListen(checked);
+    if (!checked) cancelAudio.current?.();
+  }
+
   function handleQuestionKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
     event.preventDefault();
@@ -1119,9 +1124,8 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       <Image src={appPath("/images/logo-sejongtalk.png")} alt="세종톡" width={1928} height={815} sizes="140px" preload />
     </button>
     <nav aria-label="대화 설정">
-      <label className="auto-listen"><input type="checkbox" role="switch" checked={autoListen} onChange={(event) => setAutoListen(event.target.checked)} /><span className="switch-track" aria-hidden="true" /><span>자동 듣기</span></label>
       {(deletionsPending || unfinishedClick) && <button type="button" className="outline-button" disabled={starting || finishingDeletion} onClick={retryPreviewDeletion}>삭제 마무리</button>}
-      {started && <><span className="nav-divider" /><button className="outline-button history-trigger" disabled={starting} onClick={openSavedChats}><Icon name="clock" /><span>이전 대화</span><Icon name="chevron" /></button><button className="primary-button new-chat" disabled={starting} onClick={() => setResetOpen(true)}><Icon name="plus" /><span>새 대화</span></button></>}
+      {started && <><button className="outline-button history-trigger" disabled={starting} onClick={openSavedChats}><Icon name="clock" /><span>이전 대화</span><Icon name="chevron" /></button><button className="primary-button new-chat" disabled={starting} onClick={() => setResetOpen(true)}><Icon name="plus" /><span>새 대화</span></button></>}
     </nav>
   </header>;
 
@@ -1214,9 +1218,16 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
           {voiceModeEnabled && <div className="question-mode" role="group" aria-label="질문 방식">
             <button type="button" className={questionMode === "voice" ? "primary-button" : "outline-button"} aria-pressed={questionMode === "voice"} onClick={() => void changeQuestionMode("voice")}><Icon name="mic" /><span>말로 질문</span></button>
             <button type="button" className={questionMode === "text" ? "primary-button" : "outline-button"} aria-pressed={questionMode === "text"} onClick={() => void changeQuestionMode("text")}><Icon name="document" /><span>글로 질문</span></button>
+            {questionMode === "text" && <label className="auto-listen"><input type="checkbox" role="switch" checked={autoListen} onChange={(event) => handleAutoListenChange(event.target.checked)} /><span className="switch-track" aria-hidden="true" /><span>세종 답변 자동 듣기</span></label>}
           </div>}
           <form className="composer" onSubmit={ask} hidden={questionMode === "voice"}>
-            <div className="composer-label"><label htmlFor="question">이어서 궁금한 점을 물어보세요</label><small>{question.length} / 500</small></div>
+            <div className="composer-label">
+              <label htmlFor="question">이어서 궁금한 점을 물어보세요</label>
+              <div className="composer-meta">
+                {!voiceModeEnabled && <label className="auto-listen"><input type="checkbox" role="switch" checked={autoListen} onChange={(event) => handleAutoListenChange(event.target.checked)} /><span className="switch-track" aria-hidden="true" /><span>세종 답변 자동 듣기</span></label>}
+                <small>{question.length} / 500</small>
+              </div>
+            </div>
             <div className={`composer-controls ${voiceModeEnabled ? "text-mode-controls" : ""}`}><textarea ref={input} id="question" value={question} onChange={(event) => setQuestion(event.target.value)} onKeyDown={handleQuestionKeyDown} maxLength={500} rows={2} placeholder={sessionExpired ? "새 대화를 시작해 주세요." : "세종대왕에게 궁금한 것을 물어보세요."} disabled={loading || starting || sessionExpired || voiceBusy} />{!voiceModeEnabled && (showSamples ? <button type="button" className="outline-button mic-button" disabled={loading || starting || sessionExpired} onClick={() => setNotice("예시 대화에서는 음성 질문을 사용할 수 없어요. 글로 입력해 주세요.")}><Icon name="mic" /><span>말로 질문</span></button> : <ChatVoiceButton icon={<Icon name="mic" />} binding={binding.current} draft={question} disabled={loading || sessionExpired || (!previewSessions && starting)} startBlocked={previewSessions && starting} onBeforeRecording={() => cancelAudio.current?.()} onBusyChange={changeVoiceBusy} onSessionExpired={expireVoiceSession} onTranscript={receiveVoiceQuestion} />)}<button className="primary-button send-button" disabled={!question.trim() || loading || starting || sessionExpired || voiceBusy}><Icon name="send" /><span>{loading ? "답변 준비 중" : "질문 보내기"}</span></button></div>
           </form>
           {voiceModeEnabled && started && <VoiceQuestionMode
