@@ -86,5 +86,85 @@
     "url": "https://example.org/private-draft",
     "locator": "검토 전 자료. 답변 근거로 사용하지 않음",
     "checkedAt": null
+  },
+  {
+    "id": "source_encykorea_sejong_enthronement",
+    "title": "세종(世宗)",
+    "institution": "한국민족문화대백과사전",
+    "url": "https://encykorea.aks.ac.kr/Article/E0029857",
+    "locator": "개설 및 생애: 태종의 셋째 아들 충녕대군으로 태어나 1418년 6월 왕세자에 책봉되고 같은 해 8월 조선 제4대 왕으로 즉위했음을 설명하는 문단.",
+    "checkedAt": "2026-12-12T00:00:00+09:00"
+  },
+  {
+    "id": "source_encykorea_jang_yeongsil",
+    "title": "장영실(蔣英實)",
+    "institution": "한국민족문화대백과사전",
+    "url": "https://encykorea.aks.ac.kr/Article/E0048697",
+    "locator": "생애 및 활동사항: 동래현 관노 출신에서 세종에게 발탁되어 혼천의, 자격루 등 천문·과학 기구 제작에 참여한 내용을 설명하는 문단.",
+    "checkedAt": "2026-12-12T00:00:00+09:00"
+  },
+  {
+    "id": "source_encykorea_pyeongyeong",
+    "title": "편경(編磬)",
+    "institution": "한국민족문화대백과사전",
+    "url": "https://encykorea.aks.ac.kr/Article/E0059828",
+    "locator": "역사 및 변천: 세종 때 박연과 함께 아악을 정비하고 경기도 남양의 경돌을 찾아 국내산 편경을 제작하여 궁중 제례악과 조율의 기준으로 삼은 내용을 설명하는 문단.",
+    "checkedAt": "2026-12-12T00:00:00+09:00"
+  },
+  {
+    "id": "source_encykorea_hyangyak_jipseongbang",
+    "title": "향약집성방(鄕藥集成方)",
+    "institution": "한국민족문화대백과사전",
+    "url": "https://encykorea.aks.ac.kr/Article/E0062961",
+    "locator": "개설 및 편찬 경위: 세종 15년(1433) 유효통·노중례·박윤덕 등이 왕명으로 우리 땅의 약재인 향약을 모아 85권으로 편찬한 의약서임을 설명하는 문단.",
+    "checkedAt": "2026-12-12T00:00:00+09:00"
+  },
+  {
+    "id": "source_encykorea_gyeongbokgung",
+    "title": "경복궁(景福宮)",
+    "institution": "한국민족문화대백과사전",
+    "url": "https://encykorea.aks.ac.kr/Article/E0002439",
+    "locator": "개설 및 궁궐 배치: 조선 왕조의 법궁으로서 사정전·강녕전·경회루 등과 함께 세종 때 집현전, 보루각, 간의대, 흠경각 등이 설치된 내용을 설명하는 문단.",
+    "checkedAt": "2026-12-12T00:00:00+09:00"
+  },
+  {
+    "id": "source_encykorea_chiljeongsan",
+    "title": "칠정산(七政算)",
+    "institution": "한국민족문화대백과사전",
+    "url": "https://encykorea.aks.ac.kr/Article/E0058537",
+    "locator": "개설 및 내용: 세종 때 이순지·김담 등이 한양의 위도와 경도를 기준으로 해·달·오행성의 운행과 절기를 계산해 편찬한 역법서임을 설명하는 문단.",
+    "checkedAt": "2026-12-12T00:00:00+09:00"
+  },
+  {
+    "id": "source_encykorea_sagun_yukjin",
+    "title": "사군육진(四郡六鎭)",
+    "institution": "한국민족문화대백과사전",
+    "url": "https://encykorea.aks.ac.kr/Article/E0025393",
+    "locator": "개요 및 설치 과정: 세종 때 최윤덕이 압록강 상류에 4군을, 김종서가 두만강 유역에 6진을 개척하여 북방 국경선을 확정한 내용을 설명하는 문단.",
+    "checkedAt": "2026-12-12T00:00:00+09:00"
+  },
+  {
+    "id": "source_sillok_sejong_reading_gusosugan",
+    "title": "대신들이 세자 책봉을 청하고 임금의 호학 일화를 전하다",
+    "institution": "국사편찬위원회 조선왕조실록",
+    "url": "https://sillok.history.go.kr/id/kda_10512023_001",
+    "locator": "세종실록 22권, 세종 5년 12월 23일 경오 1/1 기사. 잠저 시절 병환 중에도 독서를 그치지 않아 태종이 서책을 감추게 했으나 곁에 남은 《구소수간》을 끝까지 읽었다는 대목.",
+    "checkedAt": "2026-12-12T00:00:00+09:00"
+  },
+  {
+    "id": "source_encykorea_jinhyulcheong",
+    "title": "진휼청(賑恤廳)",
+    "institution": "한국민족문화대백과사전",
+    "url": "https://encykorea.aks.ac.kr/Article/E0027385",
+    "locator": "개설 및 연혁: 흉년이나 기근 시 백성을 구제하던 구휼 제도와, 의창·상평창 등을 통해 빈민에게 곡식을 나누어 주며 구황을 살핀 내용을 설명하는 문단.",
+    "checkedAt": "2026-12-12T00:00:00+09:00"
+  },
+  {
+    "id": "source_sillok_sejong_yugseon",
+    "title": "영의정 유정현 등이 소선 때문에 수척해지자 육선을 올릴 것을 청하다",
+    "institution": "국사편찬위원회 조선왕조실록",
+    "url": "https://sillok.history.go.kr/id/kda_10110011_002",
+    "locator": "세종실록 5권, 세종 1년 10월 11일 임오 2/2 기사. 세종이 상중과 재계 중에 채식인 소선을 들다가 수척해지자 신하들이 기력 회복을 위해 고기 반찬(육선)을 올리도록 청한 대목.",
+    "checkedAt": "2026-12-12T00:00:00+09:00"
   }
 ]
