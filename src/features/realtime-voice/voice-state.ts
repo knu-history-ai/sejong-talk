@@ -2,6 +2,8 @@
  * 실시간 음성 PoC의 화면 상태. ElevenLabs Speech Engine SDK 이벤트를 이 상태로만 바꿔서
  * 화면(#93/PR #94)은 SDK를 몰라도 되게 한다. 이름은 PR #94의 샘플 이벤트와 맞췄다.
  */
+import type { SourceView } from "@/contracts";
+
 export type VoicePhase =
   | "idle" // 시작 전
   | "requestingMic" // 마이크 권한 확인 중
@@ -68,7 +70,7 @@ export const VOICE_ERROR_MESSAGES: Record<VoiceErrorCode, { title: string; messa
   },
 };
 
-export type VoiceLine = { role: "user" | "agent"; text: string };
+export type VoiceLine = { role: "user" | "agent"; text: string; sources?: SourceView[] };
 
 export type VoiceState = {
   phase: VoicePhase;
@@ -110,7 +112,7 @@ export type VoiceEvent =
   | { type: "connected"; conversationId: string; at: number }
   | { type: "ready"; at: number; fallback: boolean }
   | { type: "userFinal"; text: string; at: number }
-  | { type: "agentText"; text: string }
+  | { type: "agentText"; text: string; sources?: SourceView[] }
   | { type: "mode"; mode: "speaking" | "listening"; at: number }
   /** localBargeInAt: 이 끼어들기 신호와 같은 답변에서 짝이 된 브라우저 감지 시각. 없으면 지연을 재지 않는다. */
   | { type: "interruption"; at: number; localBargeInAt?: number | null }
@@ -201,7 +203,13 @@ export function voiceReducer(state: VoiceState, event: VoiceEvent): VoiceState {
       };
     case "agentText":
       if (!isVoiceLive(state.phase)) return state;
-      return { ...state, lines: [...state.lines, { role: "agent", text: event.text }] };
+      return {
+        ...state,
+        lines: [
+          ...state.lines,
+          { role: "agent", text: event.text, ...(event.sources ? { sources: event.sources } : {}) },
+        ],
+      };
     case "mode": {
       if (!isVoiceLive(state.phase)) return state;
       if (event.mode === "listening") {

@@ -36,7 +36,7 @@ export function mergeConversationTurns(history: Conversation[], voiceLines: Orde
     } else if (pending) {
       voiceTurns.push({ ...pending, status: "answered", answer: {
         answerId: `voice_${pending.turnId ?? browserUuid()}`, kind: "conversation", text: line.text,
-        factIds: [], sources: [], personaVersion: "voice", contentVersion: "voice",
+        factIds: [], sources: line.sources ?? [], personaVersion: "voice", contentVersion: "voice",
       } });
       pending = undefined;
     }

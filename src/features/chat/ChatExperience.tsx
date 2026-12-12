@@ -1,6 +1,7 @@
 "use client";
 
 import Image from "next/image";
+import type { SourceView } from "@/contracts";
 import { appPath, APP_SESSION_CHANGE_KEY } from "../../lib/app-scope";
 import { browserUuid } from "../../lib/browser-uuid";
 import { requestSampleTurn } from "./sample-turn";
@@ -97,6 +98,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   const [autoListen, setAutoListen] = useState(false);
   const [questionMode, setQuestionMode] = useState<"text" | "voice">("text");
   const [voiceRevision, setVoiceRevision] = useState(0);
+  const [voicePhase, setVoicePhase] = useState<VoicePhase>("idle");
   const [voiceLines, setVoiceLines] = useState<OrderedVoiceLine[]>([]);
   const [homeConfirm, setHomeConfirm] = useState(false);
   const [speed, setSpeed] = useState(1);
@@ -320,7 +322,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     const container = dialogue.current;
     if (!container) return;
     container.scrollTo({ top: container.scrollHeight, behavior: "smooth" });
-  }, [history, voiceLines, loading]);
+  }, [history, voiceLines, loading, voicePhase]);
   useEffect(() => {
     if (!sourceOpen) return;
     const frame = requestAnimationFrame(() => {
@@ -1108,6 +1110,11 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     fixedSpeech.current = null;
   }
 
+  function handleAutoListenChange(checked: boolean) {
+    setAutoListen(checked);
+    if (!checked) cancelAudio.current?.();
+  }
+
   function handleQuestionKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
     event.preventDefault();
@@ -1119,9 +1126,8 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       <Image src={appPath("/images/logo-sejongtalk.png")} alt="세종톡" width={1928} height={815} sizes="140px" preload />
     </button>
     <nav aria-label="대화 설정">
-      <label className="auto-listen"><input type="checkbox" role="switch" checked={autoListen} onChange={(event) => setAutoListen(event.target.checked)} /><span className="switch-track" aria-hidden="true" /><span>자동 듣기</span></label>
       {(deletionsPending || unfinishedClick) && <button type="button" className="outline-button" disabled={starting || finishingDeletion} onClick={retryPreviewDeletion}>삭제 마무리</button>}
-      {started && <><span className="nav-divider" /><button className="outline-button history-trigger" disabled={starting} onClick={openSavedChats}><Icon name="clock" /><span>이전 대화</span><Icon name="chevron" /></button><button className="primary-button new-chat" disabled={starting} onClick={() => setResetOpen(true)}><Icon name="plus" /><span>새 대화</span></button></>}
+      {started && <><button className="outline-button history-trigger" disabled={starting} onClick={openSavedChats}><Icon name="clock" /><span>이전 대화</span><Icon name="chevron" /></button><button className="primary-button new-chat" disabled={starting} onClick={() => setResetOpen(true)}><Icon name="plus" /><span>새 대화</span></button></>}
     </nav>
   </header>;
 
@@ -1185,7 +1191,11 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
                 const { line, index } = entry;
                 return <div className={`message ${line.role === "user" ? "student-message" : "sejong-message"}`} key={`voice-${index}`}>
                   {line.role === "agent" && <Avatar />}
-                  <div className="min-w-0"><strong className="speaker-name">{line.role === "user" ? "나 · 음성" : "세종대왕 · 음성"}</strong><div className="answer-bubble"><p>{line.text}</p></div></div>
+                  <div className={line.role === "agent" ? "min-w-0 answer-content" : "min-w-0"}>
+                    <strong className="speaker-name">{line.role === "user" ? "나 · 음성" : "세종대왕 · 음성"}</strong>
+                    <div className="answer-bubble"><p>{line.text}</p></div>
+                    {line.role === "agent" && <VoiceAnswerSources sources={line.sources ?? []} panelId={`voice-answer-sources-${index}`} />}
+                  </div>
                   {line.role === "user" && <Avatar student />}
                 </div>;
               }
@@ -1200,11 +1210,23 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
                 {item.status === "cancelled" && <div className="answer-bubble cancelled-bubble"><p>답변 준비를 멈췄어요.</p></div>}
                 {item.status === "answered" && index === history.length - 1 && !loading && !sessionExpired && <>
                 {!item.fixed && <div className="answer-actions">{!showSamples && item.answer?.answerId ? <ChatAnswerAudio key={item.answer.answerId} answerId={item.answer.answerId} binding={binding.current} speed={speed} autoPlay={autoListen} disabled={voiceBusy || sessionExpired || (!previewSessions && starting) || (voiceModeEnabled && questionMode === "voice")} startBlocked={previewSessions && starting} cancelRef={cancelAudio} onSessionExpired={expireVoiceSession} icon={<Icon name="speaker" />} /> : <button className="primary-button listen-button" onClick={() => setNotice("예시 대화에서는 답변 듣기를 사용할 수 없어요.")}><Icon name="speaker" />답변 듣기</button>}<div className="speed-control"><span id="speed-label">재생 속도</span><div role="group" aria-labelledby="speed-label">{[0.8, 1, 1.2].map((value) => <button key={value} aria-pressed={speed === value} onClick={() => setSpeed(value)}>{value}배</button>)}</div></div></div>}
-                <div className="source-card" ref={sourceCard}><button className="source-toggle" aria-expanded={sourceOpen} aria-controls="answer-sources" onClick={() => setSourceOpen(!sourceOpen)}><Icon name="document" /><span>이 이야기의 출처 보기</span><Icon name="chevron" /></button>{sourceOpen && <div id="answer-sources">{item.answer?.sources.length ? <ul>{item.answer.sources.map((source) => <li key={source.id}><strong>{source.title}</strong><p>{source.institution}</p>{/^https?:\/\//i.test(source.url) && <a href={source.url} target="_blank" rel="noopener noreferrer">원문 보기</a>}</li>)}</ul> : <p>이 답변에는 연결된 출처가 없어요.</p>}</div>}</div>
+                <AnswerSourcesCard sources={item.answer?.sources ?? []} open={sourceOpen} onToggle={() => setSourceOpen(!sourceOpen)} cardRef={sourceCard} panelId="answer-sources" />
                 </>}
               </div></div>
             </div>;
             })}
+            {voiceModeEnabled && started && questionMode === "voice" && voicePhase === "thinking" && !sessionExpired && (
+              <div className="message sejong-message">
+                <Avatar />
+                <div className="answer-content">
+                  <strong className="speaker-name">세종대왕 · 음성</strong>
+                  <div className="answer-bubble" role="status" aria-live="polite" aria-atomic="true">
+                    <p>잠시만 기다려 주겠느냐?<br />답변을 준비하고 있단다.</p>
+                    <span className="typing-dots" aria-label="답변 준비 중"><i /><i /><i /></span>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
           {notice && <div className="service-notice" role="status"><Icon name="info" /><p>{notice}</p><button aria-label="안내 닫기" onClick={() => setNotice("")}><Icon name="close" /></button></div>}
         </section>
@@ -1214,9 +1236,16 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
           {voiceModeEnabled && <div className="question-mode" role="group" aria-label="질문 방식">
             <button type="button" className={questionMode === "voice" ? "primary-button" : "outline-button"} aria-pressed={questionMode === "voice"} onClick={() => void changeQuestionMode("voice")}><Icon name="mic" /><span>말로 질문</span></button>
             <button type="button" className={questionMode === "text" ? "primary-button" : "outline-button"} aria-pressed={questionMode === "text"} onClick={() => void changeQuestionMode("text")}><Icon name="document" /><span>글로 질문</span></button>
+            {questionMode === "text" && <label className="auto-listen"><input type="checkbox" role="switch" checked={autoListen} onChange={(event) => handleAutoListenChange(event.target.checked)} /><span className="switch-track" aria-hidden="true" /><span>세종 답변 자동 듣기</span></label>}
           </div>}
           <form className="composer" onSubmit={ask} hidden={questionMode === "voice"}>
-            <div className="composer-label"><label htmlFor="question">이어서 궁금한 점을 물어보세요</label><small>{question.length} / 500</small></div>
+            <div className="composer-label">
+              <label htmlFor="question">이어서 궁금한 점을 물어보세요</label>
+              <div className="composer-meta">
+                {!voiceModeEnabled && <label className="auto-listen"><input type="checkbox" role="switch" checked={autoListen} onChange={(event) => handleAutoListenChange(event.target.checked)} /><span className="switch-track" aria-hidden="true" /><span>세종 답변 자동 듣기</span></label>}
+                <small>{question.length} / 500</small>
+              </div>
+            </div>
             <div className={`composer-controls ${voiceModeEnabled ? "text-mode-controls" : ""}`}><textarea ref={input} id="question" value={question} onChange={(event) => setQuestion(event.target.value)} onKeyDown={handleQuestionKeyDown} maxLength={500} rows={2} placeholder={sessionExpired ? "새 대화를 시작해 주세요." : "세종대왕에게 궁금한 것을 물어보세요."} disabled={loading || starting || sessionExpired || voiceBusy} />{!voiceModeEnabled && (showSamples ? <button type="button" className="outline-button mic-button" disabled={loading || starting || sessionExpired} onClick={() => setNotice("예시 대화에서는 음성 질문을 사용할 수 없어요. 글로 입력해 주세요.")}><Icon name="mic" /><span>말로 질문</span></button> : <ChatVoiceButton icon={<Icon name="mic" />} binding={binding.current} draft={question} disabled={loading || sessionExpired || (!previewSessions && starting)} startBlocked={previewSessions && starting} onBeforeRecording={() => cancelAudio.current?.()} onBusyChange={changeVoiceBusy} onSessionExpired={expireVoiceSession} onTranscript={receiveVoiceQuestion} />)}<button className="primary-button send-button" disabled={!question.trim() || loading || starting || sessionExpired || voiceBusy}><Icon name="send" /><span>{loading ? "답변 준비 중" : "질문 보내기"}</span></button></div>
           </form>
           {voiceModeEnabled && started && <VoiceQuestionMode
@@ -1229,6 +1258,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
             closeScope={previewSessions ? pendingVoiceClose : undefined}
             stopRef={voiceStop}
             onLinesChange={lines => receiveVoiceLines(lines, voiceTranscript)}
+            onPhaseChange={setVoicePhase}
             onSessionExpired={expireVoiceSession}
           />}
           {showSamples && <details className="sample-controls"><summary>예시 상태 확인</summary><p>실제 서비스 연결 전, 오류와 만료 상황을 확인하는 개발용 메뉴예요.</p><label><input type="checkbox" checked={failNextAnswer} disabled={loading || sessionExpired} onChange={(event) => setFailNextAnswer(event.target.checked)} /> 다음 질문에서 답변 오류 보기</label><button className="outline-button" disabled={sessionExpired} onClick={expireSession}>세션 만료 보기</button></details>}
@@ -1286,10 +1316,10 @@ const VOICE_HINT: Record<VoicePhase, string> = {
   error: "대화를 시작하면 세종대왕과 음성으로 이야기할 수 있어요.",
 };
 
-function VoiceQuestionMode({ active, binding, configured, mockEnabled = false, startBlocked, closeScope, stopRef, onLinesChange, onSessionExpired }: {
+function VoiceQuestionMode({ active, binding, configured, mockEnabled = false, startBlocked, closeScope, stopRef, onLinesChange, onPhaseChange, onSessionExpired }: {
   binding?: SessionBinding | null; active: boolean; configured: boolean; mockEnabled?: boolean;
   startBlocked: boolean; closeScope?: VoiceCloseScope;
-  stopRef: { current: (() => Promise<void>) | null }; onLinesChange: (lines: VoiceLine[]) => void; onSessionExpired: () => void;
+  stopRef: { current: (() => Promise<void>) | null }; onLinesChange: (lines: VoiceLine[]) => void; onPhaseChange?: (phase: VoicePhase) => void; onSessionExpired: () => void;
 }) {
   const { state, start, stop } = useSpeechEngineVoice(binding, undefined, closeScope);
   const [mockPhase, setMockPhase] = useState<VoicePhase>("idle");
@@ -1345,7 +1375,11 @@ function VoiceQuestionMode({ active, binding, configured, mockEnabled = false, s
     setMockPhase("thinking");
     const speakTimer = window.setTimeout(() => {
       setMockPhase("speaking");
-      setMockLines((prev) => [...prev, { role: "agent", text: "백성이 쉽게 글을 익혀 자기 뜻을 펼 수 있도록 만들었단다." }]);
+      setMockLines((prev) => [...prev, {
+        role: "agent",
+        text: "백성이 쉽게 글을 익혀 자기 뜻을 펼 수 있도록 만들었단다.",
+        sources: [{ id: "hunminjeongeum-preface", title: "훈민정음 서문과 창제 취지", institution: "국립한글박물관", url: "https://www.hangeul.go.kr" }],
+      }]);
       const listenTimer = window.setTimeout(() => {
         setMockPhase("listening");
       }, 1200);
@@ -1361,6 +1395,7 @@ function VoiceQuestionMode({ active, binding, configured, mockEnabled = false, s
     return () => { if (stopRef.current === activeStop) stopRef.current = null; };
   });
   useEffect(() => { onLinesChange(lines); }, [lines, onLinesChange]);
+  useEffect(() => { onPhaseChange?.(phase); }, [phase, onPhaseChange]);
   useEffect(() => { if (active && !mockEnabled && state.error === "sessionExpired") onSessionExpired(); }, [active, mockEnabled, onSessionExpired, state.error]);
   useEffect(() => { if (!active && !["idle", "ended", "ending"].includes(phase)) void activeStop(); }, [active, phase]);
   return <section className="poc-control-card voice-mode-panel" aria-label="음성 대화" hidden={!active}>
@@ -1382,6 +1417,53 @@ function Scene({ intro = false }: { intro?: boolean }) {
 }
 
 function ChatIcon() { return <Image className="chat-icon" src={appPath("/images/icon-chat.png")} alt="" width={36} height={36} />; }
+function AnswerSourcesCard({ sources, open, onToggle, cardRef, panelId }: {
+  sources: SourceView[];
+  open: boolean;
+  onToggle: () => void;
+  cardRef?: { current: HTMLDivElement | null };
+  panelId: string;
+}) {
+  return (
+    <div className="source-card" ref={cardRef}>
+      <button type="button" className="source-toggle" aria-expanded={open} aria-controls={panelId} onClick={onToggle}>
+        <Icon name="document" />
+        <span>이 이야기의 출처 보기</span>
+        <Icon name="chevron" />
+      </button>
+      {open && (
+        <div id={panelId}>
+          {sources.length ? (
+            <ul>
+              {sources.map((source) => (
+                <li key={source.id}>
+                  <strong>{source.title}</strong>
+                  <p>{source.institution}</p>
+                  {/^https?:\/\//i.test(source.url) && (
+                    <a href={source.url} target="_blank" rel="noopener noreferrer">원문 보기</a>
+                  )}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p>이 답변에는 연결된 출처가 없어요.</p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function VoiceAnswerSources({ sources, panelId }: { sources: SourceView[]; panelId: string }) {
+  const [open, setOpen] = useState(false);
+  const cardRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    cardRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }, [open]);
+  return <AnswerSourcesCard sources={sources} open={open} onToggle={() => setOpen((prev) => !prev)} cardRef={cardRef} panelId={panelId} />;
+}
+
 function Avatar({ student = false }: { student?: boolean }) { return <Image className="avatar" src={appPath(`/images/avatar-${student ? "student" : "sejong"}.png`)} alt="" width={48} height={48} />; }
 
 function getHistoryAnswer(item: Conversation) {
