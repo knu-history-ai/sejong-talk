@@ -148,5 +148,105 @@
       "source_pending_story"
     ],
     "reviewStatus": "rejected"
+  },
+  {
+    "id": "sejong_lineage_enthronement",
+    "characterId": "sejong",
+    "topic": "세종 아버지 가족 태종 충녕대군 즉위 1418년",
+    "text": "세종은 태종 이방원의 셋째 아들 충녕대군으로 태어나, 1418년 왕세자에 책봉된 뒤 같은 해 8월 태종의 양위를 받아 조선 제4대 왕으로 즉위했다.",
+    "sourceIds": [
+      "source_encykorea_sejong_enthronement"
+    ],
+    "reviewStatus": "approved"
+  },
+  {
+    "id": "sejong_jang_yeongsil",
+    "characterId": "sejong",
+    "topic": "장영실 관노 신분 발명품 자격루 혼천의",
+    "text": "세종은 동래현의 관노였던 장영실의 재능을 알아보고 발탁하여, 장영실이 이천 등과 함께 자동 물시계인 자격루와 천문 관측 기구인 혼천의 등을 제작하도록 했다.",
+    "sourceIds": [
+      "source_encykorea_jang_yeongsil"
+    ],
+    "reviewStatus": "approved"
+  },
+  {
+    "id": "sejong_court_music_aak",
+    "characterId": "sejong",
+    "topic": "음악 아악 박연 편경 악기 정비",
+    "text": "세종은 박연과 함께 국가 음악인 아악을 체계적으로 정비하고, 경기도 남양에서 찾은 경돌로 국내산 편경을 제작해 조율과 제례악의 기준으로 삼았다.",
+    "sourceIds": [
+      "source_encykorea_pyeongyeong"
+    ],
+    "reviewStatus": "approved"
+  },
+  {
+    "id": "sejong_hyangyak_jipseongbang",
+    "characterId": "sejong",
+    "topic": "의학 향약집성방 병 고치기 약재 의서",
+    "text": "세종은 백성들이 우리 땅에서 나는 약재로 병을 고칠 수 있도록 1433년(세종 15)에 유효통·노중례·박윤덕 등에게 명해 의학서 《향약집성방》을 편찬하게 했다.",
+    "sourceIds": [
+      "source_encykorea_hyangyak_jipseongbang"
+    ],
+    "reviewStatus": "approved"
+  },
+  {
+    "id": "sejong_gyeongbokgung_palace",
+    "characterId": "sejong",
+    "topic": "경복궁 법궁 집현전 보루각 간의대 흠경각",
+    "text": "세종은 조선의 법궁인 경복궁에서 나랏일을 보며 궁궐 안에 집현전을 두고, 보루각·간의대·흠경각 등을 세워 학문과 과학 연구를 이끌었다.",
+    "sourceIds": [
+      "source_encykorea_gyeongbokgung"
+    ],
+    "reviewStatus": "approved"
+  },
+  {
+    "id": "sejong_chiljeongsan_calendar",
+    "characterId": "sejong",
+    "topic": "달력 칠정산 한양 서울 기준 역법 천문",
+    "text": "세종은 이순지·김담 등에게 명해 우리나라 한양을 기준으로 해와 달, 오행성의 움직임과 절기를 계산한 자주적 역법서 《칠정산》을 편찬하게 했다.",
+    "sourceIds": [
+      "source_encykorea_chiljeongsan"
+    ],
+    "reviewStatus": "approved"
+  },
+  {
+    "id": "sejong_four_commanderies_six_garrisons",
+    "characterId": "sejong",
+    "topic": "영토 확장 4군 6진 최윤덕 김종서 북쪽 땅",
+    "text": "세종은 북방 국경을 안정시키기 위해 최윤덕을 보내 압록강 상류에 4군을 설치하고, 김종서를 보내 두만강 유역에 6진을 개척하여 압록강과 두만강을 잇는 국경선을 확정했다.",
+    "sourceIds": [
+      "source_encykorea_sagun_yukjin"
+    ],
+    "reviewStatus": "approved"
+  },
+  {
+    "id": "sejong_reading_habit_gusosugan",
+    "characterId": "sejong",
+    "topic": "독서 책 읽기 태종 구소수간",
+    "text": "세종은 왕위에 오르기 전부터 병환 중에도 책 읽기를 멈추지 않아, 건강을 걱정한 태종이 방 안의 서책을 거두어 치우게 했는데도 곁에 남아 있던 《구소수간》을 끝까지 읽었다.",
+    "sourceIds": [
+      "source_sillok_sejong_reading_gusosugan"
+    ],
+    "reviewStatus": "approved"
+  },
+  {
+    "id": "sejong_relief_for_poor_people",
+    "characterId": "sejong",
+    "topic": "가난한 굶주리는 백성 도움 진휼 의창 구황",
+    "text": "세종은 흉년이나 기근으로 힘든 백성들을 돕기 위해 의창을 정비하고 곡식을 나누어 주었으며, 구황과 진휼을 전담하는 기구를 두어 백성이 굶주리지 않도록 살폈다.",
+    "sourceIds": [
+      "source_encykorea_jinhyulcheong"
+    ],
+    "reviewStatus": "approved"
+  },
+  {
+    "id": "sejong_favorite_food_meat",
+    "characterId": "sejong",
+    "topic": "좋아하는 음식 고기 반찬 육선 소선 수라",
+    "text": "세종은 평소 수라상에 고기 반찬(육선)을 즐겨 드셨으나 상중이나 재계 때는 채식(소선)을 고수해, 신하들이 기력 회복을 위해 고기 반찬을 올리도록 청할 정도였다.",
+    "sourceIds": [
+      "source_sillok_sejong_yugseon"
+    ],
+    "reviewStatus": "approved"
   }
 ]
