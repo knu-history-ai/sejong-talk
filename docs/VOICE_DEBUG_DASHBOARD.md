@@ -55,7 +55,7 @@ node scripts/summarize-voice-debug.mjs before.json after.json > comparison.md
 | 비교 기준 웹 `9bf2a79`, 음성 `656bfa8` | #144와 팀 안내에 명시된 기준. 이번 작업에서 당시 실측을 재현한 결과는 아님 |
 | 기존 10문항 평가 | #89/#100의 별도 도구. 실시간 음성 전체 지연과 혼동하지 않음 |
 | 개선 전후 실제 JSON | 아직 확보하지 않음. 서버 접속 후 보존된 계측 로그 유무를 확인할 수 있음 |
-| 새 코드 정적 확인 | route 타입 생성·CPU TypeScript noEmit·변경 파일 ESLint·공백 검사 통과 |
+| 새 코드 정적 확인 | route 타입 생성·CPU TypeScript noEmit·변경 파일 ESLint 오류 0·공백 검사 통과. 기존 대화 화면 activeStop Hook 의존성 경고 1개는 남음 |
 | 회귀 검사 | 원문/인증 필드 제외, 세션 분리, 누락값·통계 분모, TTL, 파일 가져오기 검사 5개 작성. 실행 제한에 따라 로컬 실행하지 않음 |
 | 실제 서버 통합·배포 | AWS 로그인 대기. 예정 주소를 배포 완료 주소로 보고하지 않음 |
 | 실제 마이크·재생·모델·모바일 | 미수행 |
