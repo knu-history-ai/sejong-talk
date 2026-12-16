@@ -1,3 +1,4 @@
+import type { MeasuredVoiceTurn } from "./turn-timing";
 /**
  * 실시간 음성 PoC의 화면 상태. ElevenLabs Speech Engine SDK 이벤트를 이 상태로만 바꿔서
  * 화면(#93/PR #94)은 SDK를 몰라도 되게 한다. 이름은 PR #94의 샘플 이벤트와 맞췄다.
@@ -71,6 +72,7 @@ export const VOICE_ERROR_MESSAGES: Record<VoiceErrorCode, { title: string; messa
 export type VoiceLine = { role: "user" | "agent"; text: string };
 
 export type VoiceState = {
+  measuredTurn?: MeasuredVoiceTurn;
   phase: VoicePhase;
   error: VoiceErrorCode | null;
   conversationId: string | null;
@@ -104,6 +106,7 @@ export type VoiceState = {
 };
 
 export type VoiceEvent =
+  | { type: "measuredTurn"; turn: MeasuredVoiceTurn }
   | { type: "start"; at: number }
   | { type: "micGranted" }
   | { type: "fail"; code: VoiceErrorCode }
@@ -168,6 +171,8 @@ export function voiceReducer(state: VoiceState, event: VoiceEvent): VoiceState {
         phase: "requestingMic",
         timing: { ...initialVoiceState.timing, startedAt: event.at },
       };
+    case "measuredTurn":
+      return { ...state, measuredTurn: event.turn };
     case "micGranted":
       return state.phase === "requestingMic" ? { ...state, phase: "connecting" } : state;
     case "fail":

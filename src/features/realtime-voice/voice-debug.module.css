@@ -1,0 +1,25 @@
+.dashboard { max-width: 1480px; margin: 0 auto; padding: 32px 24px 72px; color: #19334a; font-family: Arial, sans-serif; }
+.header { display: flex; align-items: center; justify-content: space-between; gap: 24px; }
+.header h1 { margin: 6px 0 12px; font-size: clamp(24px, 3vw, 34px); font-weight: 700; }
+.header a { color: #075b94; text-decoration: underline; white-space: nowrap; }
+.eyebrow { font-size: 13px; color: #566e80; }
+.versions { margin: 16px 0 24px; font-family: monospace; overflow-wrap: anywhere; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
+.stat { display: flex; flex-direction: column; gap: 12px; padding: 20px; background: #eef5f8; border: 1px solid #d4e2e9; border-radius: 10px; }
+.stat span { color: #526a7a; font-size: 13px; }
+.stat strong { font-size: 20px; font-variant-numeric: tabular-nums; }
+.section { margin-top: 24px; padding: 22px; border: 1px solid #d4e2e9; border-radius: 10px; background: white; }
+.section h2 { margin-bottom: 14px; font-size: 19px; font-weight: 700; }
+.section p { margin: 8px 0; line-height: 1.7; font-size: 14px; }
+.scroll { overflow-x: auto; }
+.dashboard table { border-collapse: collapse; width: 100%; font-size: 13px; font-variant-numeric: tabular-nums; }
+.dashboard caption { text-align: left; padding: 0 0 12px; color: #526a7a; }
+.dashboard th, .dashboard td { text-align: left; padding: 12px 10px; border-bottom: 1px solid #e2eaf0; white-space: nowrap; }
+.dashboard thead { background: #f3f7f9; }
+.controls { display: flex; align-items: end; gap: 16px; flex-wrap: wrap; }
+.controls label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+.controls select, .controls button { border: 1px solid #b3c8d5; border-radius: 6px; min-height: 40px; padding: 8px 12px; background: white; }
+.controls button { background: #075b94; color: white; cursor: pointer; }
+.controls button:disabled { opacity: .5; cursor: default; }
+.comparison { margin-top: 16px; }
+@media (max-width: 600px) { .dashboard { padding: 22px 12px; } .header { align-items: start; flex-direction: column; gap: 6px; } .section { padding: 16px; } .comparison { display: block; overflow-x: auto; } }

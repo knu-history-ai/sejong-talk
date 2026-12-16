@@ -1,5 +1,33 @@
 # 실시간 음성 PoC: Speech Engine 음성 연결·마이크·끼어들기
 
+## Bedrock 백엔드 구간별 지연 (#127)
+
+실제 Bedrock 모듈(`scripts/realtime-poc/bedrock-answer.mjs`)을 연결한 서버의 표준 출력에서
+`"event":"bedrock_publication"`을 찾는다. `requestId` 한 건의 `timings`에 세 구간이 함께 기록된다.
+아래는 형식 설명용 예시이며 실제 API 측정 결과가 아니다.
+
+```json
+{"event":"bedrock_publication","requestId":"voice_example","status":"approved","reason":null,"usage":null,"timings":{"retrievalMs":0.42,"bedrockMs":1234.56,"validationMs":0.18,"totalMs":1236.2}}
+```
+
+| 항목 | 측정 범위 |
+|---|---|
+| `retrievalMs` | 로컬 사료 로딩·복제 및 질문에 맞는 승인 사실 선택. 외부 검색 요청이 아님 |
+| `bedrockMs` | 후보 답변 요청 시작부터 응답 또는 오류까지. 호출 내부에 재시도가 있으면 대기와 재시도 포함 |
+| `validationMs` | JSON 파싱, 사실 ID·출처·길이 검사, 안전 안내 및 최종 상태 결정 |
+| `totalMs` | 답변 생성 함수 진입부터 최종 결과까지. 입력 확인·프롬프트 준비 등 부가 처리 포함 |
+
+`performance.now()` 단조 시계로 측정하며 단위는 ms, 소수 둘째 자리까지 반올림한다.
+실행하지 않은 구간은 `null`이고, 실행했지만 매우 짧은 구간은 `0`일 수 있다.
+실패·시간 초과·취소에도 실행한 구간의 경과 시간이 남으며 `status`와 `reason`을 함께 읽는다.
+예를 들어 Bedrock 시간 초과 시 `bedrockMs`는 경과 시간이고 `validationMs`는 `null`이다.
+`totalMs`는 세 구간의 단순 합과 다를 수 있다. STT·TTS·첫 소리·네트워크 전송/재생 시간은 포함하지 않는다.
+질문·후보 답변·사료 원문·인증 정보는 이 로그에 추가하지 않는다.
+
+모의 검증: `node --conditions=react-server --test tests/voice-timings.test.mjs`.
+실제 측정은 해당 모듈이 연결된 배포본에서 질문 한 번을 보내고 publication 로그 한 줄을 수집한다.
+고정 mock 답변 모드에서는 이 로그가 나오지 않는다. 배포 커밋·모델·성공/차단/실패 상태를 함께 기록한다.
+
 담당: 이유진. 범위는 ElevenLabs Speech Engine 음성 연결, 마이크 입력, 끼어들었을 때 재생 멈춤입니다.
 Bedrock 답변 생성은 정민님, 화면은 선영님(#93/PR #94), 한국어 설정과 지연 측정은 시연님(#95), AWS 서버·배포·통합은 민준님 담당입니다.
 
