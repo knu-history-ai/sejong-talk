@@ -95,6 +95,7 @@ export function readDebugRows(storage: Pick<Storage, "getItem">, key: string): D
 export function writeDebugRow(storage: Pick<Storage, "getItem" | "setItem">, key: string, row: DebugRow) {
   const rows = readDebugRows(storage, key).filter(item => item.id !== row.id);
   rows.push(row);
+  rows.sort((a, b) => a.capturedAt - b.capturedAt || a.number - b.number);
   storage.setItem(key, JSON.stringify(sanitizeDebugRows(rows)));
 }
 

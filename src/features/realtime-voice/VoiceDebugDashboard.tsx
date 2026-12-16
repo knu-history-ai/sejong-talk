@@ -80,16 +80,16 @@ export function VoiceDebugDashboard({ webRevision, voiceRevision }: { webRevisio
       <h2 id="turn-metrics">질문별 측정</h2>
       <div className={styles.scroll}><table>
         <caption>단위 ms · 최장 단계는 측정된 사료 조회·모델·검증 중에서 비교합니다.</caption>
-        <thead><tr>{["질문", "서버 결과", "말끝 추정→인식", "인식→음성 데이터", "인식→SDK 발화", "실제 첫 소리", "사료 조회", "Bedrock", "검증", "서버 전체", "첫 텍스트", "서버 최장 단계", "브라우저 상태"].map(s => <th key={s} scope="col">{s}</th>)}</tr></thead>
+        <thead><tr>{["질문", "수집 시각", "서버 결과", "말끝 추정→인식", "인식→음성 데이터", "인식→SDK 발화", "실제 첫 소리", "사료 조회", "Bedrock", "검증", "서버 전체", "첫 텍스트", "서버 최장 단계", "브라우저 상태"].map(s => <th key={s} scope="col">{s}</th>)}</tr></thead>
         <tbody>{rows.length ? rows.map(row => {
           const stages = [["사료 조회", row.server?.retrievalMs], ["Bedrock", row.server?.bedrockMs], ["검증", row.server?.validationMs]] as const;
           const longest = [...stages].filter(([, value]) => value != null).sort((a, b) => (b[1] ?? 0) - (a[1] ?? 0))[0];
           return <tr key={row.id}>
-            <th scope="row">{row.number}</th><td>{row.server?.finished ? statuses[row.server.status] : row.serverRead === "unavailable" ? "미확인" : "수집 중"}</td>
+            <th scope="row">{row.number}</th><td>{new Date(row.capturedAt).toLocaleTimeString("ko-KR")}</td><td>{row.server?.finished ? statuses[row.server.status] : row.serverRead === "unavailable" ? "미확인" : "수집 중"}</td>
             {[row.micToFinalMs, row.audioDataMs, row.speakingMs, row.speakerStartMs, row.server?.retrievalMs, row.server?.bedrockMs, row.server?.validationMs, row.server?.totalMs, row.server?.firstTextMs].map((v, i) => <td key={i}>{ms(v)}</td>)}
             <td>{longest?.[0] ?? "미측정"}</td><td>{{ waiting: "음성 대기", "audio-detected": "음성 데이터 감지", "connection-error": "연결 오류", ended: "음성 종료" }[row.client]}</td>
           </tr>;
-        }) : <tr><td colSpan={13}>수집된 측정값이 없습니다. 음성 질문 후 확인해 주세요.</td></tr>}</tbody>
+        }) : <tr><td colSpan={14}>수집된 측정값이 없습니다. 음성 질문 후 확인해 주세요.</td></tr>}</tbody>
       </table></div>
     </section>
     <section className={styles.section} aria-labelledby="compare-metrics">
