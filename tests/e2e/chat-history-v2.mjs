@@ -103,7 +103,8 @@ test("failed migration rolls back IndexedDB writes and retains the legacy source
       let failure;
       try {
         IDBObjectStore.prototype.put = function (...args) {
-          if (this.name === "meta") throw new Error("forced migration failure");
+          // Abort after migration has queued the rows and the initial order.
+          if (this.name === "meta" && args[1] === "archive") throw new Error("forced migration failure");
           return put.apply(this, args);
         };
         await archive.readArchive();
@@ -995,3 +996,234 @@ test("an archived successor evicted from the start cache retains only post-click
     assert.deepEqual(result.replay, result.cleared);
   } finally { await page.close(); }
 });
+
+for (const failureMode of ["synchronous", "asynchronous"]) {
+  test(`a readable existing archive remains available when writing its first order is refused (${failureMode})`, async () => {
+    const page = await openTab();
+    try {
+      const result = await page.evaluate(async failureMode => {
+        const read = request => new Promise((resolve, reject) => {
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error);
+        });
+        const oldRow = chat("before-this-commit");
+        const first = indexedDB.open(dbName, 5);
+        first.onupgradeneeded = () => {
+          first.result.createObjectStore("chats", { keyPath: "id" }).put(oldRow);
+          first.result.createObjectStore("meta").put({
+            generation: crypto.randomUUID(), migrationSkipped: 0, revision: 0, pendingDeletions: [],
+          }, "archive");
+        };
+        const old = await read(first);
+        old.close();
+        const put = IDBObjectStore.prototype.put;
+        let denied = 0;
+        let listing;
+        let instanceDuringQuota;
+        try {
+          IDBObjectStore.prototype.put = function(value, key) {
+            if (this.name === "meta" && key === "operation-order") {
+              denied += 1;
+              const quota = new DOMException("Simulated storage quota exhaustion", "QuotaExceededError");
+              if (failureMode === "synchronous") throw quota;
+              const transaction = this.transaction;
+              const request = put.call(this, value, key);
+              request.addEventListener("success", () => {
+                // Exercise delivery through transaction.error rather than a thrown put().
+                Object.defineProperty(transaction, "error", { value: quota });
+                transaction.abort();
+              });
+              return request;
+            }
+            return put.call(this, value, key);
+          };
+          try {
+            const snapshot = await archive.readArchive();
+            listing = { rows: snapshot.chats.map(({ id }) => id) };
+            instanceDuringQuota = snapshot.instanceId;
+          }
+          catch (error) { listing = { error: error.name }; }
+        } finally { IDBObjectStore.prototype.put = put; }
+        const db = await read(indexedDB.open(dbName));
+        const stored = await read(db.transaction("chats").objectStore("chats").get(oldRow.id));
+        db.close();
+        const reopened = await archive.readArchive();
+        return { listing, denied, stored, instanceDuringQuota, rowAfterRecovery: reopened.chats[0], instanceAfterRecovery: reopened.instanceId };
+      }, failureMode);
+      assert.deepEqual(result.rowAfterRecovery, result.stored);
+      assert.equal(result.denied, 1);
+      assert.equal(result.instanceDuringQuota, undefined);
+      assert.ok(result.instanceAfterRecovery);
+      assert.deepEqual(result.listing, { rows: ["before-this-commit"] });
+    } finally { await page.close(); }
+  });
+}
+
+test("quota during initial migration preserves the cause and the legacy copy", async () => {
+  const page = await openTab();
+  try {
+    const result = await page.evaluate(async () => {
+      const key = legacy.CHAT_HISTORY_KEY;
+      const value = JSON.stringify([chat("preserved-during-quota")]);
+      localStorage.setItem(key, value);
+      const put = IDBObjectStore.prototype.put;
+      let errorName;
+      try {
+        IDBObjectStore.prototype.put = function (row, key) {
+          if (this.name === "meta" && key === "archive") throw new DOMException("Storage full", "QuotaExceededError");
+          return put.call(this, row, key);
+        };
+        try { await archive.readArchive(); }
+        catch (error) { errorName = error.name; }
+      } finally { IDBObjectStore.prototype.put = put; }
+      const rawPreserved = localStorage.getItem(key) === value;
+      const reopened = await archive.readArchive();
+      return { errorName, rawPreserved, rows: reopened.chats.map(({ id }) => id) };
+    });
+    assert.deepEqual(result, { errorName: "QuotaExceededError", rawPreserved: true, rows: ["preserved-during-quota"] });
+  } finally { await page.close(); }
+});
+
+test("a delayed read failure cannot move a received turn past a later delete reservation", { timeout: 15000 }, async () => {
+  const page = await openTab();
+  try {
+    const result = await page.evaluate(async () => {
+      const { generation } = await archive.readArchive();
+      const before = await archive.reserveArchiveOrder();
+      const get = IDBObjectStore.prototype.get;
+      const aborted = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      IDBObjectStore.prototype.get = function (key) {
+        const request = get.call(this, key);
+        if (this.name === "meta" && key === "operation-order") {
+          IDBObjectStore.prototype.get = get;
+          const tx = this.transaction;
+          request.addEventListener("success", () => {
+            const onabort = tx.onabort;
+            tx.onabort = event => {
+              aborted.resolve();
+              void release.promise.then(() => onabort.call(tx, event));
+            };
+            tx.abort();
+          });
+        }
+        return request;
+      };
+      try {
+        const received = archive.observeReceivedTurnOrder();
+        await aborted.promise;
+        const deletion = await archive.reserveArchiveDeletion(generation, null, "later-clear");
+        release.resolve();
+        return { before, deletion, received: await received };
+      } finally {
+        IDBObjectStore.prototype.get = get;
+        release.resolve();
+      }
+    });
+    assert.ok(result.deletion.order > result.before.order);
+    assert.deepEqual(result.received, result.before);
+  } finally { await page.close(); }
+});
+
+test("a received turn retries one recoverable request error in the same readonly transaction", { timeout: 15000 }, async () => {
+  const page = await openTab();
+  try {
+    const result = await page.evaluate(async () => {
+      const before = await archive.reserveArchiveOrder();
+      const get = IDBObjectStore.prototype.get;
+      const transactions = [];
+      let cancelled = false;
+      IDBObjectStore.prototype.get = function (key) {
+        const request = get.call(this, key);
+        if (this.name !== "meta" || key !== "operation-order") return request;
+        transactions.push(this.transaction);
+        if (transactions.length === 1) {
+          // Deliver a cancelable request error while the native readonly transaction is active.
+          request.addEventListener("success", success => {
+            success.stopImmediatePropagation();
+            const error = new Event("error", { bubbles: true, cancelable: true });
+            cancelled = !request.dispatchEvent(error);
+            if (!cancelled) this.transaction.abort();
+          }, { once: true });
+        }
+        return request;
+      };
+      try {
+        const received = await archive.observeReceivedTurnOrder();
+        return { before, received, cancelled, attempts: transactions.length,
+          same: transactions[0] === transactions[1], mode: transactions[0]?.mode };
+      } finally { IDBObjectStore.prototype.get = get; }
+    });
+    assert.equal(result.cancelled, true);
+    assert.equal(result.attempts, 2);
+    assert.equal(result.same, true);
+    assert.equal(result.mode, "readonly");
+    assert.deepEqual(result.received, result.before);
+  } finally { await page.close(); }
+});
+
+for (const commitSecond of [false, true]) {
+  test(`an early received-turn abort ${commitSecond ? "cannot promote a previous generation's marker" : "recovers only the completed cutoff across a later reservation"}`, { timeout: 15000 }, async () => {
+    const page = await openTab();
+    try {
+      const result = await page.evaluate(async commitSecond => {
+        const { generation } = await archive.readArchive();
+        const first = await archive.reserveArchiveDeletion(generation, null, "first");
+        const snapshot = await archive.beginArchiveDeletion(generation, null, "first", first);
+        await archive.finishArchiveLegacyDeletion("first");
+        const markerAtDelivery = localStorage.getItem(legacy.CHAT_CLEAR_EVENT_KEY);
+        const get = IDBObjectStore.prototype.get;
+        const failureDelivered = Promise.withResolvers();
+        const release = Promise.withResolvers();
+        let requestFailure, sawSuccess = false;
+        IDBObjectStore.prototype.get = function (key) {
+          const request = get.call(this, key);
+          if (this.name !== "meta" || key !== "operation-order") return request;
+          IDBObjectStore.prototype.get = get;
+          const tx = this.transaction;
+          request.addEventListener("success", () => { sawSuccess = true; });
+          // Abort before IndexedDB can deliver a result. Delay both failure callbacks,
+          // leaving the database free to reserve or commit the next deletion.
+          request.addEventListener("error", event => {
+            requestFailure = request.error.name;
+            const handler = request.onerror;
+            request.onerror = null;
+            void release.promise.then(() => handler?.call(request, event));
+          }, { once: true });
+          tx.addEventListener("abort", event => {
+            const handler = tx.onabort;
+            tx.onabort = null;
+            failureDelivered.resolve();
+            void release.promise.then(() => handler?.call(tx, event));
+          }, { once: true });
+          tx.abort();
+          return request;
+        };
+        try {
+          const received = archive.observeReceivedTurnOrder();
+          await failureDelivered.promise;
+          const second = await archive.reserveArchiveDeletion(snapshot.generation, null, "second");
+          if (commitSecond) {
+            await archive.beginArchiveDeletion(snapshot.generation, null, "second", second);
+            await archive.finishArchiveLegacyDeletion("second");
+          }
+          const markerAtRecovery = localStorage.getItem(legacy.CHAT_CLEAR_EVENT_KEY);
+          release.resolve();
+          return { first, second, generation: snapshot.generation, markerAtDelivery, markerAtRecovery,
+            requestFailure, sawSuccess, received: await received };
+        } finally {
+          release.resolve();
+          IDBObjectStore.prototype.get = get;
+        }
+      }, commitSecond);
+      assert.equal(result.requestFailure, "AbortError");
+      assert.equal(result.sawSuccess, false);
+      assert.equal(result.markerAtDelivery, "v2:" + result.generation);
+      assert.equal(result.markerAtDelivery !== result.markerAtRecovery, commitSecond);
+      assert.ok(result.second.order > result.first.order);
+      assert.deepEqual(result.received, commitSecond ? undefined : {
+        instanceId: result.first.instanceId, order: result.first.order,
+      });
+    } finally { await page.close(); }
+  });
+}

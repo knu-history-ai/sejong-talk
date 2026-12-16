@@ -3,6 +3,7 @@ import "server-only";
 import type { ApprovedTurn, FailedRequest, TurnRequest } from "../../contracts";
 import { loadSejongKnowledgeBase, selectReviewedFactsForQuestion } from "../content/sejong";
 import { parseAnswerDraftFromText, validateAnswerDraft } from "./answer";
+import { BEDROCK_MODEL, requestBedrockCandidate } from "./bedrock-request";
 import { requestOllamaCandidate, readOllamaConfig } from "./ollama-request";
 import {
   buildSejongAnswerPrompt,
@@ -14,7 +15,8 @@ import {
   runCoordinatedSejongTurn as runCoordinatedSejongTurnWithGenerator,
   type RunCoordinatedSejongTurnOptions,
 } from "./turn-runner";
-import { getUsageLedger } from "../usage/runtime.ts";
+import { getUsageLedger, runMeteredCall, usesTeamTextBedrock } from "../usage/runtime.ts";
+import { sejongFailureMessage } from "./failure-message.ts";
 
 export interface GenerateSejongTurnOptions {
   request: TurnRequest;
@@ -37,12 +39,22 @@ function failedTurn(requestId: string, error: unknown): FailedRequest {
     operation: "turn",
     status: "failed",
     code,
-    message:
-      code === "LIMIT_EXCEEDED"
-        ? "AI 답변 생성 사용량이 많습니다. 잠시 뒤 다시 시도해 주세요."
-        : "AI 답변 생성 서비스를 사용할 수 없습니다.",
+    message: sejongFailureMessage(code),
     retryable,
   };
+}
+
+async function requestTeamBedrockText(prompt: string, signal?: AbortSignal) {
+  return runMeteredCall({ stage: "llm_generation", provider: "bedrock", model: BEDROCK_MODEL }, async report => {
+    const candidate = await requestBedrockCandidate(prompt, { signal });
+    const { inputTokens, outputTokens, totalTokens } = candidate.usage;
+    report({
+      ...(inputTokens === null ? {} : { inputTokens }),
+      ...(outputTokens === null ? {} : { outputTokens }),
+      ...(totalTokens === null ? {} : { totalTokens }),
+    });
+    return candidate;
+  }, signal);
 }
 
 export async function generateSejongTurn({
@@ -55,6 +67,8 @@ export async function generateSejongTurn({
     const reviewedFacts = selectReviewedFactsForQuestion(
       knowledgeBase,
       request.text,
+      undefined,
+      recentConversation.map(({ question }) => question),
     );
     const promptInput = buildSejongPromptInput({
       knowledgeBase,
@@ -63,13 +77,14 @@ export async function generateSejongTurn({
       recentConversation,
     });
     const prompt = buildSejongAnswerPrompt(promptInput);
-    const config = readOllamaConfig({
-      OLLAMA_BASE_URL: process.env.OLLAMA_BASE_URL,
-      OLLAMA_MODEL: process.env.OLLAMA_MODEL,
-      OLLAMA_TIMEOUT_MS: process.env.OLLAMA_TIMEOUT_MS,
-      OLLAMA_MAX_ATTEMPTS: process.env.OLLAMA_MAX_ATTEMPTS,
-    });
-    const candidate = await requestOllamaCandidate(prompt, config, fetch, signal);
+    const candidate = usesTeamTextBedrock()
+      ? await requestTeamBedrockText(prompt, signal)
+      : await requestOllamaCandidate(prompt, readOllamaConfig({
+        OLLAMA_BASE_URL: process.env.OLLAMA_BASE_URL,
+        OLLAMA_MODEL: process.env.OLLAMA_MODEL,
+        OLLAMA_TIMEOUT_MS: process.env.OLLAMA_TIMEOUT_MS,
+        OLLAMA_MAX_ATTEMPTS: process.env.OLLAMA_MAX_ATTEMPTS,
+      }), fetch, signal);
     const answer = validateAnswerDraft(
       parseAnswerDraftFromText(candidate.text),
       promptInput,

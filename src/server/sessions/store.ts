@@ -7,6 +7,7 @@ export const ABSOLUTE_TIMEOUT_MS = 4 * 60 * 60 * 1000;
 // Initial single-process trial: increase only after measuring memory and latency.
 export const MAX_ACTIVE_SESSIONS = 5;
 export const MAX_COMPLETED_TURNS = 30;
+export const MAX_RECENT_TURNS = 10;
 const MAX_RETIRED_TOKENS = 1000;
 const MAX_START_ATTEMPTS = 1000;
 const MAX_BROWSERS = 1000;
@@ -51,7 +52,7 @@ export interface SessionHandle {
   /** Recheck after every asynchronous operation, immediately before committing a result. */
   assertActive(): SessionSnapshot;
   readonly signal: AbortSignal;
-  getRecentTurns(): CompletedTurn[];
+  getRecentTurns(limit?: number): CompletedTurn[];
   getAnswer(answerId: string): Answer | undefined;
   /** Only call with an answer already approved by the answer-validation pipeline. */
   appendApprovedTurn(turn: CompletedTurn): void;
@@ -401,9 +402,9 @@ export class SessionStore {
     return {
       assertActive,
       signal: entry.controller.signal,
-      getRecentTurns: () => {
+      getRecentTurns: (limit = MAX_RECENT_TURNS) => {
         assertActive();
-        return structuredClone(entry.turns.slice(-10));
+        return structuredClone(limit > 0 ? entry.turns.slice(-limit) : []);
       },
       getAnswer: (answerId) => {
         assertActive();

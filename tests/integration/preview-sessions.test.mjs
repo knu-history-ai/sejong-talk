@@ -22,7 +22,7 @@ async function isolatedServer(t, prefix) {
   for (const name of ["src", "next.config.ts", "package.json", "tsconfig.json", "data"]) {
     await cp(join(root, name), join(directory, name), { recursive: true });
   }
-  await symlink(join(root, "node_modules"), join(directory, "node_modules"), "dir");
+  await symlink(join(root, "node_modules"), join(directory, "node_modules"), process.platform === "win32" ? "junction" : "dir");
   const listener = createServer();
   listener.listen(0, "127.0.0.1");
   await once(listener, "listening");

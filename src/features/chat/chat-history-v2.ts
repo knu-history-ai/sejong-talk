@@ -17,13 +17,19 @@ const DELETE_RESERVATIONS = "delete-reservations";
 const START_POSITIONS = "accepted-start-positions";
 const MAX_START_POSITIONS = 32;
 let orderDatabase: Promise<IDBDatabase> | undefined;
+let readyOrderDatabase: IDBDatabase | undefined;
+const archiveObservation = Symbol("archive observation");
+let lastArchiveObservation = 0;
 
 export type ArchiveSnapshot = {
+  [archiveObservation]: number;
   chats: SavedChat[];
   generation: string;
   revision: number;
   skipped: number;
   pendingDeletions: ArchiveDeletion[];
+  completedDeletionId?: string;
+  readOnlyWithoutInstance?: boolean;
   clearedThrough?: number;
   previousGeneration?: string;
   survivingStarts?: SurvivorStart[];
@@ -39,6 +45,14 @@ export type ArchiveDeletion = {
   legacyPending: boolean;
   generation: string;
 };
+export type ArchiveDeletionState = Pick<ArchiveSnapshot,
+  typeof archiveObservation | "instanceId" | "generation" | "revision" | "pendingDeletions" | "completedDeletionId" |
+  "clearedThrough" | "previousGeneration" | "clearedSessionId" | "clearedSessionStart" | "survivingStarts">;
+
+/** Compare when IndexedDB supplied the data, even if a completion callback arrives late. */
+export function archiveObservationPredates(candidate: ArchiveDeletionState, current: ArchiveDeletionState): boolean {
+  return candidate[archiveObservation] < current[archiveObservation];
+}
 type ArchiveMeta = Pick<ArchiveSnapshot, "generation" | "revision" | "pendingDeletions"> & {
   migrationSkipped: number;
   legacyMarker?: string | null;
@@ -69,6 +83,7 @@ type ArchiveTransactionResult = { snapshot: ArchiveSnapshot; deletion: ArchiveDe
 type RequestHandler = <T>(request: IDBRequest<T>, handle: (value: T) => void) => void;
 
 export class LegacyArchiveMarkerUnverifiedError extends Error {}
+class UninitializedArchiveError extends Error {}
 
 function isNewerThanClear(start: ArchivePosition | undefined, cutoff: ArchivePosition | undefined): boolean {
   return !!start && !!cutoff && start.instanceId === cutoff.instanceId &&
@@ -318,8 +333,11 @@ function openArchive(): Promise<IDBDatabase> {
 
 function openOrderDatabase(): Promise<IDBDatabase> {
   orderDatabase ??= openArchive().then(db => {
+    readyOrderDatabase = db;
     const forget = () => {
       db.close();
+      if (readyOrderDatabase !== db) return;
+      readyOrderDatabase = undefined;
       orderDatabase = undefined;
     };
     db.onversionchange = forget;
@@ -332,15 +350,49 @@ function openOrderDatabase(): Promise<IDBDatabase> {
   return orderDatabase;
 }
 
-/** Observe the order at delivery, independently of when the transcript is archived. */
-export async function observeArchiveOrder(): Promise<ArchivePosition | undefined> {
-  const db = await openOrderDatabase();
+function readArchiveOrder(db: IDBDatabase, received: boolean): Promise<ArchivePosition | undefined> {
   return new Promise((resolve, reject) => {
     const transaction = db.transaction(META);
-    const request = transaction.objectStore(META).get(ARCHIVE_ORDER);
-    transaction.oncomplete = () => resolve(request.result);
+    const store = transaction.objectStore(META);
+    const request = store.get(ARCHIVE_ORDER);
     transaction.onabort = () => reject(transaction.error ?? new Error("Could not read browser archive order"));
+    if (!received) {
+      transaction.oncomplete = () => resolve(request.result);
+      return;
+    }
+
+    // This transaction only reads. A successful request already saw a committed
+    // position, even if the transaction later aborts. Retry a request error once
+    // inside the same snapshot so a newer clear cannot advance this answer.
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = event => {
+      event.preventDefault();
+      try {
+        const retry = store.get(ARCHIVE_ORDER);
+        retry.onsuccess = () => resolve(retry.result);
+      } catch (error) { reject(error); }
+    };
   });
+}
+
+export async function observeArchiveOrder(): Promise<ArchivePosition | undefined> {
+  return readArchiveOrder(await openOrderDatabase(), false);
+}
+
+/** Capture evidence at receipt, before waiting for either a connection or a failed transaction. */
+export async function observeReceivedTurnOrder(): Promise<ArchivePosition | undefined> {
+  let clearAtDelivery: string | null = null;
+  try { clearAtDelivery = window.localStorage.getItem(CHAT_CLEAR_EVENT_KEY); }
+  catch { /* The primary observation does not need the rollback mirror. */ }
+  if (readyOrderDatabase) {
+    try { return await readArchiveOrder(readyOrderDatabase, true); }
+    catch { /* No snapshot was obtained. Only a clear witnessed at delivery is safe. */ }
+  }
+  if (!clearAtDelivery) return;
+  const state = await readArchiveDeletionState();
+  if (clearAtDelivery === `v2:${state.generation}` && state.instanceId && state.clearedThrough !== undefined) {
+    return { instanceId: state.instanceId, order: state.clearedThrough };
+  }
 }
 
 /** Reserve an operation before opening the potentially delayed records transaction. */
@@ -531,11 +583,12 @@ async function updateArchiveOrder(
 async function runArchive<T>(
   run: (stores: { metaStore: IDBObjectStore; chatStore: IDBObjectStore }, read: RequestHandler, done: (result: T) => void) => void,
   database?: IDBDatabase,
+  mode: "readonly" | "readwrite" = "readwrite",
 ): Promise<T> {
   const db = database ?? await openArchive();
   try {
     return await new Promise<T>((resolve, reject) => {
-      const transaction = db.transaction([META, CHATS], "readwrite");
+      const transaction = db.transaction([META, CHATS], mode);
       const metaStore = transaction.objectStore(META);
       const chatStore = transaction.objectStore(CHATS);
       let result: T;
@@ -582,8 +635,10 @@ function cutoffSnapshot(cutoff?: ClearCutoff): ArchiveBoundary {
 
 function snapshot(meta: ArchiveMeta, chats: SavedChat[], skipped = meta.migrationSkipped, cutoff?: ClearCutoff, instanceId?: string): ArchiveSnapshot {
   return {
+    [archiveObservation]: ++lastArchiveObservation,
     chats, generation: meta.generation, revision: meta.revision, skipped, pendingDeletions: meta.pendingDeletions,
     ...cutoffSnapshot(cutoff),
+    ...(cutoff?.completedReservation ? { completedDeletionId: cutoff.completedReservation.id } : {}),
     ...(cutoff?.survivingStarts ? { survivingStarts: cutoff.survivingStarts } : {}),
     ...(instanceId ? { instanceId } : {}),
   };
@@ -611,7 +666,8 @@ function matchingClearCutoff(value: unknown, generation?: string, instanceId?: s
     Number.isSafeInteger(boundary.position?.order) ? boundary : undefined;
 }
 
-function archiveSnapshot(operation?: ArchiveWrite, database?: IDBDatabase): Promise<ArchiveTransactionResult> {
+function archiveSnapshot(operation?: ArchiveWrite, database?: IDBDatabase,
+  mode: "readonly" | "readwrite" = "readwrite"): Promise<ArchiveTransactionResult> {
   return runArchive(({ metaStore, chatStore }, read, done) => {
     const metaRequest = metaStore.get(ARCHIVE);
     const orderRequest = metaStore.get(ARCHIVE_ORDER);
@@ -620,7 +676,10 @@ function archiveSnapshot(operation?: ArchiveWrite, database?: IDBDatabase): Prom
     const reservations = operation?.kind === "begin-deletion" ? metaStore.get(DELETE_RESERVATIONS) : undefined;
     read(chatStore.getAll(), (storedRows: unknown[]) => {
       let meta = readMeta(metaRequest.result);
-      const order = orderRequest.result as ArchivePosition | undefined;
+      const storedOrder = orderRequest.result as ArchivePosition | undefined;
+      const order = storedOrder ?? (mode === "readwrite" ? { instanceId: browserUuid(), order: 0 } : undefined);
+      // An empty replacement has its own identity before any new chat allocates an order.
+      if (!storedOrder && order) metaStore.put(order, ARCHIVE_ORDER);
       const instanceId = order?.instanceId;
       const currentCutoff = matchingClearCutoff(cutoffRequest.result, meta?.generation, instanceId);
       const cutoff = currentCutoff?.position;
@@ -680,6 +739,7 @@ function archiveSnapshot(operation?: ArchiveWrite, database?: IDBDatabase): Prom
       const initialize = meta === undefined;
       if (!meta) {
         if (rows.length) throw new Error("Browser archive metadata is missing");
+        if (mode === "readonly") throw new UninitializedArchiveError("Browser archive has not been initialized");
         const legacy = readLegacyArchive(window.localStorage);
         meta = { generation: browserUuid(), migrationSkipped: legacy.skipped, revision: 0, pendingDeletions: [] };
         rows = legacy.chats;
@@ -729,9 +789,11 @@ function archiveSnapshot(operation?: ArchiveWrite, database?: IDBDatabase): Prom
       for (const chat of evicted) chatStore.delete(chat.id);
       if (put || evicted.length) meta.revision += 1;
       if (initialize || put || evicted.length) metaStore.put(meta, ARCHIVE);
-      done({ snapshot: snapshot(meta, retained, skipped, currentCutoff, instanceId), deletion: existingDeletion ?? null });
+      const result = snapshot(meta, retained, skipped, currentCutoff, instanceId);
+      if (mode === "readonly" && !instanceId) result.readOnlyWithoutInstance = true;
+      done({ snapshot: result, deletion: existingDeletion ?? null });
     });
-  }, database);
+  }, database, mode);
 }
 
 /** Check storage before changing a server session and reuse the checked connection for confirmation. */
@@ -757,7 +819,55 @@ export async function prepareArchiveForStart() {
 
 export async function readArchive(): Promise<ArchiveSnapshot> {
   await openOrderDatabase();
-  return (await archiveSnapshot()).snapshot;
+  try {
+    return (await archiveSnapshot()).snapshot;
+  } catch (error) {
+    if (!(error instanceof DOMException) || error.name !== "QuotaExceededError") throw error;
+    // Existing records can be displayed without writing an identity or running migration.
+    try {
+      return (await archiveSnapshot(undefined, undefined, "readonly")).snapshot;
+    } catch (readError) {
+      // A rollback left nothing to read. Keep the original reason migration failed.
+      throw readError instanceof UninitializedArchiveError ? error : readError;
+    }
+  }
+}
+
+/** Cleanup receipts can still be read when the chats store is unavailable. */
+export async function readArchiveDeletionState(
+  whileReading?: (state: ArchiveDeletionState, chat?: SavedChat) => void,
+  sessionId?: string,
+): Promise<ArchiveDeletionState> {
+  const db = await openOrderDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(sessionId ? [META, CHATS] : META, "readonly");
+    const store = tx.objectStore(META);
+    const archive = store.get(ARCHIVE);
+    const order = store.get(ARCHIVE_ORDER);
+    const row = sessionId ? tx.objectStore(CHATS).get(sessionId) : undefined;
+    const cutoffRequest = store.get(CLEAR_CUTOFF);
+    let state: ArchiveDeletionState;
+    cutoffRequest.onsuccess = () => {
+      try {
+        const meta = readMeta(archive.result);
+        if (!meta) throw new Error("Browser archive metadata is missing");
+        const instanceId = order.result?.instanceId;
+        const cutoff = matchingClearCutoff(cutoffRequest.result, meta.generation, instanceId);
+        state = {
+          [archiveObservation]: ++lastArchiveObservation,
+          ...cutoffSnapshot(cutoff),
+          ...(cutoff?.completedReservation ? { completedDeletionId: cutoff.completedReservation.id } : {}),
+          ...(cutoff?.survivingStarts ? { survivingStarts: cutoff.survivingStarts } : {}),
+          instanceId, generation: meta.generation,
+          revision: meta.revision, pendingDeletions: meta.pendingDeletions,
+        };
+        // A competing delete cannot commit while this readonly transaction holds META.
+        whileReading?.(state, row?.result ? archiveRecord(row.result)?.chat : undefined);
+      } catch (error) { reject(error); }
+    };
+    tx.oncomplete = () => resolve(state);
+    tx.onabort = () => reject(tx.error ?? new Error("Could not read pending archive deletions"));
+  });
 }
 
 export async function saveArchive(chat: ArchivedChat, generation: string, start?: ArchivePosition): Promise<ArchiveSnapshot> {

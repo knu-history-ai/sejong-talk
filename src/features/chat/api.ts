@@ -1,5 +1,9 @@
 import { appPath, appStorageKey } from "../../lib/app-scope";
+import { MAX_TURN_REQUESTS_PER_SESSION } from "../../lib/chat-limits";
+import type { ConversationContext } from "../../lib/conversation-context";
 import { browserUuid } from "../../lib/browser-uuid";
+import type { Conversation } from "./chat-history";
+import { turnSurvives } from "./chat-history-v2";
 import { sessionHeaders, type SessionBinding } from "./session-v2";
 import type { CreateSessionResponse, SessionId, SessionStartAttempt, TurnRequest, TurnResponse } from "@/contracts";
 
@@ -71,12 +75,34 @@ export async function deleteChatSession(sessionId: SessionId) {
   });
   if (result.status !== "deleted") throw new Error(result.message ?? "대화를 초기화하지 못했어요.");
 }
-export async function requestTurn(request: TurnRequest, signal: AbortSignal, binding?: SessionBinding | null): Promise<TurnResponse> {
-  const result = await send("/api/turns", "POST", { body: request, signal, ...(binding ? { headers: sessionHeaders(binding) } : {}) });
+/** Use the shared session row, including turns checkpointed by another tab. */
+export function previewContextAnswerIds(turns: readonly Conversation[], through?: number): string[] {
+  const ids = new Set<string>();
+  for (const turn of turns) {
+    if (turn.status === "answered" && !turn.fixed && turn.answer?.answerId &&
+        turn.answer.personaVersion !== "voice" && turn.answer.personaVersion !== "sample" &&
+        (through === undefined || turnSurvives(turn.observedArchiveOrder, through))) {
+      ids.add(turn.answer.answerId);
+    }
+  }
+  return [...ids].slice(-MAX_TURN_REQUESTS_PER_SESSION);
+}
+
+export async function requestTurn(
+  request: TurnRequest, signal: AbortSignal, binding?: SessionBinding | null, contextAnswerIds?: readonly string[], contextVoiceTurns?: ConversationContext["contextVoiceTurns"],
+): Promise<TurnResponse> {
+  const body = binding ? { ...request, contextAnswerIds, ...(contextVoiceTurns ? { contextVoiceTurns } : {}) } : request;
+  const result = await send("/api/turns", "POST", { body, signal, ...(binding ? { headers: sessionHeaders(binding) } : {}) });
   // Authentication may fail before the server can read a request ID.
   if (result.status === "failed" && result.requestId === null) result.requestId = request.requestId;
   if (result.requestId !== request.requestId || !["approved", "failed", "cancelled"].includes(result.status)) throw new Error("Invalid turn response");
   if (result.status === "approved" && (!result.answer || typeof result.answer.text !== "string" || !Array.isArray(result.answer.sources))) throw new Error("Invalid answer");
   return result;
+}
+
+export function previewVoiceContext(turns: readonly Conversation[], through?: number): NonNullable<ConversationContext["contextVoiceTurns"]> {
+  return turns.filter(turn => turn.status === "answered" && turn.answer?.personaVersion === "voice" &&
+    (through === undefined || turnSurvives(turn.observedArchiveOrder, through)))
+    .slice(-10).map(turn => ({ question: turn.question, text: turn.answer!.text }));
 }
 export async function cancelTurn(id: string, binding?: SessionBinding | null) { await send(`/api/requests/${encodeURIComponent(id)}`, "DELETE", binding ? { headers: sessionHeaders(binding) } : {}); }

@@ -79,6 +79,7 @@ export function createChatAudioHarness({ playGate, rejectPlay = false } = {}) {
       return (...args) => host.slots[index].handler(...args);
     },
     useEffect(create, deps) { effect(create, deps); },
+    useLayoutEffect(create, deps) { effect(create, deps, true); },
     useImperativeHandle(ref, create, deps) {
       effect(() => {
         if (!ref) return;

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { mergeConversationTurns, type Conversation, type OrderedVoiceLine } from "./chat-history";
-import { observeArchiveOrder, saveArchive, turnSurvives, type ArchivePosition, type ArchiveSnapshot } from "./chat-history-v2";
+import { observeArchiveOrder, observeReceivedTurnOrder, saveArchive, turnSurvives, type ArchivePosition, type ArchiveSnapshot } from "./chat-history-v2";
 
 type TurnReceipt = { ready: Promise<number>; order?: number };
 export type PreviewTranscript = {
@@ -14,21 +14,25 @@ export type PreviewTranscript = {
 };
 
 /** Capture the turn's place relative to deletes at the time of the event, before waiting on any other write. */
-export function markTurnActivity(transcript: PreviewTranscript, orders: readonly number[]) {
-  if (!orders.length) return;
-  const observed = observeArchiveOrder().then(position => {
+export function markTurnActivity(
+  transcript: PreviewTranscript, orders: readonly number[], receivedTurn?: { knownCutoff?: number },
+) {
+  if (!orders.length) return Promise.resolve(true);
+  const knownOrderAtDelivery = receivedTurn?.knownCutoff ?? transcript.start.order;
+  const observed = (receivedTurn ? observeReceivedTurnOrder() : observeArchiveOrder()).then(position => {
     if (position?.instanceId !== transcript.start.instanceId) throw new Error("Browser archive changed");
     return position.order;
   });
   for (const order of orders) {
     const prior = transcript.receipts.get(order);
-    // If this read failed, the preceding event (or the transcript start) is a
-    // conservative lower bound. Never give a late retry a newer delete position.
-    const ready = observed.catch(() => prior?.ready ?? transcript.start.order);
+    // A clear already observed by this transcript precedes this event, even if
+    // the question predates it. A later clear must never advance this fallback.
+    const ready = observed.catch(async () => Math.max(knownOrderAtDelivery, await prior?.ready ?? transcript.start.order));
     const receipt: TurnReceipt = { ready };
     transcript.receipts.set(order, receipt);
     void ready.then(value => { receipt.order = value; }, () => {});
   }
+  return observed.then(() => true, () => false);
 }
 
 /** Serialize immutable event snapshots. A Home save can retry the same turn IDs and receipts. */

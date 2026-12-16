@@ -52,6 +52,7 @@ button, p, h1, h2 { overflow-wrap: anywhere; }
 .intro-description { margin: 25px 0 32px; color: #31465a; font-size: clamp(16px, 1.5vw, 21px); line-height: 1.8; letter-spacing: -.04em; word-break: keep-all; }
 .start-button { width: 100%; max-width: 465px; min-height: 66px; font-size: 22px; font-weight: 700; border-radius: 10px; gap: 20px; }
 .start-button .line-icon { width: 27px; height: 27px; }
+.intro-history-trigger { margin-top: 12px; }
 .ai-notice { margin: 22px 0 0; font-size: 12px; line-height: 1.8; color: var(--muted); }
 .how-to { padding: 36px 44px; display: flex; align-items: center; gap: 38px; border-top: 1px solid var(--line); }
 .how-to-heading { flex: 0 0 auto; }
