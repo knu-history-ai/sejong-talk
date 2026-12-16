@@ -16,6 +16,7 @@ import {
   type RunCoordinatedSejongTurnOptions,
 } from "./turn-runner";
 import { getUsageLedger, runMeteredCall, usesTeamTextBedrock } from "../usage/runtime.ts";
+import { sejongFailureMessage } from "./failure-message.ts";
 
 export interface GenerateSejongTurnOptions {
   request: TurnRequest;
@@ -38,10 +39,7 @@ function failedTurn(requestId: string, error: unknown): FailedRequest {
     operation: "turn",
     status: "failed",
     code,
-    message:
-      code === "LIMIT_EXCEEDED"
-        ? "AI 답변 생성 사용량이 많습니다. 잠시 뒤 다시 시도해 주세요."
-        : "AI 답변 생성 서비스를 사용할 수 없습니다.",
+    message: sejongFailureMessage(code),
     retryable,
   };
 }
@@ -69,6 +67,8 @@ export async function generateSejongTurn({
     const reviewedFacts = selectReviewedFactsForQuestion(
       knowledgeBase,
       request.text,
+      undefined,
+      recentConversation.map(({ question }) => question),
     );
     const promptInput = buildSejongPromptInput({
       knowledgeBase,

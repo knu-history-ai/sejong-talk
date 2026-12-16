@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import type { SessionBinding } from "../chat/session-v2";
+import type { ConversationContext } from "../../lib/conversation-context";
 import { startSpeechEngineVoice, type StartSession, type VoiceController } from "./speech-engine-client";
 import { canStartVoice, createVoiceCloseScope, initialVoiceState, voiceReducer, type VoiceCloseScope } from "./voice-state";
 
@@ -19,6 +20,7 @@ export function useSpeechEngineVoice(
   binding?: SessionBinding | null,
   prepareBinding?: (signal: AbortSignal) => Promise<SessionBinding>,
   closeScope?: VoiceCloseScope,
+  prepareContext?: () => Promise<ConversationContext>,
 ) {
   const [state, dispatch] = useReducer(voiceReducer, initialVoiceState);
   const controller = useRef<VoiceController | null>(null);
@@ -57,6 +59,8 @@ export function useSpeechEngineVoice(
         }
       }
       if (disposed.current || epoch.current !== attempt) return;
+      const context = await prepareContext?.();
+      if (disposed.current || epoch.current !== attempt) return;
       const startSession = await loadStartSession().catch(() => undefined);
       if (disposed.current || epoch.current !== attempt) return;
       controller.current = startSpeechEngineVoice((event) => {
@@ -66,14 +70,17 @@ export function useSpeechEngineVoice(
         isSecureContext: window.isSecureContext,
         fetchImpl: fetch.bind(window),
         binding: expected,
+        context,
         measureTurns: process.env.NEXT_PUBLIC_SEJONG_BASE_PATH === "/sejong-review",
         startSession,
       });
+    } catch {
+      if (!disposed.current && epoch.current === attempt) dispatch({ type: "fail", code: "sessionExpired" });
     } finally {
       // 취소된 이전 import가 새 시작의 잠금을 풀지 않게 한다.
       if (epoch.current === attempt) starting.current = false;
     }
-  }, [binding, pendingClose, prepareBinding, state.phase]);
+  }, [binding, pendingClose, prepareBinding, prepareContext, state.phase]);
 
   const stop = useCallback(async () => {
     const stopping = ++epoch.current;

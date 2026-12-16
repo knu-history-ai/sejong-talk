@@ -1,4 +1,5 @@
 import { createTurnMeter } from "./turn-timing";
+import type { ConversationContext } from "../../lib/conversation-context";
 import { appPath } from "../../lib/app-scope";
 import { sessionHeaders, type SessionBinding } from "../chat/session-v2";
 import { createLocalBargeIn, readLocalBargeInOptions, type LocalBargeIn, type LocalBargeInConfig } from "./local-barge-in";
@@ -49,6 +50,7 @@ export type SpeechEngineDeps = {
   fetchImpl?: typeof fetch;
   startSession?: StartSession;
   binding?: SessionBinding | null;
+  context?: ConversationContext;
   measureTurns?: boolean;
   now?: () => number;
   /** 준비 신호가 오지 않을 때 '듣는 중'으로 넘어가기까지 기다리는 시간(ms). 테스트에서 줄인다. */
@@ -91,7 +93,8 @@ export async function checkMicrophone(deps: SpeechEngineDeps): Promise<void> {
   for (const track of stream.getTracks()) track.stop();
 }
 
-export async function fetchConversationToken(fetchImpl: typeof fetch, signal?: AbortSignal, binding?: SessionBinding | null): Promise<string> {
+export async function fetchConversationToken(fetchImpl: typeof fetch, signal?: AbortSignal, binding?: SessionBinding | null,
+  context?: ConversationContext, onRoom?: (room: string) => void): Promise<string> {
   let response: Response;
   try {
     response = await fetchImpl(appPath(TOKEN_ENDPOINT), {
@@ -99,7 +102,8 @@ export async function fetchConversationToken(fetchImpl: typeof fetch, signal?: A
       credentials: "same-origin",
       cache: "no-store",
       signal,
-      ...(binding ? { headers: sessionHeaders(binding) } : {}),
+      ...(binding ? { headers: { ...sessionHeaders(binding), "Content-Type": "application/json" },
+        body: JSON.stringify(context ?? { contextAnswerIds: [] }) } : {}),
     });
   } catch (error) {
     if (signal?.aborted) throw error;
@@ -114,6 +118,7 @@ export async function fetchConversationToken(fetchImpl: typeof fetch, signal?: A
   if (!response.ok) throw new VoiceStartError("tokenFailed");
   const body = await response.json().catch(() => null);
   if (typeof body?.token !== "string" || !body.token) throw new VoiceStartError("tokenFailed");
+  if (typeof body.room === "string") onRoom?.(body.room);
   return body.token;
 }
 
@@ -133,6 +138,7 @@ export function startSpeechEngineVoice(onEvent: (event: VoiceEvent) => void, dep
   const abort = new AbortController();
   let session: VoiceSessionHandle | null = null;
   let stopped = false;
+  let bridgeRoom: string | undefined;
   let silent = false; // dispose() 뒤에는 SDK 이벤트로 화면을 바꾸지 않는다.
   const setTimer = deps.setTimer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
   const clearTimer = deps.clearTimer ?? ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
@@ -195,7 +201,7 @@ export function startSpeechEngineVoice(onEvent: (event: VoiceEvent) => void, dep
       if (stopped) return;
       dispatch({ type: "micGranted" });
       if (!deps.fetchImpl || !deps.startSession) throw new VoiceStartError("connectFailed");
-      const token = await fetchConversationToken(deps.fetchImpl, abort.signal, deps.binding);
+      const token = await fetchConversationToken(deps.fetchImpl, abort.signal, deps.binding, deps.context, room => { bridgeRoom = room; });
       if (stopped) return;
       let started: VoiceSessionHandle;
       try {
@@ -266,6 +272,12 @@ export function startSpeechEngineVoice(onEvent: (event: VoiceEvent) => void, dep
     bargeIn = null;
     abort.abort();
     await ready;
+    if (bridgeRoom && deps.binding && deps.fetchImpl) {
+      await deps.fetchImpl(appPath(TOKEN_ENDPOINT), { method: "DELETE", credentials: "same-origin", cache: "no-store",
+        headers: { ...sessionHeaders(deps.binding), "Content-Type": "application/json" },
+        body: JSON.stringify({ room: bridgeRoom }), signal: AbortSignal.timeout(2500) }).catch(() => undefined);
+      bridgeRoom = undefined;
+    }
     const current = session;
     session = null;
     if (current) await current.endSession().catch(() => undefined);

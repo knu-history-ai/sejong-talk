@@ -55,6 +55,29 @@ function row(id, order, question = id) {
   } };
 }
 
+test("text HTTP follow-up uses approved voice references and excludes removed voice records", async t => {
+  const { handle, post } = session(t);
+  const question = "훈민정음은 왜 만들었나요?";
+  const text = "백성들이 뜻을 쉽게 글로 적도록 만들었단다.";
+  handle.appendApprovedTurn({ userText: question, answer: {
+    ...row("voice_server_approved", 1).answer, kind: "grounded", text, factIds: ["sejong_hunminjeongeum_purpose"],
+  } });
+  const prompts = [];
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    const { prompt } = JSON.parse(init.body); prompts.push(prompt);
+    return Response.json({ response: JSON.stringify(prompt.includes("sejong_hunminjeongeum_promulgation_year")
+      ? { kind: "grounded", text: "보통 1446년에 반포되었다고 한단다.", factIds: ["sejong_hunminjeongeum_promulgation_year"] }
+      : { kind: "conversation", text: "어떤 것의 반포가 궁금한지 말해 주겠니?", factIds: [] }) });
+  });
+  const result = await (await post({ requestId: "voice_to_text", text: "그럼 반포는 언제 했나요?", contextAnswerIds: [],
+    contextVoiceTurns: [{ question, text }] })).json();
+  assert.equal(result.status, "approved");
+  assert.deepEqual(result.answer.factIds, ["sejong_hunminjeongeum_promulgation_year"]);
+  assert.equal(result.answer.sources.length, 2);
+  await post({ requestId: "voice_removed", text: "그럼 반포는 언제 했나요?", contextAnswerIds: [], contextVoiceTurns: [] });
+  assert.doesNotMatch(prompts[1], /sejong_hunminjeongeum_promulgation_year|백성들이 뜻/);
+});
+
 test("preview client and HTTP handler give the model only surviving session-owned answers", async t => {
   const { binding, handle, post } = session(t);
   const keep = row("surviving-id", 4);

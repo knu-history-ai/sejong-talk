@@ -3,9 +3,12 @@ import { createServer } from "node:http";
 import { createHash } from "node:crypto";
 import { WebSocketServer } from "ws";
 import { ElevenLabsClient } from "@elevenlabs/elevenlabs-js";
-import { createBedrockAnswer } from "../../src/server/ai/bedrock-answer.ts";
+import { createContextAnswer } from "./context-answer.mjs";
 import { hasUserText, relayAnswer } from "./answer-relay.mjs";
 
+const answerUrl = process.env.TEAM_VOICE_ANSWER_URL;
+const bridgeSecret = process.env.TEAM_VOICE_BRIDGE_SECRET;
+if (!answerUrl || !bridgeSecret || bridgeSecret.length < 32) throw new Error("TEAM_VOICE_ANSWER_URL and TEAM_VOICE_BRIDGE_SECRET (32+ characters) are required");
 const client = new ElevenLabsClient({ apiKey: process.env.ELEVENLABS_API_KEY });
 const engine = await client.speechEngine.get(process.env.ELEVENLABS_SPEECH_ENGINE_ID);
 const turns = new Map();
@@ -52,15 +55,16 @@ http.on("upgrade", async (req, socket, head) => {
         if (turns.size >= 2500) turns.delete(turns.keys().next().value);
         turns.set(keyOf(room, eventId), row);
       }
-      const answer = createBedrockAnswer({
-        log(record) {
-          if (record.event === "bedrock_publication") {
-            row.report = { requestId: record.requestId, status: record.status, ...record.timings, firstTextMs: null, finished: false };
-            console.info(JSON.stringify(record));
+      const answer = createContextAnswer({
+        url: answerUrl, secret: bridgeSecret, room, event: eventId,
+        onResult(result) {
+          row.report = { requestId: result.requestId, status: result.serverStatus, ...result.timings, firstTextMs: null, finished: false };
+          if (result.serverStatus === "approved" && result.answer?.kind === "grounded") {
+            row.report.grounding = { answerId: result.answer.answerId, factIds: result.answer.factIds,
+              sourceIds: result.answer.sources.map(source => source.id), sources: result.answer.sources };
           }
-        },
-        onGrounding(grounding) {
-          if (row.report) row.report.grounding = grounding;
+          console.info(JSON.stringify({ event: "bedrock_publication", requestId: result.requestId,
+            status: result.serverStatus, reason: result.blockReason, timings: result.timings, usage: result.usage }));
         },
       });
       async function* pieces() {
@@ -75,4 +79,4 @@ http.on("upgrade", async (req, socket, head) => {
     });
   });
 });
-http.listen(3001, "0.0.0.0");
+http.listen(Number(process.env.REALTIME_POC_WS_PORT || 3001), "0.0.0.0", () => console.info("team_voice_ready"));

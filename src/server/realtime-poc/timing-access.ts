@@ -3,10 +3,16 @@ const globalState = globalThis as typeof globalThis & { sejongVoiceRooms?: Map<s
 const rooms = globalState.sejongVoiceRooms ??= new Map();
 export const roomPattern = /^conv_[a-zA-Z0-9]{5,96}$/;
 
-export function registerVoiceRoom(token: string, sessionId: string, now = Date.now()) {
+export function voiceRoomFromToken(token: string): string | undefined {
   try {
     const claims = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString("utf8"));
-    const room = typeof claims.video?.room === "string" && claims.video.room.match(/(?:^|_)(conv_[a-zA-Z0-9]{5,96})$/)?.[1];
+    return typeof claims.video?.room === "string" ? claims.video.room.match(/(?:^|_)(conv_[a-zA-Z0-9]{5,96})$/)?.[1] : undefined;
+  } catch { return undefined; }
+}
+
+export function registerVoiceRoom(token: string, sessionId: string, now = Date.now()) {
+  try {
+    const room = voiceRoomFromToken(token);
     if (!room) return;
     for (const [key, value] of rooms) if (value.expires <= now) rooms.delete(key);
     if (!rooms.has(room) && rooms.size >= 1000) return;

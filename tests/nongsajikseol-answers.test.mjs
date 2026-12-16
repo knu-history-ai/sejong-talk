@@ -60,6 +60,8 @@ test("text and voice preserve non-date answers and resolve compound date questio
   process.env.USAGE_DB_PATH = join(directory, "ledger.sqlite");
   process.env.USAGE_PROVIDER_PLANS = JSON.stringify({ "ollama:llm_generation": { mode: "free", maxCostMicros: 0 } });
   t.after(async () => {
+    globalThis.sejongUsageLedger?.close();
+    delete globalThis.sejongUsageLedger;
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;

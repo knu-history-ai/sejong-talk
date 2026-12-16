@@ -14,7 +14,8 @@ import {
 } from "./chat-history-v2";
 import { archiveChangeKey, createPreviewStarter, deletePreviewSession, isPreviewSessionExpired, isPreviewUpdateRequired, notifyPreview, previewChannel, previewSessions, readDeletionPointer, storeDeletionPointer, type SessionBinding } from "./session-v2";
 import { ChatAnswerAudio } from "../voice-output/chat-answer-audio";
-import { ChatTransportError, createChatSession, deleteChatSession, newChatStartAttempt, restorePendingChatStart, storePendingChatStart, previewContextAnswerIds, requestTurn, cancelTurn } from "./api";
+import { ChatTransportError, createChatSession, deleteChatSession, newChatStartAttempt, restorePendingChatStart, storePendingChatStart, previewContextAnswerIds, previewVoiceContext, requestTurn, cancelTurn } from "./api";
+import type { ConversationContext } from "../../lib/conversation-context";
 import { FormEvent, KeyboardEvent, ReactNode, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { VoiceTimingPanel } from "../realtime-voice/VoiceTimingPanel";
 import { useSpeechEngineVoice } from "@/features/realtime-voice/use-speech-engine-voice";
@@ -411,7 +412,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
         (previewSessions && !previewTranscript.current)) return;
     const index = historyRef.current.length;
     const order = nextOrder.current++;
-    const fixedTurn = makeFixedTurn(text);
+    const fixedTurn = showSamples ? makeFixedTurn(text) : null;
     if (fixedTurn) {
       void acceptFixedQuestion(fixedTurn, order);
       setFailNextAnswer(false);
@@ -466,11 +467,11 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
         return;
       }
       if (!current()) return;
-      const send = (contextIds?: string[]) => {
+      const send = (contextIds?: string[], voiceContext?: ConversationContext["contextVoiceTurns"]) => {
         cancellation.sent = true;
         return showSamples
           ? requestSampleTurn({ requestId, text }, { signal: controller.signal, fail })
-          : requestTurn({ requestId, text }, controller.signal, session, contextIds);
+          : requestTurn({ requestId, text }, controller.signal, session, contextIds, voiceContext);
       };
       const response = owner ? await new Promise<TurnResponse | undefined>((resolve, reject) => {
         // Dispatch with the context from the active read transaction. Once sent,
@@ -483,7 +484,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
           const through = access.kind === "trim" ? access.through : undefined;
           if (access.kind === "expired" || (through !== undefined &&
               !turnSurvives(order === undefined ? undefined : owner.receipts.get(order)?.order, through))) return;
-          resolve(send(previewContextAnswerIds(row?.turns ?? [], through)));
+          resolve(send(previewContextAnswerIds(row?.turns ?? [], through), previewVoiceContext(row?.turns ?? [], through)));
         }, owner.id).then(() => resolve(undefined), reject); // Settles an unsent question only.
       }) : await send();
       if (!response || !current()) return;
@@ -1294,6 +1295,23 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     setQuestionMode("text");
   }
 
+  async function prepareVoiceContext(): Promise<ConversationContext> {
+    const owner = previewTranscript.current;
+    if (!owner || startingRef.current) throw new Error("SESSION_EXPIRED");
+    let context: ConversationContext | undefined;
+    await readArchiveDeletionState((state, row) => {
+      const archive = applyDeletionState(state);
+      if (previewTranscript.current !== owner) return;
+      const access = transcriptArchiveAccess(owner, archive);
+      if (access.kind === "expired") return;
+      const through = access.kind === "trim" ? access.through : undefined;
+      context = { contextAnswerIds: previewContextAnswerIds(row?.turns ?? [], through),
+        contextVoiceTurns: previewVoiceContext(row?.turns ?? [], through) };
+    }, owner.id);
+    if (!context || previewTranscript.current !== owner) throw new Error("SESSION_EXPIRED");
+    return context;
+  }
+
   async function changeQuestionMode(next: "text" | "voice") {
     if (!voiceModeEnabled || next === questionMode || loading || starting) return;
     const owner = previewTranscript.current;
@@ -1308,7 +1326,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     if (startingRef.current || (previewSessions && !previewTranscript.current)) return;
     const owner = previewTranscript.current;
     if (questionMode === "voice") {
-      const fixedTurn = makeFixedTurn(text);
+      const fixedTurn = showSamples ? makeFixedTurn(text) : null;
       if (fixedTurn) {
         const closing = voiceStop.current?.();
         if (await acceptFixedQuestion(fixedTurn, nextOrder.current++)) readFixedAnswerAloud(fixedTurn.answer?.text ?? "");
@@ -1514,6 +1532,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
           {voiceModeEnabled && started && <VoiceQuestionMode
             key={voiceRevision}
             binding={binding.current}
+            prepareContext={previewSessions ? prepareVoiceContext : undefined}
             active={questionMode === "voice" && !sessionExpired}
             configured={voiceConfigured}
             mockEnabled={showSamples}
@@ -1553,12 +1572,13 @@ const VOICE_HINT: Record<VoicePhase, string> = {
   error: "대화를 시작하면 세종대왕과 음성으로 이야기할 수 있어요.",
 };
 
-function VoiceQuestionMode({ active, binding, configured, mockEnabled = false, startBlocked, closeScope, stopRef, onLinesChange, onSessionExpired }: {
+function VoiceQuestionMode({ active, binding, configured, mockEnabled = false, startBlocked, closeScope, stopRef, onLinesChange, onSessionExpired, prepareContext }: {
   binding?: SessionBinding | null; active: boolean; configured: boolean; mockEnabled?: boolean;
   startBlocked: boolean; closeScope?: VoiceCloseScope;
+  prepareContext?: () => Promise<ConversationContext>;
   stopRef: { current: (() => Promise<void>) | null }; onLinesChange: (lines: VoiceLine[]) => void; onSessionExpired: () => void;
 }) {
-  const { state, start, stop } = useSpeechEngineVoice(binding, undefined, closeScope);
+  const { state, start, stop } = useSpeechEngineVoice(binding, undefined, closeScope, prepareContext);
   const [mockPhase, setMockPhase] = useState<VoicePhase>("idle");
   const [mockLines, setMockLines] = useState<VoiceLine[]>([]);
   const [delayStop, setDelayStop] = useState(false);

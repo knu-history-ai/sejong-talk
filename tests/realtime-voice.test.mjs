@@ -130,6 +130,34 @@ function fakeStream() {
   return { stopped, stream: { getTracks: () => [{ stop: () => stopped.push(true) }] } };
 }
 
+test("voice start transmits archive context and stop revokes its server room before ending SDK", async () => {
+  const calls = [];
+  const context = { contextAnswerIds: ["answer_kept"], contextVoiceTurns: [{ question: "질문", text: "답변" }] };
+  const binding = { sessionId: "session-test", generation: "generation-test" };
+  let connected;
+  const ready = new Promise(resolve => { connected = resolve; });
+  const controller = startSpeechEngineVoice(() => {}, {
+    binding, context, isSecureContext: true, localBargeIn: { enabled: false },
+    getUserMedia: async () => fakeStream().stream,
+    fetchImpl: async (_url, init) => {
+      calls.push(init.method);
+      assert.equal(init.headers["X-Sejong-Session-Id"], binding.sessionId);
+      if (init.method === "POST") { assert.deepEqual(JSON.parse(init.body), context); return Response.json({ token: "test-token", room: "conv_contexttest" }); }
+      assert.deepEqual(JSON.parse(init.body), { room: "conv_contexttest" });
+      return Response.json({});
+    },
+    startSession: async options => {
+      options.onConnect({ conversationId: "conv_contexttest" }); options.onConversationMetadata({});
+      connected();
+      return { endSession: async () => { calls.push("end"); } };
+    },
+  });
+  await ready;
+  await new Promise(resolve => setImmediate(resolve));
+  await controller.stop();
+  assert.deepEqual(calls, ["POST", "DELETE", "end"]);
+});
+
 function harness({ mic, token = async () => Response.json({ token: "tok" }), secure = true } = {}) {
   const events = [];
   let callbacks = null;

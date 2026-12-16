@@ -24,14 +24,6 @@
     "checkedAt": "2026-10-10T00:00:00+09:00"
   },
   {
-    "id": "source_urihistory_hunminjeongeum_promulgation",
-    "title": "민족 문화의 융성 — 훈민정음의 창제",
-    "institution": "국사편찬위원회 우리역사넷",
-    "url": "https://contents.history.go.kr/front/ta/view.do?levelId=ta_m61_0080_0030",
-    "locator": "훈민정음의 창제: 창제 후 3년 동안 시험한 뒤 1446년에 널리 반포했다고 설명하는 문단. 정확한 반포 날짜·행사는 별도 근거 없이 추가하지 않는다.",
-    "checkedAt": "2026-10-10T00:00:00+09:00"
-  },
-  {
     "id": "source_urihistory_cheugugi_agriculture",
     "title": "경제 생활 — 농본 정책",
     "institution": "국사편찬위원회 우리역사넷",
@@ -60,8 +52,24 @@
     "title": "훈민정음을 창제하다",
     "institution": "국사편찬위원회 조선왕조실록",
     "url": "https://sillok.history.go.kr/id/kda_12512030_002",
-    "locator": "세종실록102권, 세종 25년 12월 30일 경술 2/2 기사. 국역 첫 문장의 '이달에 임금이 친히 언문 28자를 지었는데' 부분. 기사 표제일과 본문의 '이달' 표현을 구분한다.",
-    "checkedAt": "2026-10-12T00:00:00+09:00"
+    "locator": "세종실록 102권, 세종 25년 12월 30일 제2기사. 원문 '是月, 上親制諺文二十八字'. 본문은 그달의 창제를 기록하며 정확한 날은 밝히지 않는다.",
+    "checkedAt": "2026-12-01T00:00:00+09:00"
+  },
+  {
+    "id": "source_sillok_hunminjeongeum_haerye_completion",
+    "title": "《훈민정음》이 이루어지다",
+    "institution": "국사편찬위원회 조선왕조실록",
+    "url": "https://sillok.history.go.kr/id/kda_12809029_004",
+    "locator": "세종실록 113권, 세종 28년 9월 29일 제4기사. 원문 '是月, 訓民正音成'. 그달에 해례본이 완성됐다는 근거이며 기사 표제일을 반포일로 보지 않는다.",
+    "checkedAt": "2026-12-01T00:00:00+09:00"
+  },
+  {
+    "id": "source_urihistory_hunminjeongeum_promulgation",
+    "title": "훈민정음 해례 후서",
+    "institution": "국사편찬위원회 우리역사넷",
+    "url": "https://contents.history.go.kr/front/hm/print.do?levelId=hm_091_0020&treeId=020405",
+    "locator": "사료 해설 첫 문단에서 문자 창제와 1446년 반포를 구분한다. 사료가 직접 기록한 해례본 완성 시점과 통상적인 반포 연도를 함께 설명할 때 참조한다.",
+    "checkedAt": "2026-12-01T00:00:00+09:00"
   },
   {
     "id": "source_sillok_chipyeongyoram_completion_month",
