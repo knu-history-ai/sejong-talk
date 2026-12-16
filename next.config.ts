@@ -6,7 +6,7 @@ const nextConfig: NextConfig = {
   // Only the team URL forwards this one WebSocket path. Timing reads go through the session-bound route.
   async rewrites() {
     const voiceOrigin = process.env.TEAM_VOICE_INTERNAL_ORIGIN || "http://sejong-team-voice:3001";
-    return process.env.NEXT_PUBLIC_SEJONG_BASE_PATH === "/sejong-review"
+    return ["/sejong-review", "/sejong-latency"].includes(process.env.NEXT_PUBLIC_SEJONG_BASE_PATH || "")
       ? [{ source: "/voice-ws", destination: new URL("/ws", voiceOrigin).href }]
       : [];
   },

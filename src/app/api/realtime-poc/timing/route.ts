@@ -14,7 +14,7 @@ export async function GET(request: NextRequest) {
   if (!/^[1-9]\d{0,3}$/.test(occurrence) || !roomPattern.test(room) || !/^\d{1,12}$/.test(event) || !/^[a-f0-9]{64}$/.test(digest)) return reply(400, {});
   try {
     const config = getSessionHttpConfig(request);
-    if (config.cookiePath !== "/sejong-review") return reply(404, {});
+    if (!["/sejong-review", "/sejong-latency"].includes(config.cookiePath || "")) return reply(404, {});
     const session = requireSession(request, getSessionStore(), config);
     if (!ownsVoiceRoom(room, session.assertActive().sessionId)) return reply(403, {});
     const url = new URL("/timing", process.env.TEAM_VOICE_INTERNAL_ORIGIN || "http://sejong-team-voice:3001");
