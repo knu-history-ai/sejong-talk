@@ -1,0 +1,23 @@
+# #149 음성 대화 UI 별도 시험 웹. 기존 팀 테스트 web·voice·gateway는 다시 만들지 않는다.
+services:
+  web:
+    image: ${VOICE_UI_IMAGE:?Set the voice-ui image tag}
+    restart: unless-stopped
+    env_file:
+      # 팀 테스트 web과 같은 비밀 설정을 복사한 파일. 값은 Git·로그·채팅에 남기지 않는다.
+      - /opt/sejong-poc-ops/private/voice-ui.env
+    environment:
+      APP_ORIGIN: https://13.193.31.177
+      NEXT_PUBLIC_SEJONG_BASE_PATH: /voice-ui
+      REALTIME_POC_ENABLED: "1"
+      USAGE_DB_PATH: /app/private/usage/ledger.sqlite
+    volumes:
+      - /opt/sejong-poc-ops/private/voice-ui-usage:/app/private/usage
+    networks:
+      default:
+        aliases:
+          - sejong-voice-ui-web
+networks:
+  default:
+    external: true
+    name: sejong-poc_default
