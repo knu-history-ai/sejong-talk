@@ -51,4 +51,7 @@ sudo env VOICE_UI_IMAGE=sejong-voice-ui-web:<커밋> docker compose -p sejong-vo
 - 로컬(Windows, Chrome): 이 브랜치를 `/voice-ui` basePath로 실행해 예시 대화(모의 음성)로 시작 전 → 마이크 확인 중 → 연결 중 → 말씀해 주세요 → 답변 준비 중 → 세종대왕이 답하고 있어요 → 종료 → 재시작 → 글로 질문 전환을 PC(1440px)·휴대폰(390px) 폭에서 확인했다.
 - 권한 거부·토큰 발급 실패 시 오류 안내와 재시도 가능, 빠른 연속 클릭 시 토큰 요청 1회, 지연 측정 패널 표시를 확인했다.
 - 타입 검사 통과, 단위 테스트 456개 중 455개 통과. 실패 1건(`nongsajikseol-answers`)은 Windows에서 SQLite 파일 잠금(EBUSY)으로 생기며, 수정 전 `codex/demo-integration`에서도 같게 실패한다.
-- 서버 배포, 실제 마이크·ElevenLabs·Bedrock 호출은 아직 하지 않았다.
+- 2026-12-18 Lightsail에 [별도 시험 주소](https://13.193.31.177/voice-ui/realtime-poc?bargein=off)를 배포했다. 웹 소스 `565591068fd81dcfd3ea5f04cccf386fa91d6cba`, 웹 이미지 `sha256:821930232eaf18998c8faba72371ece02226922d00f3bb6c8023c87b6f9f3309`, 공용 팀 테스트 음성 서버 이미지 `sejong-team-voice:656bfa85253e`를 사용한다.
+- 외부 HTTPS에서 별도 페이지·스프라이트·기존 팀 테스트·발표판·PTT가 모두 200을 반환했다. 스프라이트의 상태 아이콘 6종과 `/voice-ui/_next/` 경로를 확인했다. 음성 서버 내부 상태 요청이 성공했고, 기존 컨테이너 8개의 ID·이미지·시작 시각·재시작 횟수는 전후 일치했다.
+- 복구용 라우팅 원본과 컨테이너 비교는 서버의 `/opt/sejong-poc-backups/pre-voice-ui-20261218-5655910`에 보관했다. 새 릴리스는 `/opt/sejong-voice-poc/releases/voice-ui-5655910`이다.
+- 실제 마이크·음성 재생 및 ElevenLabs·Bedrock 호출, 게임 실행, CUDA/GPU 검증은 하지 않았다.
