@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { appPath } from "../../lib/app-scope";
 import { sessionHeaders, type SessionBinding } from "../chat/session-v2";
 import type { MeasuredVoiceTurn } from "./turn-timing";
@@ -13,6 +13,9 @@ export function VoiceTimingPanel({ room, turn, binding }: { room: string | null;
   const key = room + "/" + eventId + "/" + binding?.sessionId;
   const [result, setResult] = useState<{ key: string; report?: ServerTiming; unavailable?: boolean } | null>(null);
   const sessionId = binding?.sessionId, generation = binding?.generation;
+  // Folded by default so the voice buttons stay close to the conversation; measuring keeps running while folded.
+  const [open, setOpen] = useState(false);
+  const bodyId = useId();
   useEffect(() => {
     if (!room || eventId === undefined || !occurrence || !question || !sessionId || !generation) return;
     const headers = sessionHeaders({ sessionId, generation });
@@ -46,8 +49,13 @@ export function VoiceTimingPanel({ room, turn, binding }: { room: string | null;
   const current = result?.key === key ? result : null;
   const server = current?.report;
   const ms = (v?: number | null) => v == null ? "—" : v.toLocaleString("ko-KR", { maximumFractionDigits: 2 }) + " ms";
-  return <section aria-label="음성 지연 측정" style={{ marginTop: 14, textAlign: "left" }}>
-    <strong>음성 지연 측정{turn && " · 질문 " + turn.number}</strong>
+  return <section aria-label="음성 지연 측정" className="voice-timing" style={{ textAlign: "left" }}>
+    <button type="button" className="voice-timing-toggle" aria-expanded={open} aria-controls={bodyId} onClick={() => setOpen(value => !value)}>
+      <strong>음성 지연 측정{turn && " · 질문 " + turn.number}</strong>
+      <span className="voice-timing-action">{open ? "접기" : "펼치기"}</span>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
+    </button>
+    <div id={bodyId} className="voice-timing-body" hidden={!open}>
     {!turn ? <p>한 번 질문하면 브라우저와 서버에서 걸린 시간이 여기에 표시돼요.</p> : <>
       <p>{turn.question}</p>
       <table style={{ width: "100%", fontVariantNumeric: "tabular-nums" }}>
@@ -63,5 +71,6 @@ export function VoiceTimingPanel({ room, turn, binding }: { room: string | null;
       <small>{server ? "서버 처리 결과 " + ({ approved: "승인", blocked: "근거 확인 필요", failed: "실패", cancelled: "취소" }[server.status] || server.status) : current?.unavailable ? "이 질문의 서버 측정값을 확인하지 못했어요." : "서버 측정값을 기다리는 중이에요."} · — 측정값 없음</small>
     </>}
     <p><small>구간은 서로 겹칩니다. 실제 말끝부터 스피커의 첫 소리까지는 두 소리가 함께 담긴 녹음에서 확인하세요.</small></p>
+    </div>
   </section>;
 }

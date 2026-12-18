@@ -292,3 +292,14 @@ dialog::backdrop { background: #1a304b80; }
 @media (max-width: 480px) {
   .question-mode .voice-control-button { min-width: 0; width: 100%; padding-inline: 10px; }
 }
+/* 음성 지연 측정 접기·펼치기 */
+.voice-timing { margin: 0; }
+.voice-mode-panel .error-bubble + .voice-timing { margin-top: 14px; }
+.voice-timing-toggle { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 40px; padding: 4px 2px; border: 0; background: none; color: var(--navy); text-align: left; cursor: pointer; }
+.voice-timing-toggle strong { flex: 1; font-size: 15px; }
+.voice-timing-action { color: var(--muted); font-size: 12px; font-weight: 700; }
+.voice-timing-toggle svg { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; transition: transform .15s ease; }
+.voice-timing-toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
+.voice-timing-toggle:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; border-radius: 6px; }
+.voice-timing-body { padding-top: 6px; }
+.voice-timing-body[hidden] { display: none; }
