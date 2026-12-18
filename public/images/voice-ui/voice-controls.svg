@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg">
+  <symbol id="start" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3m-4 0h8"/></g></symbol>
+  <symbol id="connecting" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" opacity=".22"/><path d="M3 12a9 9 0 0 1 14-7.49"/></g></symbol>
+  <symbol id="listening" viewBox="0 0 24 24"><circle cx="12" cy="12" r="11" fill="#099565" fill-opacity=".13"/><circle cx="12" cy="12" r="7" fill="#099565"/></symbol>
+  <symbol id="thinking" viewBox="0 0 24 24"><circle cx="12" cy="12" r="11" fill="#b87500" fill-opacity=".13"/><circle cx="12" cy="12" r="7" fill="#b87500"/></symbol>
+  <symbol id="speaking" viewBox="0 0 24 24"><circle cx="12" cy="12" r="11" fill="#126ad9" fill-opacity=".13"/><circle cx="12" cy="12" r="7" fill="#126ad9"/></symbol>
+  <symbol id="end" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2.06 12.13c2.65-2.57 6.24-3.88 9.94-3.88s7.29 1.31 9.94 3.88a1.5 1.5 0 0 1 .31 1.73l-1.41 2.65a1.34 1.34 0 0 1-1.66.64l-3.48-1.39a1.18 1.18 0 0 1-.73-1.1v-2.03a12.47 12.47 0 0 0-5.94 0v2.03c0 .49-.29.92-.73 1.1l-3.48 1.39a1.34 1.34 0 0 1-1.66-.64l-1.41-2.65a1.5 1.5 0 0 1 .31-1.73Z"/></g></symbol>
+</svg>
