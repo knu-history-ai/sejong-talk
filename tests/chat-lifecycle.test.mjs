@@ -263,7 +263,7 @@ test("unanswered voice question before switching to text stays in original order
   t.after(() => app.dispose());
   await start(app);
 
-  await app.click("말로 질문");
+  await app.click("음성 대화 시작");
   assert.equal(app.voice.active(), true);
   app.voice.emitLines([{ role: "user", text: "첫 음성 질문" }]);
 
@@ -273,7 +273,7 @@ test("unanswered voice question before switching to text stays in original order
   const textAnswer = approved("글 답변");
   await ask(app, "글 질문", textAnswer);
 
-  await app.click("말로 질문");
+  await app.click("음성 대화 시작");
   assert.equal(app.voice.active(), true);
   app.voice.emitLines([
     { role: "user", text: "첫 음성 질문" },
@@ -301,7 +301,7 @@ for (const action of ["home", "reset"]) {
     t.after(() => app.dispose());
     await start(app);
 
-    await app.click("말로 질문");
+    await app.click("음성 대화 시작");
     app.voice.emitLines([
       { role: "user", text: "음성 질문" },
       { role: "agent", text: "음성 답변" },
@@ -341,7 +341,7 @@ test("deleteAllChats skips revoking the server session if another tab already cr
   // Simulate Tab A creating a replacement session while Tab B's voiceStop is in progress before deleteChatSession.
   let releaseStop;
   const stopPromise = new Promise((resolve) => { releaseStop = resolve; });
-  await app.click("말로 질문");
+  await app.click("음성 대화 시작");
   app.voice.setStop(() => stopPromise);
 
   app.click("이전 대화");
