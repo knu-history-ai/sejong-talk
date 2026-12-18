@@ -1286,10 +1286,10 @@ test("confirming deletion stops voice before a stalled archive transaction fails
     await waitForHome(page);
     await start(page);
     await ask(page);
-    await button(page, "말로 질문").click();
-    await button(page, "대화 시작").click();
-    const voice = page.locator(".voice-mode-panel [role=status]");
-    await voice.getByText("듣는 중", { exact: true }).waitFor();
+    await button(page, "음성 대화 시작").click();
+    const voice = page.locator(".conversation-heading [role=status]");
+    await voice.getByText("말씀해 주세요", { exact: true }).waitFor();
+    await button(page, "대화 종료").waitFor();
     const records = await list(page);
     await button(records, "모든 대화 기록 삭제").click();
     await holdNextArchiveOpen(page);
@@ -1303,14 +1303,15 @@ test("confirming deletion stops voice before a stalled archive transaction fails
     try {
       await button(records, "모두 삭제하기").click();
       await page.waitForFunction(() => window.archiveDeleteIsHeld);
-      await voice.getByText("대화 종료", { exact: true }).waitFor();
-      assert.equal(await button(page, "대화 시작").isDisabled(), true);
+      await button(page, "음성 대화 시작").waitFor();
+      assert.equal(await voice.textContent(), "", "turn status must hide once voice stops");
+      assert.equal(await button(page, "음성 대화 시작").isDisabled(), true);
     } finally {
       await page.evaluate(() => window.releaseArchiveDelete());
     }
     await records.getByRole("alert").filter({ hasText: "삭제를 완료하지 못했어요" }).waitFor();
     await button(records, "닫기").click();
-    assert.equal(await button(page, "대화 시작").isEnabled(), true);
+    assert.equal(await button(page, "음성 대화 시작").isEnabled(), true);
     await chat(page).getByText("훈민정음은 왜 만들었나요?", { exact: true }).waitFor();
   });
 });

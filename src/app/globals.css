@@ -264,3 +264,31 @@ dialog::backdrop { background: #1a304b80; }
   .realtime-intro-copy .start-button { width: 100%; }
   .realtime-card .dialogue { min-height: 190px; }
 }
+/* #149 single voice button and turn status next to the conversation title */
+.voice-control-button { display: inline-flex; align-items: center; justify-content: center; gap: 9px; min-height: 43px; padding: 10px 17px; border: 1px solid transparent; border-radius: 7px; font-size: 14px; font-weight: 700; white-space: nowrap; }
+.question-mode .voice-control-button { min-width: 150px; }
+.voice-icon { width: 20px; height: 20px; flex: none; }
+.danger-button { color: #fff; background: #c8323d; }
+.danger-button:hover:not(:disabled) { background: #a92631; box-shadow: 0 4px 12px #c8323d22; }
+.pending-button { color: #4c6177; background: #e6edf3; border-color: #d6e1ea; }
+.pending-button:disabled { opacity: 1; cursor: progress; }
+.pending-button .voice-icon-connecting { animation: voice-spin 1s linear infinite; }
+@keyframes voice-spin { to { transform: rotate(360deg); } }
+.voice-turn { display: inline-flex; align-items: center; gap: 6px; margin: 0 auto 0 4px; font-size: 14px; font-weight: 800; letter-spacing: -.03em; white-space: nowrap; }
+.voice-turn .voice-icon { width: 14px; height: 14px; }
+.voice-turn-listening { color: #077a53; }
+.voice-turn-thinking { color: #9a6200; }
+.voice-turn-speaking { color: #126ad9; }
+.voice-turn-listening .voice-icon, .voice-turn-speaking .voice-icon { animation: voice-status-pulse-dot 1.4s ease-in-out infinite; }
+@keyframes voice-status-pulse-dot { 50% { opacity: .55; } }
+.voice-unavailable { margin: -4px 0 10px; color: var(--muted); font-size: 12px; }
+.voice-mode-panel .error-bubble { margin: 0; }
+.question-area .voice-turn-mirror { display: flex; margin: 12px 0 -2px; font-size: 13px; }
+@media (max-width: 760px) {
+  .conversation-heading { flex-wrap: wrap; row-gap: 0; }
+  .voice-turn { order: 3; flex-basis: 100%; margin: 0; font-size: 13px; }
+  .voice-turn:not(:empty) { margin-top: 6px; }
+}
+@media (max-width: 480px) {
+  .question-mode .voice-control-button { min-width: 0; width: 100%; padding-inline: 10px; }
+}

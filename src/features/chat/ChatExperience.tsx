@@ -120,6 +120,10 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   const dialogue = useRef<HTMLDivElement>(null);
   const sourceCard = useRef<HTMLDivElement>(null);
   const voiceStop = useRef<(() => Promise<void>) | null>(null);
+  const voiceStart = useRef<(() => void) | null>(null);
+  const [voicePhase, setVoicePhase] = useState<VoicePhase>("idle");
+  const voiceTurnRef = useRef<HTMLParagraphElement>(null);
+  const [voiceTurnHidden, setVoiceTurnHidden] = useState(false);
   const [pendingVoiceClose] = useState(createVoiceCloseScope);
   const fixedSpeech = useRef<SpeechSynthesisUtterance | null>(null);
   const nextOrder = useRef(0);
@@ -1304,6 +1308,25 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     setQuestionMode(next);
   }
 
+  // #149: on short phones the title scrolls away while the student reaches the voice button.
+  const voiceTurnShown = started && voiceModeEnabled && Boolean(VOICE_TURN[voicePhase]);
+  useEffect(() => {
+    const element = voiceTurnRef.current;
+    if (!voiceTurnShown || !element || typeof IntersectionObserver === "undefined") { setVoiceTurnHidden(false); return; }
+    const observer = new IntersectionObserver(([entry]) => setVoiceTurnHidden(!entry.isIntersecting));
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [voiceTurnShown]);
+
+  // #149: one click switches to voice mode and starts the conversation (mic permission is requested here).
+  function startVoiceConversation() {
+    if (!voiceModeEnabled || loading || starting || sessionExpired || !canStartVoice(voicePhase)) return;
+    cancelAudio.current?.();
+    stopFixedAnswerSpeech();
+    setQuestionMode("voice");
+    voiceStart.current?.();
+  }
+
   async function selectQuestion(text: string) {
     if (startingRef.current || (previewSessions && !previewTranscript.current)) return;
     const owner = previewTranscript.current;
@@ -1365,6 +1388,14 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
     setQuestion(text.slice(0, 500));
     focusAfterVoice.current = true;
   };
+  const voiceAvailable = showSamples || voiceConfigured;
+  const voiceTurn = VOICE_TURN[voicePhase];
+  const voiceLive = voicePhase === "listening" || voicePhase === "thinking" || voicePhase === "speaking";
+  const voiceButton = voiceLive
+    ? { icon: "end" as const, label: "대화 종료", className: "danger-button", disabled: false }
+    : voicePhase === "requestingMic" || voicePhase === "connecting" || voicePhase === "ending"
+      ? { icon: "connecting" as const, label: VOICE_PENDING_LABEL[voicePhase], className: "pending-button", disabled: true }
+      : { icon: "start" as const, label: "음성 대화 시작", className: "primary-button", disabled: !voiceAvailable || loading || starting || sessionExpired || (previewSessions && deleting) };
   const orderedTranscript = [
     ...history.map((item, index) => ({ kind: "turn" as const, order: item.order ?? index, item, index })),
     ...voiceLines.map((line, index) => ({ kind: "voice" as const, order: line.order, line, index })),
@@ -1465,7 +1496,7 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
       <Scene />
       <div className="conversation-panel">
         <section className="conversation-card" aria-labelledby="conversation-title">
-          <div className="conversation-heading"><h1 id="conversation-title"><ChatIcon />세종대왕과 이야기하기</h1>{showSamples && <span className="sample-badge">예시 대화</span>}</div>
+          <div className="conversation-heading"><h1 id="conversation-title"><ChatIcon />세종대왕과 이야기하기</h1>{voiceModeEnabled && <p ref={voiceTurnRef} className={`voice-turn${voiceTurn ? ` voice-turn-${voicePhase}` : ""}`} role="status">{voiceTurn && <><VoiceIcon name={voicePhase as "listening" | "thinking" | "speaking"} />{voiceTurn}</>}</p>}{showSamples && <span className="sample-badge">예시 대화</span>}</div>
           <div className="dialogue" ref={dialogue}>
             <div className="message sejong-message"><Avatar /><div className="answer-content">
               <strong className="speaker-name">세종대왕</strong>
@@ -1503,10 +1534,12 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
         <section className="question-area" aria-label="질문 작성">
           <h2>이런 질문은 어때요?</h2>
           <div className="suggestions">{recommended.map((item) => <button key={item} disabled={loading || starting || sessionExpired} onClick={() => selectQuestion(item)}>{item}</button>)}</div>
+          {voiceTurn && voiceTurnHidden && <p className={`voice-turn voice-turn-mirror voice-turn-${voicePhase}`} aria-hidden="true"><VoiceIcon name={voicePhase as "listening" | "thinking" | "speaking"} />{voiceTurn}</p>}
           {voiceModeEnabled && <div className="question-mode" role="group" aria-label="질문 방식">
-            <button type="button" className={questionMode === "voice" ? "primary-button" : "outline-button"} aria-pressed={questionMode === "voice"} onClick={() => void changeQuestionMode("voice")}><Icon name="mic" /><span>말로 질문</span></button>
+            <button type="button" className={`voice-control-button ${voiceButton.className}`} disabled={voiceButton.disabled} onClick={() => voiceLive ? void voiceStop.current?.() : startVoiceConversation()}><VoiceIcon name={voiceButton.icon} /><span>{voiceButton.label}</span></button>
             <button type="button" className={questionMode === "text" ? "primary-button" : "outline-button"} aria-pressed={questionMode === "text"} onClick={() => void changeQuestionMode("text")}><Icon name="document" /><span>글로 질문</span></button>
           </div>}
+          {voiceModeEnabled && !voiceAvailable && <p className="voice-unavailable">음성 대화를 사용할 수 없어요. 음성 서비스 설정을 확인해 주세요.</p>}
           <form className="composer" onSubmit={ask} hidden={questionMode === "voice"}>
             <div className="composer-label"><label htmlFor="question">이어서 궁금한 점을 물어보세요</label><small>{question.length} / 500</small></div>
             <div className={`composer-controls ${voiceModeEnabled ? "text-mode-controls" : ""}`}><textarea ref={input} id="question" value={question} onChange={(event) => setQuestion(event.target.value)} onKeyDown={handleQuestionKeyDown} maxLength={500} rows={2} placeholder={sessionExpired ? "새 대화를 시작해 주세요." : "세종대왕에게 궁금한 것을 물어보세요."} disabled={loading || starting || sessionExpired || voiceBusy} />{!voiceModeEnabled && (showSamples ? <button type="button" className="outline-button mic-button" disabled={loading || starting || sessionExpired} onClick={() => setNotice("예시 대화에서는 음성 질문을 사용할 수 없어요. 글로 입력해 주세요.")}><Icon name="mic" /><span>말로 질문</span></button> : <ChatVoiceButton icon={<Icon name="mic" />} binding={binding.current} draft={question} disabled={loading || sessionExpired || (!previewSessions && starting)} startBlocked={previewSessions && starting} onBeforeRecording={() => cancelAudio.current?.()} onBusyChange={changeVoiceBusy} onSessionExpired={expireVoiceSession} onTranscript={receiveVoiceQuestion} />)}<button className="primary-button send-button" disabled={!question.trim() || loading || starting || sessionExpired || voiceBusy}><Icon name="send" /><span>{loading ? "답변 준비 중" : "질문 보내기"}</span></button></div>
@@ -1520,6 +1553,8 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
             startBlocked={previewSessions && (starting || deleting)}
             closeScope={previewSessions ? pendingVoiceClose : undefined}
             stopRef={voiceStop}
+            startRef={voiceStart}
+            onPhaseChange={setVoicePhase}
             onLinesChange={lines => receiveVoiceLines(lines, voiceTranscript)}
             onSessionExpired={expireVoiceSession}
           />}
@@ -1536,27 +1571,29 @@ export function ChatExperience({ voiceModeEnabled = false, voiceConfigured = fal
   </main>;
 }
 
-const VOICE_STATUS: Record<VoicePhase, string> = {
-  idle: "대기 중", requestingMic: "마이크 확인 중", connecting: "연결 중", listening: "듣는 중",
-  thinking: "답변 준비 중", speaking: "답변 중", ending: "종료 중", ended: "대화 종료", error: "연결 오류",
+// #149: shown next to the conversation title only while the student and Sejong take turns.
+const VOICE_TURN: Partial<Record<VoicePhase, string>> = {
+  listening: "말씀해 주세요", thinking: "답변 준비 중", speaking: "세종대왕이 답하고 있어요",
 };
 
-const VOICE_HINT: Record<VoicePhase, string> = {
-  idle: "대화를 시작하면 세종대왕과 음성으로 이야기할 수 있어요.",
-  requestingMic: "잠시만 기다려 주세요. '듣는 중'이 되면 말씀해 주세요.",
-  connecting: "잠시만 기다려 주세요. '듣는 중'이 되면 말씀해 주세요.",
-  listening: "잘 듣고 있어요. 편하게 말씀해 주세요.",
-  thinking: "세종대왕이 답을 생각하고 있어요.",
-  speaking: "세종대왕이 답변하고 있어요. 중간에 말씀하시면 끼어들 수 있어요.",
-  ending: "대화를 마치는 중이에요.",
-  ended: "대화를 시작하면 세종대왕과 음성으로 이야기할 수 있어요.",
-  error: "대화를 시작하면 세종대왕과 음성으로 이야기할 수 있어요.",
+const VOICE_PENDING_LABEL: Partial<Record<VoicePhase, string>> = {
+  requestingMic: "마이크 확인 중…", connecting: "연결 중…", ending: "종료 중…",
 };
 
-function VoiceQuestionMode({ active, binding, configured, mockEnabled = false, startBlocked, closeScope, stopRef, onLinesChange, onSessionExpired }: {
+// 지연 측정은 팀 테스트 경로와 #149 별도 시험 경로에서만 보인다.
+const VOICE_TIMING_BASE_PATHS = ["/sejong-review", "/voice-ui"];
+
+type VoiceIconName = "start" | "connecting" | "listening" | "thinking" | "speaking" | "end";
+
+function VoiceIcon({ name }: { name: VoiceIconName }) {
+  return <svg className={`voice-icon voice-icon-${name}`} viewBox="0 0 24 24" aria-hidden="true"><use href={appPath(`/images/voice-ui/voice-controls.svg#${name}`)} /></svg>;
+}
+
+function VoiceQuestionMode({ active, binding, configured, mockEnabled = false, startBlocked, closeScope, stopRef, startRef, onPhaseChange, onLinesChange, onSessionExpired }: {
   binding?: SessionBinding | null; active: boolean; configured: boolean; mockEnabled?: boolean;
   startBlocked: boolean; closeScope?: VoiceCloseScope;
-  stopRef: { current: (() => Promise<void>) | null }; onLinesChange: (lines: VoiceLine[]) => void; onSessionExpired: () => void;
+  stopRef: { current: (() => Promise<void>) | null }; startRef: { current: (() => void) | null };
+  onPhaseChange: (phase: VoicePhase) => void; onLinesChange: (lines: VoiceLine[]) => void; onSessionExpired: () => void;
 }) {
   const { state, start, stop } = useSpeechEngineVoice(binding, undefined, closeScope);
   const [mockPhase, setMockPhase] = useState<VoicePhase>("idle");
@@ -1625,24 +1662,25 @@ function VoiceQuestionMode({ active, binding, configured, mockEnabled = false, s
   const activeStart = mockEnabled ? mockStart : start;
   useEffect(() => {
     stopRef.current = activeStop;
-    return () => { if (stopRef.current === activeStop) stopRef.current = null; };
+    // The single voice button calls this; the hook's own guard still prevents a second connection.
+    const startNow = () => { if (effectiveConfigured && canStart && !startBlocked) void activeStart(); };
+    startRef.current = startNow;
+    return () => {
+      if (stopRef.current === activeStop) stopRef.current = null;
+      if (startRef.current === startNow) startRef.current = null;
+    };
   });
+  useEffect(() => { onPhaseChange(phase); }, [onPhaseChange, phase]);
+  useEffect(() => () => onPhaseChange("idle"), [onPhaseChange]);
   useEffect(() => { onLinesChange(lines); }, [lines, onLinesChange]);
   useEffect(() => { if (active && !mockEnabled && state.error === "sessionExpired") onSessionExpired(); }, [active, mockEnabled, onSessionExpired, state.error]);
   useEffect(() => { if (!active && !["idle", "ended", "ending"].includes(phase)) void activeStop(); }, [active, phase]);
-  return <section className="poc-control-card voice-mode-panel" aria-label="음성 대화" hidden={!active}>
-    <div className="poc-status-row"><span className={`poc-status-dot voice-phase-${phase}`} aria-hidden="true" /><div><span className="poc-status-label">대화 상태</span><p className="poc-status-value" role="status">{effectiveConfigured ? VOICE_STATUS[phase] : "음성 대화를 사용할 수 없어요"}</p></div></div>
-    <p className="poc-status-hint">{effectiveConfigured ? VOICE_HINT[phase] : "음성 서비스를 사용할 수 있도록 설정을 확인해 주세요."}</p>
-    {error && <div className="answer-bubble error-bubble mt-3" role="alert"><strong>{error.title}</strong><p>{error.message}</p></div>}
-    <div className="poc-actions">
-      <button type="button" className="primary-button poc-start-button" disabled={!effectiveConfigured || !canStart || startBlocked} onClick={() => {
-        if (!startBlocked) void activeStart();
-      }}><Icon name="mic" />{phase === "error" ? "다시 연결" : "대화 시작"}</button>
-      <button type="button" className="outline-button poc-stop-button" disabled={canStart || phase === "ending"} onClick={() => void activeStop()}>대화 종료</button>
-    </div>
-    {process.env.NEXT_PUBLIC_SEJONG_BASE_PATH === "/sejong-review" && !mockEnabled &&
-      <VoiceTimingPanel room={state.conversationId} turn={state.measuredTurn} binding={binding} />}
-    {mockEnabled && <div className="poc-actions" style={{ marginTop: "12px", flexWrap: "wrap", alignItems: "center", gap: "8px" }}><input type="text" aria-label="모의 음성 질문 내용" value={mockQuestion} onChange={(event) => setMockQuestion(event.target.value)} disabled={mockPhase !== "listening"} style={{ padding: "6px 10px", borderRadius: "8px", border: "1px solid #cbd5e1", fontSize: "14px" }} /><button type="button" className="outline-button" disabled={mockPhase !== "listening"} onClick={sendMockVoiceEvent}>음성 이벤트 보내기</button><label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "13px" }}><input type="checkbox" checked={delayStop} onChange={(event) => setDelayStop(event.target.checked)} /> 종료 5초 지연</label></div>}
+  const showTiming = VOICE_TIMING_BASE_PATHS.includes(process.env.NEXT_PUBLIC_SEJONG_BASE_PATH ?? "") && !mockEnabled;
+  // Start/stop and the turn status live in the question row and the conversation title (#149).
+  return <section className="poc-control-card voice-mode-panel" aria-label="음성 대화 안내" hidden={!active || (!error && !mockEnabled && !showTiming)}>
+    {error && <div className="answer-bubble error-bubble" role="alert"><strong>{error.title}</strong><p>{error.message}</p><p>음성 대화 시작을 눌러 다시 시도할 수 있어요.</p></div>}
+    {showTiming && <VoiceTimingPanel room={state.conversationId} turn={state.measuredTurn} binding={binding} />}
+    {mockEnabled && <div className="poc-actions" style={{ marginTop: error ? "12px" : 0, flexWrap: "wrap", alignItems: "center", gap: "8px" }}><input type="text" aria-label="모의 음성 질문 내용" value={mockQuestion} onChange={(event) => setMockQuestion(event.target.value)} disabled={mockPhase !== "listening"} style={{ padding: "6px 10px", borderRadius: "8px", border: "1px solid #cbd5e1", fontSize: "14px" }} /><button type="button" className="outline-button" disabled={mockPhase !== "listening"} onClick={sendMockVoiceEvent}>음성 이벤트 보내기</button><label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "13px" }}><input type="checkbox" checked={delayStop} onChange={(event) => setDelayStop(event.target.checked)} /> 종료 5초 지연</label></div>}
   </section>;
 }
 
