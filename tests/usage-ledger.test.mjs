@@ -95,6 +95,7 @@ test("only the team preview can meter the existing paid Bedrock text model", () 
   };
   assert.equal(readUsagePolicy(env).allowPaid, false);
   const teamEnv = { ...env, NEXT_PUBLIC_SEJONG_BASE_PATH: "/sejong-review" };
+  assert.deepEqual(readUsagePolicy({ ...teamEnv, NEXT_PUBLIC_SEJONG_BASE_PATH: "/voice-ui" }), readUsagePolicy(teamEnv));
   const ledger = new UsageLedger(":memory:", readUsagePolicy(teamEnv));
   try {
     assert.throws(() => ledger.reserve({ stage: "tts", provider: "other", model: "other" }), fails("UNAVAILABLE"));

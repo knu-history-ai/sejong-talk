@@ -5,7 +5,8 @@ import { UsageError, UsageLedger, type CallOptions, type UsagePolicy, type Usage
 const TEAM_TEXT_BEDROCK_PLAN = "bedrock:llm_generation";
 
 export function usesTeamTextBedrock(env: NodeJS.ProcessEnv = process.env): boolean {
-  return env.NEXT_PUBLIC_SEJONG_BASE_PATH === "/sejong-review" && env.TEAM_TEXT_ANSWER_PROVIDER === "bedrock";
+  return ["/sejong-review", "/voice-ui"].includes(env.NEXT_PUBLIC_SEJONG_BASE_PATH ?? "") &&
+    env.TEAM_TEXT_ANSWER_PROVIDER === "bedrock";
 }
 
 export function readUsagePolicy(env: NodeJS.ProcessEnv = process.env): UsagePolicy {

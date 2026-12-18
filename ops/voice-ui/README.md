@@ -8,6 +8,7 @@
 - 충돌은 `VoiceQuestionMode` 한 곳이었다. 기존 상태 카드·시작/종료 버튼을 없애고 오류 안내와 `VoiceTimingPanel`(음성 지연 측정)만 남겼다. 지연 측정은 `/sejong-review`와 `/voice-ui`에서만 보인다.
 - 예정 주소: `https://13.193.31.177/voice-ui/realtime-poc?bargein=off`
 - 바뀌는 것은 웹 화면뿐이다. 음성 서버 코드는 팀 테스트와 같으므로 기존 팀 테스트 voice(`sejong-team-voice`)와 ElevenLabs 엔진을 그대로 쓴다. 새 voice 컨테이너나 엔진 설정 변경은 필요 없다.
+- `/voice-ui`에서도 브라우저 계측, 세션을 확인하는 지연 조회 API, 내부 음성 WebSocket 연결을 사용할 수 있다. 글 답변을 Bedrock으로 연결하려면 기존 팀 테스트와 같은 `TEAM_TEXT_ANSWER_PROVIDER` 및 사용량 한도 설정을 주입한다.
 
 ## 운영 설정
 
