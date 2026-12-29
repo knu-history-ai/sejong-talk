@@ -1,3 +1,5 @@
+const maintainer = 'buildduck';
+
 // Called only from a trusted base checkout. PR text is data, never executable code.
 module.exports = async function syncDependabotMetadata({ github, context }) {
   const repository = `${context.repo.owner}/${context.repo.repo}`;
@@ -31,7 +33,7 @@ module.exports = async function syncDependabotMetadata({ github, context }) {
       ...context.repo,
       title: `chore: 의존성 업데이트 검토 (PR #${pull_number})`,
       body: `${marker}\n\nDependabot이 제안한 [PR #${pull_number}](${pr.html_url})의 의존성 변경을 검토합니다.\n\n- 변경 이유와 호환성 확인\n- CI 검사 통과 및 필요한 동작 확인\n- 팀원 리뷰 후 dev 병합\n\nPR 병합 시 이 이슈가 자동 종료됩니다. 자동 병합은 사용하지 않습니다.`,
-      assignees: ['minjun-ludigames2019'], labels: ['task', '🐳 infra'],
+      assignees: [maintainer], labels: ['task', '🐳 infra'],
     }));
   } else if (issue.state === 'closed' && issue.state_reason === 'not_planned') {
     await github.rest.issues.update({ ...context.repo, issue_number: issue.number,
@@ -51,8 +53,8 @@ module.exports = async function syncDependabotMetadata({ github, context }) {
   }
   // Dependabot PRs can be reviewed by the PM; no review request on every rebase.
   const { data: reviews } = await github.rest.pulls.listReviews({ ...params, per_page: 100 });
-  if (!reviews.some(review => review.user?.login === 'minjun-ludigames2019') &&
-      !pr.requested_reviewers?.some(user => user.login === 'minjun-ludigames2019')) {
-    await github.rest.pulls.requestReviewers({ ...params, reviewers: ['minjun-ludigames2019'] });
+  if (!reviews.some(review => review.user?.login === maintainer) &&
+      !pr.requested_reviewers?.some(user => user.login === maintainer)) {
+    await github.rest.pulls.requestReviewers({ ...params, reviewers: [maintainer] });
   }
 };

@@ -47,7 +47,8 @@ test('creates a real tracking issue, prefixes the PR and keeps original release 
   assert.ok(h.pr.body.endsWith(original));
   assert.equal(h.pr.title, 'chore: Bump next to a patched version');
   assert.match(h.issues[0].body, /dependabot-pr: knu-history-ai\/sejong-talk#100/);
-  assert.deepEqual(h.pr.requested_reviewers, [{ login: 'minjun-ludigames2019' }]);
+  assert.deepEqual(h.issues[0].assignees, ['buildduck']);
+  assert.deepEqual(h.pr.requested_reviewers, [{ login: 'buildduck' }]);
 });
 
 test('retries do not duplicate issues, body headers or review requests', async () => {
@@ -125,7 +126,7 @@ test('merged PRs leave issue completion to GitHub Resolves, never cancel it', as
 });
 
 test('a reviewer who already reviewed is not requested again on synchronization', async () => {
-  const h = harness(); h.reviews.push({ user: { login: 'minjun-ludigames2019' }, state: 'APPROVED' });
+  const h = harness(); h.reviews.push({ user: { login: 'buildduck' }, state: 'APPROVED' });
   await h.run();
   assert.equal(h.calls.filter(([kind]) => kind === 'review').length, 0);
 });
